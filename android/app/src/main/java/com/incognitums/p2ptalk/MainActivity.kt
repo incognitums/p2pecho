@@ -184,6 +184,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var contactsCountLabel: TextView
     private lateinit var contactsListContainer: LinearLayout
     private var cachedContacts: List<ContactSummary> = emptyList()
+    private var expandedContactFp: String? = null
 
     // Direct 1:1 Chat Overlay (Task J2.4)
     private lateinit var directChatOverlay: LinearLayout
@@ -913,12 +914,23 @@ class MainActivity : AppCompatActivity() {
     private fun buildContactCard(contact: ContactSummary): View {
         val displayName = resolveContactDisplayName(contact)
         val unreadCount = TalkEngineManager.getUnreadCount(contact.peerFingerprint)
+        val isExpanded = expandedContactFp == contact.peerFingerprint
         val card = makeCard().apply {
-            setPadding(dp(14), dp(12), dp(10), dp(12))
+            setPadding(dp(14), dp(12), dp(12), dp(12))
         }
-        val row = LinearLayout(this).apply {
+        val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                expandedContactFp = if (expandedContactFp == contact.peerFingerprint) {
+                    null
+                } else {
+                    contact.peerFingerprint
+                }
+                renderContactListFromCache()
+            }
         }
 
         // Circular Initial Avatar
@@ -934,18 +946,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Friend Name Column
+        // Friend Name Column (full width)
         val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { rightMargin = dp(6) }
+                .apply { rightMargin = dp(8) }
         }
         val nameTv = TextView(this).apply {
             text = displayName
             textSize = 16f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
         infoCol.addView(nameTv)
@@ -955,10 +967,58 @@ class MainActivity : AppCompatActivity() {
                 text = "ชื่อเดิม: ${contact.name}"
                 textSize = 11f
                 setTextColor(COL_SUBTEXT)
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             }
             infoCol.addView(origSub)
+        }
+
+        headerRow.addView(avatarView)
+        headerRow.addView(infoCol)
+
+        if (unreadCount > 0) {
+            val unreadPill = TextView(this).apply {
+                text = unreadCount.toString()
+                textSize = 11f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(COL_BG)
+                background = pillDrawable(COL_EMERALD, COL_EMERALD)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = dp(8) }
+            }
+            headerRow.addView(unreadPill)
+        }
+
+        val chevronTv = TextView(this).apply {
+            text = if (isExpanded) "▴" else "▾"
+            textSize = 16f
+            setTextColor(COL_SUBTEXT)
+            setPadding(dp(6), dp(4), dp(4), dp(4))
+        }
+        headerRow.addView(chevronTv)
+        card.addView(headerRow)
+
+        // Expandable Row 2: Action buttons
+        val actionContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (isExpanded) View.VISIBLE else View.GONE
+        }
+        val divider = View(this).apply {
+            setBackgroundColor(COL_BORDER)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1),
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
         // Direct 1:1 Chat Button ("💬 แชท" + Unread Badge)
@@ -979,9 +1039,10 @@ class MainActivity : AppCompatActivity() {
             minHeight = 0
             minimumHeight = 0
             layoutParams = LinearLayout.LayoutParams(
+                0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(6) }
+                1f,
+            ).apply { rightMargin = dp(8) }
             setOnClickListener { openDirectChat(contact) }
         }
 
@@ -999,9 +1060,10 @@ class MainActivity : AppCompatActivity() {
             minHeight = 0
             minimumHeight = 0
             layoutParams = LinearLayout.LayoutParams(
+                0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(2) }
+                1f,
+            ).apply { rightMargin = dp(6) }
             setOnClickListener { dialContact(contact) }
         }
 
@@ -1014,19 +1076,19 @@ class MainActivity : AppCompatActivity() {
             setTextColor(COL_SUBTEXT)
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(dp(6), dp(6), dp(6), dp(6))
-            minWidth = dp(32)
-            minimumWidth = dp(32)
+            minWidth = dp(36)
+            minimumWidth = dp(36)
             minHeight = dp(38)
             minimumHeight = dp(38)
             setOnClickListener { view -> showContactOverflowMenu(view, contact) }
         }
 
-        row.addView(avatarView)
-        row.addView(infoCol)
-        row.addView(chatBtn)
-        row.addView(callBtn)
-        row.addView(moreBtn)
-        card.addView(row)
+        actionRow.addView(chatBtn)
+        actionRow.addView(callBtn)
+        actionRow.addView(moreBtn)
+        actionContainer.addView(divider)
+        actionContainer.addView(actionRow)
+        card.addView(actionContainer)
         return card
     }
 
