@@ -29,6 +29,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -36,6 +37,7 @@ import android.text.TextWatcher
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
 import android.widget.Button
@@ -59,6 +61,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -70,12 +73,15 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val POLL_INTERVAL_MS = 150L
+        private const val POLL_INTERVAL_MS = 200L
         private const val TIMER_INTERVAL_MS = 1000L
         private const val PREFS_NICKNAMES = "p2ptalk_contact_nicknames"
         private const val MESSAGE_CHANNEL_ID = "p2ptalk_messages"
         const val EXTRA_OPEN_CHAT_PEER_FP = "open_chat_peer_fp"
         const val EXTRA_OPEN_CHAT_PEER_NAME = "open_chat_peer_name"
+        const val EXTRA_INCOMING_CALL = "incoming_call"
+        const val EXTRA_INCOMING_CALLER = "incoming_caller"
+        const val EXTRA_INCOMING_FP = "incoming_fp"
 
         private val QUICK_EMOJIS = listOf(
             "😊", "😂", "🥰", "😍", "😎",
@@ -129,7 +135,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var contactsCountLabel: TextView
     private lateinit var contactsListContainer: LinearLayout
     private var cachedContacts: List<ContactSummary> = emptyList()
-    private val unreadCountsByPeer = mutableMapOf<String, Int>()
 
     // Direct 1:1 Chat Overlay (Task J2.4)
     private lateinit var directChatOverlay: LinearLayout
@@ -262,9 +267,17 @@ class MainActivity : AppCompatActivity() {
         sendPickedDirectFile(targetContact, uri)
     }
 
-    private val eventPoller = object : Runnable {
+    private val uiEventListener: (JSONObject) -> Unit = { ev ->
+        handleEngineEventOnUi(ev)
+    }
+
+    private val fallbackEventPoller = object : Runnable {
         override fun run() {
-            pollEngineEvents()
+            if (!CallForegroundService.isPollerActive) {
+                worker.execute {
+                    TalkEngineManager.pollAndDispatchEvents(applicationContext)
+                }
+            }
             mainHandler.postDelayed(this, POLL_INTERVAL_MS)
         }
     }
@@ -298,11 +311,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyLockScreenWakeupFlags()
         createMessageNotificationChannel()
         buildDarkNavyUi()
         setupBackNavigation()
         requestRequiredPermissions()
         captureChatIntentExtras(intent)
+        captureIncomingCallIntentExtras(intent)
 
         TalkEngineManager.onExternalHangupCallback = {
             runOnUiThread {
@@ -317,17 +332,27 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         captureChatIntentExtras(intent)
+        captureIncomingCallIntentExtras(intent)
         tryOpenPendingDirectChatFromIntent()
     }
 
     override fun onResume() {
         super.onResume()
-        mainHandler.removeCallbacks(eventPoller)
-        mainHandler.post(eventPoller)
+        TalkEngineManager.isActivityForeground = true
+        TalkEngineManager.attachUiEventListener(uiEventListener)
+        mainHandler.removeCallbacks(fallbackEventPoller)
+        mainHandler.post(fallbackEventPoller)
         updateListenBadgeUi()
+        renderContactListFromCache()
         syncCallControlsUi()
 
-        if (TalkEngineManager.inCall && callOverlay.visibility != View.VISIBLE) {
+        val pendingCaller = TalkEngineManager.pendingIncomingCaller
+        if (!pendingCaller.isNullOrBlank() && !TalkEngineManager.inCall && callOverlay.visibility != View.VISIBLE) {
+            showIncomingOverlay(
+                pendingCaller,
+                TalkEngineManager.pendingIncomingFingerprint.orEmpty(),
+            )
+        } else if (TalkEngineManager.inCall && callOverlay.visibility != View.VISIBLE) {
             val peer = TalkEngineManager.activePeerName ?: "คู่สาย"
             showActiveCallOverlay(peer, isDialing = false)
             startCallTimerIfNeeded()
@@ -335,12 +360,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        mainHandler.removeCallbacks(eventPoller)
+        TalkEngineManager.isActivityForeground = false
+        TalkEngineManager.detachUiEventListener(uiEventListener)
+        mainHandler.removeCallbacks(fallbackEventPoller)
         super.onPause()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(eventPoller)
+        TalkEngineManager.isActivityForeground = false
+        TalkEngineManager.detachUiEventListener(uiEventListener)
+        mainHandler.removeCallbacks(fallbackEventPoller)
         mainHandler.removeCallbacks(callTimerRunnable)
         stopRingtoneAndRingback()
         TalkEngineManager.onExternalHangupCallback = null
@@ -421,12 +450,15 @@ class MainActivity : AppCompatActivity() {
                         when (listenRes) {
                             is NativeTalkBridge.JniResult.Ok -> {
                                 TalkEngineManager.isListening = true
+                                CallForegroundService.startStandby(applicationContext)
                             }
                             is NativeTalkBridge.JniResult.Err -> {
                                 TalkEngineManager.isListening = false
                                 listenError = listenRes.error
                             }
                         }
+                    } else if (handle != 0L && TalkEngineManager.isListening) {
+                        CallForegroundService.startStandby(applicationContext)
                     }
                     runOnUiThread {
                         currentIdentity = id
@@ -450,13 +482,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleListenState() {
+    private fun toggleListenState(enable: Boolean? = null) {
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) {
             toast("ระบบยังไม่พร้อมใช้งาน")
             return
         }
-        val nextEnable = !TalkEngineManager.isListening
+        val nextEnable = enable ?: !TalkEngineManager.isListening
         if (nextEnable && !hasMicPermission()) {
             requestRequiredPermissions()
         }
@@ -473,6 +505,11 @@ class MainActivity : AppCompatActivity() {
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         TalkEngineManager.isListening = nextEnable
+                        if (nextEnable) {
+                            CallForegroundService.startStandby(applicationContext)
+                        } else {
+                            CallForegroundService.stopStandby(applicationContext)
+                        }
                         updateListenBadgeUi()
                         toast(if (nextEnable) "เปิดโหมดพร้อมรับสายแล้ว" else "ปิดรับสายชั่วคราว")
                     }
@@ -752,7 +789,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildContactCard(contact: ContactSummary): View {
         val displayName = resolveContactDisplayName(contact)
-        val unreadCount = unreadCountsByPeer[contact.peerFingerprint.lowercase(Locale.US)] ?: 0
+        val unreadCount = TalkEngineManager.getUnreadCount(contact.peerFingerprint)
         val card = makeCard().apply {
             setPadding(dp(14), dp(12), dp(10), dp(12))
         }
@@ -1448,6 +1485,21 @@ class MainActivity : AppCompatActivity() {
         renameRow.addView(regenBtn)
         advancedContentContainer.addView(renameRow)
 
+        val batteryOptBtn = makeActionButton(
+            "🔋 ตั้งค่าทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)",
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            setOnClickListener { openBatteryOptimizationSettings() }
+        }
+        advancedContentContainer.addView(batteryOptBtn)
+
         advHeaderRow.setOnClickListener {
             advancedExpanded = !advancedExpanded
             advancedContentContainer.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
@@ -2031,6 +2083,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showIncomingOverlay(callerName: String, fingerprint: String) {
+        applyLockScreenWakeupFlags()
         val displayName = resolveCallerDisplayName(callerName, fingerprint)
         pendingIncomingCaller = displayName
         pendingIncomingFingerprint = fingerprint
@@ -2246,6 +2299,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun acceptIncomingCall() {
         stopRingtoneAndRingback()
+        CallForegroundService.dismissIncomingCallAlert(applicationContext)
         if (!hasMicPermission()) {
             requestRequiredPermissions()
             toast("กรุณาอนุญาตไมโครโฟนก่อนรับสาย")
@@ -2253,7 +2307,7 @@ class MainActivity : AppCompatActivity() {
         }
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
-        val caller = pendingIncomingCaller ?: "คู่สาย"
+        val caller = pendingIncomingCaller ?: TalkEngineManager.pendingIncomingCaller ?: "คู่สาย"
         hangupRequested = false
 
         worker.execute {
@@ -2265,6 +2319,8 @@ class MainActivity : AppCompatActivity() {
                     is NativeTalkBridge.JniResult.Ok -> {
                         pendingIncomingCaller = null
                         pendingIncomingFingerprint = null
+                        TalkEngineManager.pendingIncomingCaller = null
+                        TalkEngineManager.pendingIncomingFingerprint = null
                         TalkEngineManager.startCallMedia(applicationContext, caller)
                         showActiveCallOverlay(caller, isDialing = false)
                         startCallTimerIfNeeded()
@@ -2282,6 +2338,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun rejectIncomingCall() {
         stopRingtoneAndRingback()
+        CallForegroundService.dismissIncomingCallAlert(applicationContext)
+        TalkEngineManager.pendingIncomingCaller = null
+        TalkEngineManager.pendingIncomingFingerprint = null
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
         hideCallOverlay("ปฏิเสธสายแล้ว")
@@ -2341,135 +2400,184 @@ class MainActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------------------
-    // Event Polling (150 ms)
+    // Lock-Screen Wakeup & Battery Optimization Helpers
     // -------------------------------------------------------------------------
-    private fun pollEngineEvents() {
-        val handle = TalkEngineManager.engineHandle
-        if (handle == 0L) return
+    private fun applyLockScreenWakeupFlags() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+    }
 
-        val raw = NativeTalkBridge.nativePollEventsJson(handle)
-        val parsed = NativeTalkBridge.parseArrayEnvelope(raw)
-        if (parsed !is NativeTalkBridge.JniResult.Ok) return
+    private fun captureIncomingCallIntentExtras(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_INCOMING_CALL, false)) {
+            val caller = intent.getStringExtra(EXTRA_INCOMING_CALLER).orEmpty()
+                .ifBlank { TalkEngineManager.pendingIncomingCaller ?: "Unknown" }
+            val fp = intent.getStringExtra(EXTRA_INCOMING_FP).orEmpty()
+                .ifBlank { TalkEngineManager.pendingIncomingFingerprint.orEmpty() }
+            intent.removeExtra(EXTRA_INCOMING_CALL)
+            intent.removeExtra(EXTRA_INCOMING_CALLER)
+            intent.removeExtra(EXTRA_INCOMING_FP)
 
-        val events: JSONArray = parsed.data
-        for (i in 0 until events.length()) {
-            val ev = events.optJSONObject(i) ?: continue
-            when (ev.optString("type", "")) {
-                "IncomingCall" -> {
-                    val caller = ev.optString("callerName", "Unknown")
-                    val fp = ev.optString("fingerprint", "")
-                    showIncomingOverlay(caller, fp)
-                }
-                "Connected" -> {
-                    stopRingtoneAndRingback()
-                    if (hangupRequested) continue
-                    val rawPeerName = ev.optString("peerName", "คู่สาย")
-                    val peerName = resolveCallerDisplayName(
-                        rawPeerName,
-                        pendingIncomingFingerprint.orEmpty()
+            applyLockScreenWakeupFlags()
+            if (::callOverlay.isInitialized && !TalkEngineManager.inCall) {
+                showIncomingOverlay(caller, fp)
+            }
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null),
+                )
+                startActivity(fallback)
+            } catch (_: Exception) {
+                toast("ไม่สามารถเปิดหน้าตั้งค่าแบตเตอรี่อัตโนมัติได้ กรุณาตั้งค่าในเมนู แอป > แบตเตอรี่ > ไม่จำกัด")
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Engine UI Event Dispatcher (Fed by CallForegroundService / TalkEngineManager)
+    // -------------------------------------------------------------------------
+    private fun handleEngineEventOnUi(ev: JSONObject) {
+        when (ev.optString("type", "")) {
+            "IncomingCall" -> {
+                val caller = ev.optString("callerName", "Unknown")
+                val fp = ev.optString("fingerprint", "")
+                showIncomingOverlay(caller, fp)
+            }
+            "Connected" -> {
+                stopRingtoneAndRingback()
+                CallForegroundService.dismissIncomingCallAlert(applicationContext)
+                if (hangupRequested) return
+                val rawPeerName = ev.optString("peerName", "คู่สาย")
+                val peerName = resolveCallerDisplayName(
+                    rawPeerName,
+                    pendingIncomingFingerprint
+                        ?: TalkEngineManager.pendingIncomingFingerprint.orEmpty()
+                )
+                currentRoute = ev.optString("route", "DIRECT").uppercase(Locale.US)
+                currentRttMs = if (ev.isNull("rttMs")) null else ev.optDouble("rttMs")
+                currentEpoch = ev.optInt("epoch", 1)
+
+                pendingIncomingCaller = null
+                pendingIncomingFingerprint = null
+                TalkEngineManager.pendingIncomingCaller = null
+                TalkEngineManager.pendingIncomingFingerprint = null
+
+                if (!TalkEngineManager.inCall) {
+                    TalkEngineManager.startCallMedia(applicationContext, peerName)
+                } else {
+                    TalkEngineManager.activePeerName = peerName
+                    CallForegroundService.updateCall(
+                        applicationContext,
+                        peerName,
+                        buildTelemetrySummary(),
                     )
-                    currentRoute = ev.optString("route", "DIRECT").uppercase(Locale.US)
-                    currentRttMs = if (ev.isNull("rttMs")) null else ev.optDouble("rttMs")
-                    currentEpoch = ev.optInt("epoch", 1)
-
-                    pendingIncomingCaller = null
-                    pendingIncomingFingerprint = null
-
-                    if (!TalkEngineManager.inCall) {
-                        TalkEngineManager.startCallMedia(applicationContext, peerName)
-                    } else {
-                        TalkEngineManager.activePeerName = peerName
-                        CallForegroundService.updateCall(
-                            applicationContext,
-                            peerName,
-                            buildTelemetrySummary(),
-                        )
-                    }
-                    showActiveCallOverlay(peerName, isDialing = false)
-                    startCallTimerIfNeeded()
-                    updateCallStatusBadge()
                 }
-                "Chat" -> {
-                    val text = ev.optString("text", "")
-                    val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
-                    val sender = TalkEngineManager.activePeerName ?: "เพื่อน"
-                    appendChatBubble(sender, text, ts, isMine = false)
-                    if (!isInCallChatOpen) {
-                        unreadChatCount += 1
-                        updateChatToggleButton()
-                    }
+                showActiveCallOverlay(peerName, isDialing = false)
+                startCallTimerIfNeeded()
+                updateCallStatusBadge()
+            }
+            "Chat" -> {
+                val text = ev.optString("text", "")
+                val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
+                val sender = TalkEngineManager.activePeerName ?: "เพื่อน"
+                appendChatBubble(sender, text, ts, isMine = false)
+                if (!isInCallChatOpen) {
+                    unreadChatCount += 1
+                    updateChatToggleButton()
                 }
-                "DirectMessage" -> {
-                    val id = ev.optString("id", "")
-                    val peerFp = ev.optString("peerFingerprint", "")
-                    val peerName = ev.optString("peerName", "เพื่อน")
-                    val text = ev.optString("text", "")
-                    val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
-                    val record = ChatRecordItem(
-                        id = id,
-                        peerFingerprint = peerFp,
-                        direction = "in",
-                        kind = "text",
-                        text = text,
-                        fileName = null,
-                        filePath = null,
-                        fileSize = null,
-                        sha256 = null,
-                        ts = ts,
-                        status = "received",
+            }
+            "DirectMessage" -> {
+                val id = ev.optString("id", "")
+                val peerFp = ev.optString("peerFingerprint", "")
+                val peerName = ev.optString("peerName", "เพื่อน")
+                val text = ev.optString("text", "")
+                val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
+                val record = ChatRecordItem(
+                    id = id,
+                    peerFingerprint = peerFp,
+                    direction = "in",
+                    kind = "text",
+                    text = text,
+                    fileName = null,
+                    filePath = null,
+                    fileSize = null,
+                    sha256 = null,
+                    ts = ts,
+                    status = "received",
+                )
+                handleIncomingDirectRecord(peerFp, peerName, record)
+            }
+            "DirectFileReceived" -> {
+                val id = ev.optString("id", "")
+                val peerFp = ev.optString("peerFingerprint", "")
+                val peerName = ev.optString("peerName", "เพื่อน")
+                val fileName = ev.optString("fileName", "file.bin")
+                val filePath = ev.optString("filePath", "")
+                val fileSize = ev.optLong("fileSize", 0L)
+                val sha256 = ev.optString("sha256", "")
+                val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
+                val record = ChatRecordItem(
+                    id = id,
+                    peerFingerprint = peerFp,
+                    direction = "in",
+                    kind = "file",
+                    text = null,
+                    fileName = fileName,
+                    filePath = filePath,
+                    fileSize = fileSize,
+                    sha256 = sha256,
+                    ts = ts,
+                    status = "received",
+                )
+                handleIncomingDirectRecord(peerFp, peerName, record)
+            }
+            "Rekeyed" -> {
+                currentEpoch = ev.optInt("epoch", currentEpoch + 1)
+                updateCallStatusBadge()
+                appendSystemMessage("คู่สายหมุนคีย์ PQ-Hybrid แล้ว (Epoch $currentEpoch)")
+                TalkEngineManager.activePeerName?.let { peer ->
+                    CallForegroundService.updateCall(
+                        applicationContext,
+                        peer,
+                        buildTelemetrySummary(),
                     )
-                    handleIncomingDirectRecord(peerFp, peerName, record)
                 }
-                "DirectFileReceived" -> {
-                    val id = ev.optString("id", "")
-                    val peerFp = ev.optString("peerFingerprint", "")
-                    val peerName = ev.optString("peerName", "เพื่อน")
-                    val fileName = ev.optString("fileName", "file.bin")
-                    val filePath = ev.optString("filePath", "")
-                    val fileSize = ev.optLong("fileSize", 0L)
-                    val sha256 = ev.optString("sha256", "")
-                    val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
-                    val record = ChatRecordItem(
-                        id = id,
-                        peerFingerprint = peerFp,
-                        direction = "in",
-                        kind = "file",
-                        text = null,
-                        fileName = fileName,
-                        filePath = filePath,
-                        fileSize = fileSize,
-                        sha256 = sha256,
-                        ts = ts,
-                        status = "received",
-                    )
-                    handleIncomingDirectRecord(peerFp, peerName, record)
-                }
-                "Rekeyed" -> {
-                    currentEpoch = ev.optInt("epoch", currentEpoch + 1)
-                    updateCallStatusBadge()
-                    appendSystemMessage("คู่สายหมุนคีย์ PQ-Hybrid แล้ว (Epoch $currentEpoch)")
-                    TalkEngineManager.activePeerName?.let { peer ->
-                        CallForegroundService.updateCall(
-                            applicationContext,
-                            peer,
-                            buildTelemetrySummary(),
-                        )
-                    }
-                }
-                "Muted" -> {
-                    val peerMuted = ev.optBoolean("muted", false)
-                    appendSystemMessage(if (peerMuted) "คู่สายปิดไมโครโฟน" else "คู่สายเปิดไมโครโฟน")
-                }
-                "Hangup" -> {
-                    val reason = ev.optString("reason", "")
+            }
+            "Muted" -> {
+                val peerMuted = ev.optBoolean("muted", false)
+                appendSystemMessage(if (peerMuted) "คู่สายปิดไมโครโฟน" else "คู่สายเปิดไมโครโฟน")
+            }
+            "Hangup" -> {
+                CallForegroundService.dismissIncomingCallAlert(applicationContext)
+                TalkEngineManager.pendingIncomingCaller = null
+                TalkEngineManager.pendingIncomingFingerprint = null
+                if (TalkEngineManager.inCall) {
                     TalkEngineManager.stopCallMedia(applicationContext)
-                    val msg = if (reason.isNotBlank()) "จบการสนทนา ($reason)" else "จบการสนทนา"
-                    hideCallOverlay(msg)
                 }
-                "Error" -> {
-                    val msg = ev.optString("message", "เกิดข้อผิดพลาด")
-                    appendSystemMessage("แจ้งเตือนระบบ: $msg")
-                }
+                val reason = ev.optString("reason", "")
+                val msg = if (reason.isNotBlank()) "จบการสนทนา ($reason)" else "จบการสนทนา"
+                hideCallOverlay(msg)
+            }
+            "Error" -> {
+                val msg = ev.optString("message", "เกิดข้อผิดพลาด")
+                appendSystemMessage("แจ้งเตือนระบบ: $msg")
             }
         }
     }
@@ -2863,7 +2971,7 @@ class MainActivity : AppCompatActivity() {
     private fun openDirectChat(contact: ContactSummary) {
         activeDirectChatContact = contact
         val key = contact.peerFingerprint.lowercase(Locale.US)
-        if (unreadCountsByPeer.remove(key) != null) {
+        if (TalkEngineManager.clearUnread(contact.peerFingerprint)) {
             renderContactListFromCache()
         }
         NotificationManagerCompat.from(this).cancel(key.hashCode())
@@ -3422,7 +3530,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (key.isNotEmpty()) {
-            unreadCountsByPeer[key] = (unreadCountsByPeer[key] ?: 0) + 1
+            TalkEngineManager.incrementUnread(peerFingerprint)
             renderContactListFromCache()
         }
 

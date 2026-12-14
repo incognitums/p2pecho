@@ -1,5 +1,6 @@
 package com.incognitums.p2ptalk
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,29 +8,101 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
- * Foreground microphone service keeping the PQ-Hybrid QUIC voice session alive
- * when the screen is locked or the user switches away, with a one-tap Hangup action.
+ * Dual-mode foreground service supporting:
+ * 1) Silent background Standby (`FOREGROUND_SERVICE_TYPE_DATA_SYNC`, no microphone active)
+ *    with a 200 ms native event poller, lock-screen full-screen incoming call wakeup,
+ *    and background message/file notifications.
+ * 2) Active PQ-Hybrid Voice Call (`FOREGROUND_SERVICE_TYPE_MICROPHONE`), smoothly
+ *    downgrading back to Standby on hangup when listening remains enabled.
  */
 class CallForegroundService : Service() {
 
     companion object {
-        private const val CHANNEL_ID = "p2ptalk_call_channel"
-        private const val NOTIF_ID = 3001
+        private const val STANDBY_CHANNEL_ID = "p2ptalk_standby"
+        private const val CALL_CHANNEL_ID = "p2ptalk_call_channel"
+        const val INCOMING_CALL_CHANNEL_ID = "p2ptalk_incoming_call"
+        const val MESSAGE_CHANNEL_ID = "p2ptalk_messages"
+
+        private const val FOREGROUND_NOTIF_ID = 3001
+        const val INCOMING_CALL_NOTIF_ID = 3002
+
+        private const val POLL_INTERVAL_MS = 200L
+
+        const val ACTION_START_STANDBY = "com.incognitums.p2ptalk.ACTION_START_STANDBY"
+        const val ACTION_STOP_STANDBY = "com.incognitums.p2ptalk.ACTION_STOP_STANDBY"
         const val ACTION_START_CALL = "com.incognitums.p2ptalk.ACTION_START_CALL"
         const val ACTION_UPDATE_CALL = "com.incognitums.p2ptalk.ACTION_UPDATE_CALL"
+        const val ACTION_STOP_CALL = "com.incognitums.p2ptalk.ACTION_STOP_CALL"
         const val ACTION_HANGUP = "com.incognitums.p2ptalk.ACTION_HANGUP"
+        const val ACTION_REJECT_INCOMING = "com.incognitums.p2ptalk.ACTION_REJECT_INCOMING"
+
         const val EXTRA_PEER_NAME = "peer_name"
         const val EXTRA_SUBTITLE = "subtitle"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var isPollerActive: Boolean = false
+            private set
+
+        private val ringerLock = Any()
+        private var sharedRingtone: Ringtone? = null
+        private var sharedVibrator: Vibrator? = null
+        private var sharedFallbackTone: ToneGenerator? = null
+
+        fun startStandby(context: Context) {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+                action = ACTION_START_STANDBY
+            }
+            try {
+                ContextCompat.startForegroundService(appCtx, intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun stopStandby(context: Context) {
+            val appCtx = context.applicationContext
+            if (!isRunning) return
+            val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+                action = ACTION_STOP_STANDBY
+            }
+            try {
+                appCtx.startService(intent)
+            } catch (_: Exception) {
+                try {
+                    appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         fun startCall(context: Context, peerName: String, subtitle: String) {
             val appCtx = context.applicationContext
@@ -38,7 +111,10 @@ class CallForegroundService : Service() {
                 putExtra(EXTRA_PEER_NAME, peerName)
                 putExtra(EXTRA_SUBTITLE, subtitle)
             }
-            ContextCompat.startForegroundService(appCtx, intent)
+            try {
+                ContextCompat.startForegroundService(appCtx, intent)
+            } catch (_: Exception) {
+            }
         }
 
         fun updateCall(context: Context, peerName: String, subtitle: String) {
@@ -56,22 +132,337 @@ class CallForegroundService : Service() {
 
         fun stopCall(context: Context) {
             val appCtx = context.applicationContext
+            if (!isRunning) return
+            val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+                action = ACTION_STOP_CALL
+            }
             try {
-                appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+                appCtx.startService(intent)
             } catch (_: Exception) {
+                if (!TalkEngineManager.isListening) {
+                    try {
+                        appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        fun ensureNotificationChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val appCtx = context.applicationContext
+            val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+
+            // 1) Silent Standby Channel
+            val standbyChannel = NotificationChannel(
+                STANDBY_CHANNEL_ID,
+                "p2ptalk Background Standby",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "โหมดรอรับสายและข้อความเข้ารหัส PQ-Hybrid เบื้องหลังแบบเงียบ"
+                setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(standbyChannel)
+
+            // 2) Active Voice Call Channel
+            val callChannel = NotificationChannel(
+                CALL_CHANNEL_ID,
+                "p2ptalk Active Voice Call",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Keeps encrypted PQ-Hybrid voice calls active in the background"
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(callChannel)
+
+            // 3) High-Priority Incoming Call Channel (Lock-screen wakeup)
+            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val incomingChannel = NotificationChannel(
+                INCOMING_CALL_CHANNEL_ID,
+                "p2ptalk Incoming Calls",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "แจ้งเตือนสายเรียกเข้าแบบเต็มหน้าจอแม้ล็อกจออยู่"
+                setShowBadge(true)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 600, 600)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                if (ringtoneUri != null) {
+                    setSound(
+                        ringtoneUri,
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build(),
+                    )
+                }
+            }
+            nm.createNotificationChannel(incomingChannel)
+
+            // 4) Direct Messages & Files Channel
+            val msgChannel = NotificationChannel(
+                MESSAGE_CHANNEL_ID,
+                "p2ptalk Direct Messages & Files",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่"
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 220, 120, 220)
+                setShowBadge(true)
+            }
+            nm.createNotificationChannel(msgChannel)
+        }
+
+        fun startIncomingAlert(context: Context) {
+            val appCtx = context.applicationContext
+            synchronized(ringerLock) {
+                if (sharedRingtone != null || sharedVibrator != null || sharedFallbackTone != null) {
+                    return
+                }
+                var started = false
+                try {
+                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                    if (uri != null) {
+                        val rt = RingtoneManager.getRingtone(appCtx, uri)
+                        if (rt != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                rt.audioAttributes = AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                    .build()
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                rt.isLooping = true
+                            }
+                            rt.play()
+                            sharedRingtone = rt
+                            started = true
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+
+                if (!started) {
+                    try {
+                        val tg = ToneGenerator(AudioManager.STREAM_RING, 95)
+                        tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 1500)
+                        sharedFallbackTone = tg
+                    } catch (_: Exception) {
+                    }
+                }
+
+                try {
+                    val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                        vm.defaultVibrator
+                    } else {
+                        @Suppress("DEPRECATION")
+                        appCtx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                    }
+                    sharedVibrator = vib
+                    val pattern = longArrayOf(0, 600, 600)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vib.vibrate(pattern, 0)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        fun stopIncomingAlert() {
+            synchronized(ringerLock) {
+                try {
+                    sharedRingtone?.stop()
+                } catch (_: Exception) {
+                }
+                sharedRingtone = null
+
+                try {
+                    sharedFallbackTone?.stopTone()
+                    sharedFallbackTone?.release()
+                } catch (_: Exception) {
+                }
+                sharedFallbackTone = null
+
+                try {
+                    sharedVibrator?.cancel()
+                } catch (_: Exception) {
+                }
+                sharedVibrator = null
+            }
+        }
+
+        fun dismissIncomingCallAlert(context: Context) {
+            stopIncomingAlert()
+            try {
+                NotificationManagerCompat.from(context.applicationContext)
+                    .cancel(INCOMING_CALL_NOTIF_ID)
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun buildIncomingCallIntent(
+            context: Context,
+            callerName: String,
+            fingerprint: String,
+        ): Intent {
+            return Intent(context.applicationContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_INCOMING_CALL, true)
+                putExtra(MainActivity.EXTRA_INCOMING_CALLER, callerName)
+                putExtra(MainActivity.EXTRA_INCOMING_FP, fingerprint)
+            }
+        }
+
+        fun handleBackgroundIncomingCall(
+            context: Context,
+            callerName: String,
+            fingerprint: String,
+        ) {
+            val appCtx = context.applicationContext
+            ensureNotificationChannels(appCtx)
+            startIncomingAlert(appCtx)
+
+            val fullScreenIntent = buildIncomingCallIntent(appCtx, callerName, fingerprint)
+            val canNotify = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    appCtx,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+
+            if (canNotify) {
+                val fullScreenPending = PendingIntent.getActivity(
+                    appCtx,
+                    201,
+                    fullScreenIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+
+                val rejectIntent = Intent(appCtx, CallForegroundService::class.java).apply {
+                    action = ACTION_REJECT_INCOMING
+                }
+                val rejectPending = PendingIntent.getService(
+                    appCtx,
+                    202,
+                    rejectIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+
+                val notification = NotificationCompat.Builder(appCtx, INCOMING_CALL_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                    .setContentTitle("📞 สายเรียกเข้า · $callerName")
+                    .setContentText("สายสนทนาเข้ารหัส PQ-Hybrid 1:1")
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setContentIntent(fullScreenPending)
+                    .setFullScreenIntent(fullScreenPending, true)
+                    .addAction(
+                        android.R.drawable.ic_menu_close_clear_cancel,
+                        "ปฏิเสธ",
+                        rejectPending,
+                    )
+                    .addAction(
+                        android.R.drawable.ic_menu_call,
+                        "รับสาย",
+                        fullScreenPending,
+                    )
+                    .build()
+
+                try {
+                    NotificationManagerCompat.from(appCtx).notify(INCOMING_CALL_NOTIF_ID, notification)
+                } catch (_: SecurityException) {
+                }
+            }
+
+            try {
+                appCtx.startActivity(fullScreenIntent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun handleBackgroundDirectMessage(
+            context: Context,
+            peerFingerprint: String,
+            displayPeerName: String,
+            bodyText: String,
+        ) {
+            val appCtx = context.applicationContext
+            ensureNotificationChannels(appCtx)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+            }
+
+            val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_FP, peerFingerprint)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_NAME, displayPeerName)
+            }
+            val reqCode = (peerFingerprint.ifEmpty { displayPeerName }.hashCode() and 0x7FFFFFFF)
+            val pendingIntent = PendingIntent.getActivity(
+                appCtx,
+                reqCode,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val notif = NotificationCompat.Builder(appCtx, MESSAGE_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle("💬 $displayPeerName")
+                .setContentText(bodyText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            try {
+                val notifId = peerFingerprint.lowercase(Locale.US).ifEmpty { displayPeerName }.hashCode()
+                NotificationManagerCompat.from(appCtx).notify(notifId, notif)
+            } catch (_: SecurityException) {
             }
         }
     }
 
-    private var wakeLock: PowerManager.WakeLock? = null
+    private var callWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    private var pollScheduler: ScheduledExecutorService? = null
+    private var pollTask: ScheduledFuture<*>? = null
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        isRunning = true
+        ensureNotificationChannels(applicationContext)
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "p2ptalk:call_wakelock").apply {
+        callWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "p2ptalk:call_wakelock").apply {
             setReferenceCounted(false)
         }
 
@@ -82,53 +473,221 @@ class CallForegroundService : Service() {
             @Suppress("DEPRECATION")
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
         }
-        wifiLock = wm.createWifiLock(wifiMode, "p2ptalk:call_wifilock").apply {
+        wifiLock = wm.createWifiLock(wifiMode, "p2ptalk:standby_call_wifilock").apply {
             setReferenceCounted(false)
+        }
+
+        pollScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "p2ptalk-event-poller").apply { isDaemon = true }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_HANGUP) {
-            TalkEngineManager.hangupActiveCall(applicationContext)
-            stopForegroundCompat()
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        val action = intent?.action
 
-        val peerName = intent?.getStringExtra(EXTRA_PEER_NAME)
-            ?.takeIf { it.isNotBlank() }
-            ?: TalkEngineManager.activePeerName
-            ?: "Peer"
-        val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)
-            ?.takeIf { it.isNotBlank() }
-            ?: "X25519 + ML-KEM-768 · Voice & Chat"
+        when (action) {
+            ACTION_HANGUP -> {
+                dismissIncomingCallAlert(applicationContext)
+                TalkEngineManager.hangupActiveCall(applicationContext)
+                return if (TalkEngineManager.isListening) {
+                    enterStandbyMode()
+                } else {
+                    shutdownServiceCompletely()
+                }
+            }
 
-        acquireLocks()
-        val notification = buildCallNotification(peerName, subtitle)
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-            0
+            ACTION_REJECT_INCOMING -> {
+                dismissIncomingCallAlert(applicationContext)
+                TalkEngineManager.pendingIncomingCaller = null
+                TalkEngineManager.pendingIncomingFingerprint = null
+                val handle = TalkEngineManager.engineHandle
+                if (handle != 0L) {
+                    pollScheduler?.execute {
+                        try {
+                            NativeTalkBridge.nativeRejectIncoming(handle, "declined")
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                TalkEngineManager.onExternalHangupCallback?.invoke()
+                return if (TalkEngineManager.inCall) {
+                    START_STICKY
+                } else if (TalkEngineManager.isListening) {
+                    enterStandbyMode()
+                } else {
+                    shutdownServiceCompletely()
+                }
+            }
+
+            ACTION_STOP_STANDBY -> {
+                if (TalkEngineManager.inCall) {
+                    return START_STICKY
+                }
+                return shutdownServiceCompletely()
+            }
+
+            ACTION_STOP_CALL -> {
+                dismissIncomingCallAlert(applicationContext)
+                return if (TalkEngineManager.isListening) {
+                    enterStandbyMode()
+                } else {
+                    shutdownServiceCompletely()
+                }
+            }
+
+            ACTION_START_CALL, ACTION_UPDATE_CALL -> {
+                dismissIncomingCallAlert(applicationContext)
+                val peerName = intent.getStringExtra(EXTRA_PEER_NAME)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: TalkEngineManager.activePeerName
+                    ?: "Peer"
+                val subtitle = intent.getStringExtra(EXTRA_SUBTITLE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "X25519 + ML-KEM-768 · Voice & Chat"
+                return enterActiveCallMode(peerName, subtitle)
+            }
+
+            ACTION_START_STANDBY -> {
+                if (TalkEngineManager.inCall) {
+                    val peerName = TalkEngineManager.activePeerName ?: "Peer"
+                    return enterActiveCallMode(peerName, "🔒 X25519+ML-KEM-768 · Active Call")
+                }
+                return enterStandbyMode()
+            }
+
+            else -> {
+                // OS restarted service via START_STICKY with null intent
+                ensureEngineListeningOnRestart()
+                return enterStandbyMode()
+            }
         }
-        ServiceCompat.startForeground(this, NOTIF_ID, notification, serviceType)
-        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        releaseLocks()
+        stopEventPoller()
+        dismissIncomingCallAlert(applicationContext)
+        releaseCallWakeLock()
+        releaseWifiLock()
         stopForegroundCompat()
+        try {
+            pollScheduler?.shutdownNow()
+        } catch (_: Exception) {
+        }
+        pollScheduler = null
+        isRunning = false
+        isPollerActive = false
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun acquireLocks() {
+    private fun enterStandbyMode(): Int {
+        releaseCallWakeLock()
+        acquireWifiLock()
+
+        val notification = buildStandbyNotification()
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, FOREGROUND_NOTIF_ID, notification, serviceType)
+        startEventPollerIfNeeded()
+        return START_STICKY
+    }
+
+    private fun enterActiveCallMode(peerName: String, subtitle: String): Int {
+        acquireCallWakeLock()
+        acquireWifiLock()
+
+        val notification = buildCallNotification(peerName, subtitle)
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, FOREGROUND_NOTIF_ID, notification, serviceType)
+        startEventPollerIfNeeded()
+        return START_STICKY
+    }
+
+    private fun shutdownServiceCompletely(): Int {
+        stopEventPoller()
+        dismissIncomingCallAlert(applicationContext)
+        releaseCallWakeLock()
+        releaseWifiLock()
+        stopForegroundCompat()
+        stopSelf()
+        return START_NOT_STICKY
+    }
+
+    private fun ensureEngineListeningOnRestart() {
+        pollScheduler?.execute {
+            val initRes = TalkEngineManager.ensureInitialized(applicationContext)
+            if (initRes.isSuccess) {
+                val handle = TalkEngineManager.engineHandle
+                if (handle != 0L && !TalkEngineManager.isListening) {
+                    val listenRes = NativeTalkBridge.parseObjectEnvelope(
+                        NativeTalkBridge.nativeStartListen(handle)
+                    )
+                    if (listenRes is NativeTalkBridge.JniResult.Ok) {
+                        TalkEngineManager.isListening = true
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startEventPollerIfNeeded() {
+        val scheduler = pollScheduler ?: return
+        if (pollTask != null && pollTask?.isCancelled == false && pollTask?.isDone == false) {
+            isPollerActive = true
+            return
+        }
+        isPollerActive = true
+        pollTask = scheduler.scheduleWithFixedDelay(
+            {
+                try {
+                    if (TalkEngineManager.engineHandle != 0L) {
+                        TalkEngineManager.pollAndDispatchEvents(applicationContext)
+                    }
+                } catch (_: Exception) {
+                }
+            },
+            0L,
+            POLL_INTERVAL_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun stopEventPoller() {
+        isPollerActive = false
         try {
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(4 * 60 * 60 * 1000L)
+            pollTask?.cancel(false)
+        } catch (_: Exception) {
+        }
+        pollTask = null
+    }
+
+    private fun acquireCallWakeLock() {
+        try {
+            if (callWakeLock?.isHeld == false) {
+                callWakeLock?.acquire(4 * 60 * 60 * 1000L)
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun releaseCallWakeLock() {
+        try {
+            if (callWakeLock?.isHeld == true) {
+                callWakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun acquireWifiLock() {
         try {
             if (wifiLock?.isHeld == false) {
                 wifiLock?.acquire()
@@ -137,13 +696,7 @@ class CallForegroundService : Service() {
         }
     }
 
-    private fun releaseLocks() {
-        try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
-        } catch (_: Exception) {
-        }
+    private fun releaseWifiLock() {
         try {
             if (wifiLock?.isHeld == true) {
                 wifiLock?.release()
@@ -159,20 +712,28 @@ class CallForegroundService : Service() {
         }
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "p2ptalk Active Voice Call",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "Keeps encrypted PQ-Hybrid voice calls active in the background"
-                setShowBadge(false)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
-            nm.createNotificationChannel(channel)
+    private fun buildStandbyNotification(): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
+        val contentPending = PendingIntent.getActivity(
+            this,
+            100,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, STANDBY_CHANNEL_ID)
+            .setContentTitle("p2ptalk · พร้อมรับสายและแชท (PQ-Hybrid)")
+            .setContentText("รอรับสายสนทนาและข้อความเข้ารหัส 1:1")
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(contentPending)
+            .build()
     }
 
     private fun buildCallNotification(peerName: String, subtitle: String): Notification {
@@ -196,7 +757,7 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CALL_CHANNEL_ID)
             .setContentTitle("🔒 PQ-Hybrid Call · $peerName")
             .setContentText(subtitle)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)

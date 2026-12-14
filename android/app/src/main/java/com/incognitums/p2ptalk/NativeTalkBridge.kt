@@ -1,10 +1,16 @@
 package com.incognitums.p2ptalk
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Thin JNI wrapper bound 1:1 to the 25 `Java_com_incognitums_p2ptalk_NativeTalkBridge_*`
@@ -212,7 +218,13 @@ data class ChatRecordItem(
  * and active call state so `MainActivity` and `CallForegroundService` stay synchronized.
  */
 object TalkEngineManager {
+    private const val PREFS_NICKNAMES = "p2ptalk_contact_nicknames"
+    private const val MAX_QUEUED_UI_EVENTS = 256
+
     private val lock = Any()
+    private val pollLock = Any()
+    private val uiQueueLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     var engineHandle: Long = 0L
@@ -231,9 +243,240 @@ object TalkEngineManager {
     var isMuted: Boolean = false
 
     @Volatile
+    var isActivityForeground: Boolean = false
+
+    @Volatile
+    var pendingIncomingCaller: String? = null
+
+    @Volatile
+    var pendingIncomingFingerprint: String? = null
+
+    @Volatile
     var onExternalHangupCallback: (() -> Unit)? = null
 
+    @Volatile
+    var onUiEventListener: ((JSONObject) -> Unit)? = null
+
+    private val pendingUiEvents = ArrayDeque<JSONObject>()
+    private val unreadCountsByPeer = ConcurrentHashMap<String, Int>()
+
     private var audioEngine: VoiceAudioEngine? = null
+
+    fun isForegroundUnlocked(context: Context): Boolean {
+        if (!isActivityForeground) return false
+        val appCtx = context.applicationContext
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) return false
+        val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km != null && km.isKeyguardLocked) return false
+        return true
+    }
+
+    fun incrementUnread(peerFingerprint: String): Int {
+        val key = peerFingerprint.trim().lowercase(Locale.US)
+        if (key.isEmpty()) return 0
+        val next = (unreadCountsByPeer[key] ?: 0) + 1
+        unreadCountsByPeer[key] = next
+        return next
+    }
+
+    fun getUnreadCount(peerFingerprint: String): Int {
+        val key = peerFingerprint.trim().lowercase(Locale.US)
+        if (key.isEmpty()) return 0
+        return unreadCountsByPeer[key] ?: 0
+    }
+
+    fun clearUnread(peerFingerprint: String): Boolean {
+        val key = peerFingerprint.trim().lowercase(Locale.US)
+        if (key.isEmpty()) return false
+        return unreadCountsByPeer.remove(key) != null
+    }
+
+    fun resolvePeerDisplayName(
+        context: Context,
+        fallbackName: String,
+        fingerprint: String,
+    ): String {
+        val appCtx = context.applicationContext
+        val fpKey = fingerprint.trim().lowercase(Locale.US)
+        if (fpKey.isNotEmpty()) {
+            val prefs = appCtx.getSharedPreferences(
+                PREFS_NICKNAMES,
+                Context.MODE_PRIVATE,
+            )
+            prefs.getString(fpKey, null)?.takeIf { it.isNotBlank() }?.let { return it }
+
+            val handle = engineHandle
+            if (handle != 0L) {
+                val res = NativeTalkBridge.parseArrayEnvelope(
+                    NativeTalkBridge.nativeListContactsJson(handle)
+                )
+                if (res is NativeTalkBridge.JniResult.Ok) {
+                    val arr = res.data
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val c = ContactSummary.fromJson(obj)
+                        if (c.peerFingerprint.equals(fpKey, ignoreCase = true)) {
+                            return c.effectiveName
+                        }
+                    }
+                }
+            }
+        }
+        return fallbackName.ifBlank { "คู่สาย" }
+    }
+
+    fun attachUiEventListener(listener: (JSONObject) -> Unit) {
+        val drained: List<JSONObject>
+        synchronized(uiQueueLock) {
+            onUiEventListener = listener
+            drained = pendingUiEvents.toList()
+            pendingUiEvents.clear()
+        }
+        if (drained.isNotEmpty()) {
+            mainHandler.post {
+                val activeListener = onUiEventListener ?: return@post
+                for (ev in drained) {
+                    activeListener.invoke(ev)
+                }
+            }
+        }
+    }
+
+    fun detachUiEventListener(listener: (JSONObject) -> Unit) {
+        synchronized(uiQueueLock) {
+            if (onUiEventListener === listener) {
+                onUiEventListener = null
+            }
+        }
+    }
+
+    private fun enqueueUiEvent(ev: JSONObject) {
+        synchronized(uiQueueLock) {
+            if (pendingUiEvents.size >= MAX_QUEUED_UI_EVENTS) {
+                pendingUiEvents.removeFirst()
+            }
+            pendingUiEvents.addLast(ev)
+        }
+    }
+
+    /**
+     * Single entry point for polling native engine events. Synchronized so duplicate
+     * polling across ForegroundService and Activity can never occur.
+     */
+    fun pollAndDispatchEvents(context: Context) {
+        val handle = engineHandle
+        if (handle == 0L) return
+        val appCtx = context.applicationContext
+
+        synchronized(pollLock) {
+            val raw = NativeTalkBridge.nativePollEventsJson(handle)
+            val parsed = NativeTalkBridge.parseArrayEnvelope(raw)
+            if (parsed !is NativeTalkBridge.JniResult.Ok) return
+
+            val events: JSONArray = parsed.data
+            if (events.length() == 0) return
+
+            val foregroundUnlocked = isForegroundUnlocked(appCtx)
+            val activeListener = onUiEventListener
+
+            for (i in 0 until events.length()) {
+                val ev = events.optJSONObject(i) ?: continue
+                if (foregroundUnlocked && activeListener != null) {
+                    mainHandler.post {
+                        val currentListener = onUiEventListener
+                        if (currentListener != null) {
+                            currentListener.invoke(ev)
+                        } else {
+                            enqueueUiEvent(ev)
+                        }
+                    }
+                } else {
+                    handleBackgroundOrLockedEvent(appCtx, ev)
+                }
+            }
+        }
+    }
+
+    private fun handleBackgroundOrLockedEvent(appCtx: Context, ev: JSONObject) {
+        when (ev.optString("type", "")) {
+            "IncomingCall" -> {
+                val rawCaller = ev.optString("callerName", "Unknown")
+                val fp = ev.optString("fingerprint", "")
+                val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp)
+                pendingIncomingCaller = displayName
+                pendingIncomingFingerprint = fp
+                CallForegroundService.handleBackgroundIncomingCall(appCtx, displayName, fp)
+            }
+            "DirectMessage" -> {
+                val peerFp = ev.optString("peerFingerprint", "")
+                val rawName = ev.optString("peerName", "เพื่อน")
+                val text = ev.optString("text", "")
+                val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp)
+                incrementUnread(peerFp)
+                val preview = text.ifBlank { "ข้อความใหม่" }
+                CallForegroundService.handleBackgroundDirectMessage(
+                    appCtx,
+                    peerFp,
+                    displayPeer,
+                    preview,
+                )
+            }
+            "DirectFileReceived" -> {
+                val peerFp = ev.optString("peerFingerprint", "")
+                val rawName = ev.optString("peerName", "เพื่อน")
+                val fileName = ev.optString("fileName", "file.bin")
+                val fileSize = ev.optLong("fileSize", 0L)
+                val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp)
+                incrementUnread(peerFp)
+                val sizeLabel = formatFileSizeCompact(fileSize)
+                val preview = "📎 ส่งไฟล์: $fileName ($sizeLabel)"
+                CallForegroundService.handleBackgroundDirectMessage(
+                    appCtx,
+                    peerFp,
+                    displayPeer,
+                    preview,
+                )
+            }
+            "Hangup" -> {
+                pendingIncomingCaller = null
+                pendingIncomingFingerprint = null
+                CallForegroundService.dismissIncomingCallAlert(appCtx)
+                if (inCall) {
+                    stopCallMedia(appCtx)
+                }
+                val activeListener = onUiEventListener
+                if (activeListener != null) {
+                    mainHandler.post { activeListener.invoke(ev) }
+                } else {
+                    enqueueUiEvent(ev)
+                }
+            }
+            "Connected" -> {
+                pendingIncomingCaller = null
+                pendingIncomingFingerprint = null
+                CallForegroundService.dismissIncomingCallAlert(appCtx)
+                val rawPeerName = ev.optString("peerName", "คู่สาย")
+                val peerName = resolvePeerDisplayName(appCtx, rawPeerName, "")
+                if (!inCall) {
+                    startCallMedia(appCtx, peerName)
+                }
+                enqueueUiEvent(ev)
+            }
+            else -> {
+                enqueueUiEvent(ev)
+            }
+        }
+    }
+
+    private fun formatFileSizeCompact(bytes: Long): String {
+        val b = bytes.coerceAtLeast(0L)
+        return when {
+            b >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", b / (1024.0 * 1024.0))
+            b >= 1024L -> String.format(Locale.US, "%.1f KB", b / 1024.0)
+            else -> "$b B"
+        }
+    }
 
     fun ensureInitialized(context: Context): Result<IdentitySummary> {
         val appCtx = context.applicationContext
