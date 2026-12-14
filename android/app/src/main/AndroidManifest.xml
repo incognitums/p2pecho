@@ -41,6 +41,10 @@
             android:name=".ScanQrActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".ImageViewerActivity"
+            android:exported="false" />
+
         <service
             android:name=".CallForegroundService"
             android:foregroundServiceType="dataSync|microphone"

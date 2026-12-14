@@ -235,6 +235,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var incomingFpText: TextView
 
     private lateinit var activeCallOverlayPane: LinearLayout
+    private lateinit var callWaitingBanner: LinearLayout
+    private lateinit var callWaitingTitleText: TextView
     private lateinit var callStatusBadge: TextView
     private lateinit var rekeyButton: Button
     private lateinit var callAvatarText: TextView
@@ -261,6 +263,8 @@ class MainActivity : AppCompatActivity() {
     private var currentRttMs: Double? = null
     private var pendingIncomingCaller: String? = null
     private var pendingIncomingFingerprint: String? = null
+    private var pendingCallWaitingCaller: String? = null
+    private var pendingCallWaitingFingerprint: String? = null
     private var pendingAutoAcceptIncoming: Boolean = false
     private var callConnectedAtElapsedMs: Long = 0L
     private var isCallTimerRunning: Boolean = false
@@ -270,6 +274,7 @@ class MainActivity : AppCompatActivity() {
     private var activeRingtone: Ringtone? = null
     private var activeVibrator: Vibrator? = null
     private var ringbackTone: ToneGenerator? = null
+    private var callWaitingTone: ToneGenerator? = null
     private var isDialingRingback: Boolean = false
 
     private val permissionLauncher = registerForActivityResult(
@@ -322,6 +327,19 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         val targetContact = activeDirectChatContact ?: return@registerForActivityResult
         sendPickedDirectFile(targetContact, uri)
+    }
+
+    private val imageViewerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val annotatedPath = result.data
+                ?.getStringExtra(ImageViewerActivity.EXTRA_ANNOTATED_PATH)
+                ?.trim()
+            if (!annotatedPath.isNullOrEmpty()) {
+                sendAnnotatedImageReply(annotatedPath)
+            }
+        }
     }
 
     private val uiEventListener: (JSONObject) -> Unit = { ev ->
@@ -464,6 +482,11 @@ class MainActivity : AppCompatActivity() {
         cancelVoiceNoteRecording(silent = true)
         imagePreviewCache.evictAll()
         stopRingtoneAndRingback()
+        try {
+            callWaitingTone?.release()
+        } catch (_: Exception) {
+        }
+        callWaitingTone = null
         TalkEngineManager.onExternalHangupCallback = null
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
@@ -1862,6 +1885,10 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // Call Waiting Banner (Hidden by default; shown at top of activeCallOverlayPane)
+        callWaitingBanner = buildCallWaitingBanner()
+        activeCallOverlayPane.addView(callWaitingBanner)
+
         // Top Bar: Compact Status Badge + Unobtrusive Rekey Button
         val topStatusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2138,6 +2165,146 @@ class MainActivity : AppCompatActivity() {
         return overlay
     }
 
+    private fun buildCallWaitingBanner(): LinearLayout {
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(0xFF17253D.toInt(), COL_AMBER, 14)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        callWaitingTitleText = TextView(this).apply {
+            text = "📞 สายซ้อนจาก คู่สาย"
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, dp(8))
+        }
+        banner.addView(callWaitingTitleText)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        val rejectWaitingBtn = Button(this).apply {
+            text = "ปฏิเสธ"
+            isAllCaps = false
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(0xFFFCA5A5.toInt())
+            background = pillDrawable(0xFF2B1722.toInt(), COL_DANGER)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+            setOnClickListener { rejectCallWaiting() }
+        }
+
+        val acceptSwitchBtn = Button(this).apply {
+            text = "วางสายเดิมและรับ"
+            isAllCaps = false
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_BG)
+            background = pillDrawable(COL_EMERALD, COL_EMERALD)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
+            setOnClickListener { acceptCallWaitingAndSwitch() }
+        }
+
+        btnRow.addView(rejectWaitingBtn)
+        btnRow.addView(acceptSwitchBtn)
+        banner.addView(btnRow)
+        return banner
+    }
+
+    private fun showCallWaitingBanner(rawCallerName: String, fingerprint: String) {
+        val displayName = resolveCallerDisplayName(rawCallerName, fingerprint)
+        pendingCallWaitingCaller = displayName
+        pendingCallWaitingFingerprint = fingerprint
+
+        if (isInCallChatOpen) {
+            setInCallChatExpanded(false)
+        }
+        if (::callWaitingTitleText.isInitialized) {
+            callWaitingTitleText.text = "📞 สายซ้อนจาก $displayName"
+        }
+        if (::callWaitingBanner.isInitialized) {
+            callWaitingBanner.visibility = View.VISIBLE
+        }
+        playCallWaitingBeep()
+    }
+
+    private fun hideCallWaitingBanner() {
+        pendingCallWaitingCaller = null
+        pendingCallWaitingFingerprint = null
+        if (::callWaitingBanner.isInitialized) {
+            callWaitingBanner.visibility = View.GONE
+        }
+        CallForegroundService.dismissCallWaitingAlert(applicationContext)
+    }
+
+    private fun playCallWaitingBeep() {
+        try {
+            callWaitingTone?.release()
+        } catch (_: Exception) {
+        }
+        callWaitingTone = null
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 75)
+            tg.startTone(ToneGenerator.TONE_SUP_CALL_WAITING, 350)
+            callWaitingTone = tg
+            mainHandler.postDelayed({
+                if (callWaitingTone === tg) {
+                    try {
+                        tg.release()
+                    } catch (_: Exception) {
+                    }
+                    callWaitingTone = null
+                }
+            }, 500L)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun rejectCallWaiting() {
+        hideCallWaitingBanner()
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        controlExecutor.execute {
+            NativeTalkBridge.nativeRejectIncoming(handle, "busy")
+        }
+    }
+
+    private fun acceptCallWaitingAndSwitch() {
+        val waitingCaller = pendingCallWaitingCaller ?: return
+        val waitingFp = pendingCallWaitingFingerprint.orEmpty()
+        hideCallWaitingBanner()
+        pendingIncomingCaller = waitingCaller
+        pendingIncomingFingerprint = waitingFp
+        TalkEngineManager.pauseCallAudio()
+        stopCallTimer()
+        acceptIncomingCall(isCallWaitingSwitch = true)
+    }
+
     private fun makeCircularCallAction(
         icon: String,
         label: String,
@@ -2273,6 +2440,7 @@ class MainActivity : AppCompatActivity() {
         callOverlay.visibility = View.GONE
         pendingIncomingCaller = null
         pendingIncomingFingerprint = null
+        hideCallWaitingBanner()
         currentEpoch = 0
         currentRoute = "IDLE"
         currentRttMs = null
@@ -2472,13 +2640,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun acceptIncomingCall() {
+    private fun acceptIncomingCall(isCallWaitingSwitch: Boolean = false) {
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
         stopRingtoneAndRingback()
         CallForegroundService.dismissIncomingCallAlert(applicationContext)
         if (!hasMicPermission()) {
             requestRequiredPermissions()
+            if (isCallWaitingSwitch && TalkEngineManager.inCall) {
+                TalkEngineManager.resumeCallAudio()
+                startCallTimerIfNeeded()
+            }
             toast("กรุณาอนุญาตไมโครโฟนก่อนรับสาย")
             return
         }
@@ -2498,15 +2670,37 @@ class MainActivity : AppCompatActivity() {
                         pendingIncomingFingerprint = null
                         TalkEngineManager.pendingIncomingCaller = null
                         TalkEngineManager.pendingIncomingFingerprint = null
+                        if (isCallWaitingSwitch) {
+                            currentEpoch = 0
+                            currentRoute = "DIRECT"
+                            currentRttMs = null
+                            chatContainer.removeAllViews()
+                            unreadChatCount = 0
+                            setInCallChatExpanded(false)
+                        }
                         TalkEngineManager.startCallMedia(applicationContext, caller)
                         showActiveCallOverlay(caller, isDialing = false)
                         startCallTimerIfNeeded()
                         updateCallStatusBadge()
-                        appendSystemMessage("รับสายจาก $caller แล้ว")
+                        appendSystemMessage(
+                            if (isCallWaitingSwitch) {
+                                "สลับสายไปคุยกับ $caller แล้ว"
+                            } else {
+                                "รับสายจาก $caller แล้ว"
+                            }
+                        )
                         syncCallControlsUi()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        hideCallOverlay("รับสายไม่สำเร็จ: ${res.error}")
+                        pendingIncomingCaller = null
+                        pendingIncomingFingerprint = null
+                        if (isCallWaitingSwitch && TalkEngineManager.inCall) {
+                            TalkEngineManager.resumeCallAudio()
+                            startCallTimerIfNeeded()
+                            toast("สายซ้อนวางสายไปแล้ว — กลับสู่สายเดิม")
+                        } else {
+                            hideCallOverlay("รับสายไม่สำเร็จ: ${res.error}")
+                        }
                     }
                 }
             }
@@ -2646,11 +2840,20 @@ class MainActivity : AppCompatActivity() {
                 val fp = ev.optString("fingerprint", "")
                 showIncomingOverlay(caller, fp)
             }
+            "CallWaiting" -> {
+                val caller = ev.optString("callerName", "Unknown")
+                val fp = ev.optString("fingerprint", "")
+                showCallWaitingBanner(caller, fp)
+            }
+            "CallWaitingEnded" -> {
+                hideCallWaitingBanner()
+            }
             "Connected" -> {
                 stopAndReleaseAudioPlayer()
                 cancelVoiceNoteRecording(silent = true)
                 stopRingtoneAndRingback()
                 CallForegroundService.dismissIncomingCallAlert(applicationContext)
+                hideCallWaitingBanner()
                 if (hangupRequested) return
                 val rawPeerName = ev.optString("peerName", "คู่สาย")
                 val peerName = resolveCallerDisplayName(
@@ -3494,7 +3697,7 @@ class MainActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { bottomMargin = dp(8) }
-                setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
+                setOnClickListener { openInAppImageViewer(localFile, displayFileName) }
             }
             card.addView(previewImage)
             loadInlineImageThumbnailAsync(localFile, previewImage)
@@ -3660,7 +3863,13 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { rightMargin = dp(6) }
-            setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
+            setOnClickListener {
+                if (isInlineImage && localFile != null) {
+                    openInAppImageViewer(localFile, displayFileName)
+                } else {
+                    openOrShareChatFile(rec, shareOnly = false)
+                }
+            }
         }
         val shareBtn = makeActionButton("แชร์ต่อ", COL_SURFACE, COL_TEXT).apply {
             textSize = 11f
@@ -3671,8 +3880,69 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(shareBtn)
         card.addView(actionRow)
 
-        card.setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
+        card.setOnClickListener {
+            if (isInlineImage && localFile != null) {
+                openInAppImageViewer(localFile, displayFileName)
+            } else {
+                openOrShareChatFile(rec, shareOnly = false)
+            }
+        }
         return card
+    }
+
+    private fun openInAppImageViewer(file: File, displayName: String) {
+        if (!file.exists() || !file.isFile) {
+            toast("ไม่พบไฟล์รูปภาพในเครื่อง")
+            return
+        }
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
+        imageViewerLauncher.launch(
+            ImageViewerActivity.createIntent(this, file.absolutePath, displayName)
+        )
+    }
+
+    private fun sendAnnotatedImageReply(annotatedPath: String) {
+        val tempFile = File(annotatedPath)
+        val target = activeDirectChatContact
+        val handle = TalkEngineManager.engineHandle
+        if (!tempFile.exists() || !tempFile.isFile || tempFile.length() <= 0L) {
+            tempFile.delete()
+            toast("ไม่พบไฟล์รูปภาพที่วาดไว้")
+            return
+        }
+        if (target == null || handle == 0L) {
+            tempFile.delete()
+            toast("ไม่พบห้องแชทที่เปิดอยู่")
+            return
+        }
+
+        toast("กำลังส่งรูปที่วาดกลับ...")
+        worker.execute {
+            val raw = try {
+                NativeTalkBridge.nativeSendDirectFile(handle, target.name, tempFile.absolutePath)
+            } finally {
+                tempFile.delete()
+            }
+            val parsed = NativeTalkBridge.parseObjectEnvelope(raw)
+            runOnUiThread {
+                when (parsed) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        toast("ส่งรูปที่วาดกลับแล้ว")
+                        if (activeDirectChatContact?.peerFingerprint?.equals(
+                                target.peerFingerprint,
+                                ignoreCase = true,
+                            ) == true
+                        ) {
+                            loadDirectChatHistoryAsync(target)
+                        }
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        toast("ส่งรูปไม่สำเร็จ: ${parsed.error}")
+                    }
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
