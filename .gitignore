@@ -1,0 +1,18 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Node / Web (if any tooling added later)
+node_modules/
+
+# Local runtime state, keys, and backups (NEVER commit)
+.p2ptalk/
+*.p2ptalk-backup
+*.key
+*.pem
+
+# Logs & OS metadata
+*.log
+.DS_Store
+Thumbs.db
