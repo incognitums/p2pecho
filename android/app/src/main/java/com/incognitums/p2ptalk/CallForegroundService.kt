@@ -352,6 +352,16 @@ class CallForegroundService : Service() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
 
+                val acceptIntent = buildIncomingCallIntent(appCtx, callerName, fingerprint).apply {
+                    putExtra(MainActivity.EXTRA_AUTO_ACCEPT, true)
+                }
+                val acceptPending = PendingIntent.getActivity(
+                    appCtx,
+                    203,
+                    acceptIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+
                 val rejectIntent = Intent(appCtx, CallForegroundService::class.java).apply {
                     action = ACTION_REJECT_INCOMING
                 }
@@ -381,7 +391,7 @@ class CallForegroundService : Service() {
                     .addAction(
                         android.R.drawable.ic_menu_call,
                         "รับสาย",
-                        fullScreenPending,
+                        acceptPending,
                     )
                     .build()
 

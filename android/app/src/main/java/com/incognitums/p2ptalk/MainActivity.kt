@@ -15,6 +15,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -82,6 +83,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_INCOMING_CALL = "incoming_call"
         const val EXTRA_INCOMING_CALLER = "incoming_caller"
         const val EXTRA_INCOMING_FP = "incoming_fp"
+        const val EXTRA_AUTO_ACCEPT = "auto_accept_incoming"
 
         private val QUICK_EMOJIS = listOf(
             "😊", "😂", "🥰", "😍", "😎",
@@ -205,6 +207,7 @@ class MainActivity : AppCompatActivity() {
     private var currentRttMs: Double? = null
     private var pendingIncomingCaller: String? = null
     private var pendingIncomingFingerprint: String? = null
+    private var pendingAutoAcceptIncoming: Boolean = false
     private var callConnectedAtElapsedMs: Long = 0L
     private var isCallTimerRunning: Boolean = false
     private var isInCallChatOpen: Boolean = false
@@ -300,7 +303,7 @@ class MainActivity : AppCompatActivity() {
             if (!isDialingRingback) return
             try {
                 if (ringbackTone == null) {
-                    ringbackTone = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
+                    ringbackTone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80)
                 }
                 ringbackTone?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1000)
             } catch (_: Exception) {
@@ -467,6 +470,10 @@ class MainActivity : AppCompatActivity() {
                         refreshContactsAsync()
                         if (listenError != null) {
                             toast("เปิดรับสายอัตโนมัติไม่สำเร็จ: $listenError")
+                        }
+                        if (pendingAutoAcceptIncoming && !TalkEngineManager.inCall) {
+                            pendingAutoAcceptIncoming = false
+                            acceptIncomingCall()
                         }
                     }
                 },
@@ -2201,11 +2208,32 @@ class MainActivity : AppCompatActivity() {
 
     private fun startOutgoingRingback() {
         stopRingtoneAndRingback()
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            val wantSpeaker = TalkEngineManager.isSpeakerphoneOn()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val targetType = if (wantSpeaker) {
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                } else {
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                val device = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
+                if (device != null) {
+                    am.setCommunicationDevice(device)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = wantSpeaker
+            }
+        } catch (_: Exception) {
+        }
         isDialingRingback = true
         mainHandler.post(ringbackRunnable)
     }
 
     private fun stopRingtoneAndRingback() {
+        val wasDialing = isDialingRingback
         isDialingRingback = false
         mainHandler.removeCallbacks(ringbackRunnable)
         try {
@@ -2224,6 +2252,19 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         ringbackTone = null
+        if (wasDialing && !TalkEngineManager.inCall) {
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
+                am.mode = AudioManager.MODE_NORMAL
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun startCallTimerIfNeeded() {
@@ -2422,13 +2463,22 @@ class MainActivity : AppCompatActivity() {
                 .ifBlank { TalkEngineManager.pendingIncomingCaller ?: "Unknown" }
             val fp = intent.getStringExtra(EXTRA_INCOMING_FP).orEmpty()
                 .ifBlank { TalkEngineManager.pendingIncomingFingerprint.orEmpty() }
+            val autoAccept = intent.getBooleanExtra(EXTRA_AUTO_ACCEPT, false)
             intent.removeExtra(EXTRA_INCOMING_CALL)
             intent.removeExtra(EXTRA_INCOMING_CALLER)
             intent.removeExtra(EXTRA_INCOMING_FP)
+            intent.removeExtra(EXTRA_AUTO_ACCEPT)
 
             applyLockScreenWakeupFlags()
             if (::callOverlay.isInitialized && !TalkEngineManager.inCall) {
                 showIncomingOverlay(caller, fp)
+                if (autoAccept) {
+                    if (TalkEngineManager.engineHandle != 0L) {
+                        acceptIncomingCall()
+                    } else {
+                        pendingAutoAcceptIncoming = true
+                    }
+                }
             }
         }
     }
