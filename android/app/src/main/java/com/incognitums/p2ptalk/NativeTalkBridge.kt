@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Thin JNI wrapper bound 1:1 to the 21 `Java_com_incognitums_p2ptalk_NativeTalkBridge_*`
+ * Thin JNI wrapper bound 1:1 to the 25 `Java_com_incognitums_p2ptalk_NativeTalkBridge_*`
  * symbols exported by `libp2ptalk.so` (`src/android_jni.rs`).
  */
 object NativeTalkBridge {
@@ -67,6 +67,18 @@ object NativeTalkBridge {
 
     @JvmStatic
     external fun nativeSendChat(handle: Long, text: String): String
+
+    @JvmStatic
+    external fun nativeSendDirectText(handle: Long, contactName: String, text: String): String
+
+    @JvmStatic
+    external fun nativeSendDirectFile(handle: Long, contactName: String, filePath: String): String
+
+    @JvmStatic
+    external fun nativeGetChatHistoryJson(handle: Long, peerFingerprint: String, limit: Int): String
+
+    @JvmStatic
+    external fun nativeFlushOutbox(handle: Long, contactName: String): String
 
     @JvmStatic
     external fun nativeSendVoiceFrame(handle: Long, frame: ByteArray): Int
@@ -155,6 +167,42 @@ data class ContactSummary(
             endpointId = obj.optString("endpointId", ""),
             directAddr = if (obj.isNull("directAddr")) null else obj.optString("directAddr", ""),
             addedAt = obj.optLong("addedAt", 0L),
+        )
+    }
+}
+
+data class ChatRecordItem(
+    val id: String,
+    val peerFingerprint: String,
+    val direction: String,
+    val kind: String,
+    val text: String?,
+    val fileName: String?,
+    val filePath: String?,
+    val fileSize: Long?,
+    val sha256: String?,
+    val ts: Long,
+    val status: String,
+) {
+    val isMine: Boolean
+        get() = direction == "out"
+
+    val isFile: Boolean
+        get() = kind == "file"
+
+    companion object {
+        fun fromJson(obj: JSONObject): ChatRecordItem = ChatRecordItem(
+            id = obj.optString("id", ""),
+            peerFingerprint = obj.optString("peerFingerprint", ""),
+            direction = obj.optString("direction", "in"),
+            kind = obj.optString("kind", "text"),
+            text = if (obj.isNull("text")) null else obj.optString("text", ""),
+            fileName = if (obj.isNull("fileName")) null else obj.optString("fileName", ""),
+            filePath = if (obj.isNull("filePath")) null else obj.optString("filePath", ""),
+            fileSize = if (obj.isNull("fileSize")) null else obj.optLong("fileSize", 0L),
+            sha256 = if (obj.isNull("sha256")) null else obj.optString("sha256", ""),
+            ts = obj.optLong("ts", 0L),
+            status = obj.optString("status", "sent"),
         )
     }
 }
