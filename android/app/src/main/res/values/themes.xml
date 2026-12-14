@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.P2PTalk" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#38BDF8</item>
+        <item name="colorSecondary">#10B981</item>
+        <item name="colorAccent">#38BDF8</item>
+        <item name="colorControlActivated">#38BDF8</item>
+        <item name="colorSurface">#0F172A</item>
+        <item name="colorOnSurface">#F1F5F9</item>
+        <item name="colorSurfaceVariant">#162036</item>
+        <item name="colorOnSurfaceVariant">#94A3B8</item>
+        <item name="colorOutline">#24324D</item>
+        <item name="android:windowBackground">#0B0F1A</item>
+        <item name="android:statusBarColor">#0B0F1A</item>
+        <item name="android:navigationBarColor">#0B0F1A</item>
+    </style>
+</resources>

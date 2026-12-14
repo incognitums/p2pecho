@@ -3,6 +3,12 @@
 **/*.rs.bk
 Cargo.lock
 
+# Android / Gradle build outputs & native binary blobs
+/android/.gradle/
+/android/app/build/
+/android/build/
+*.so
+
 # Node / Web (if any tooling added later)
 node_modules/
 
