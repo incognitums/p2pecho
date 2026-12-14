@@ -1,0 +1,42 @@
+[package]
+name = "p2ptalk"
+version = "0.1.0"
+edition = "2021"
+description = "Serverless Post-Quantum Hybrid 1:1 private voice call and chat core over iroh QUIC (X25519 + ML-KEM-768 + PSK, Ed25519 + ML-DSA-65, AES-256-GCM)"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["p2p", "post-quantum", "quic", "iroh", "e2ee"]
+categories = ["cryptography", "network-programming"]
+
+[lib]
+name = "p2ptalk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "p2ptalk"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.11"
+bytes = "1"
+ed25519-dalek = { version = "3.0", features = ["rand_core", "zeroize"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+hkdf = "0.13"
+iroh = "1"
+ml-dsa = { version = "0.1", features = ["zeroize"] }
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["full"] }
+x25519-dalek = { version = "3.0", features = ["getrandom", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release-android]
+inherits = "release"
+opt-level = "z"
+panic = "abort"

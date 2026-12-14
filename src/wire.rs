@@ -1,0 +1,185 @@
+//! Control Bi-Stream Wire Framing (`docs/spec.md §4.1`).
+//!
+//! Wire layout:
+//! `[len: uint32 BE][type: uint8][payload]`
+//! where `len` is the byte count of `[type: uint8][payload]` (`1 <= len <= MAX_FRAME_BYTES`).
+
+use std::fmt;
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Maximum permitted frame body length (`type + payload`) = 1 MiB.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Control stream frame type identifiers (`docs/spec.md §4.1`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameType {
+    /// `0x01`: Initiator -> Responder PQ-Hybrid handshake initiation.
+    HsInit = 0x01,
+    /// `0x02`: Responder -> Initiator PQ-Hybrid handshake response.
+    HsResp = 0x02,
+    /// `0x03`: Encrypted call signaling (`RING`, `ACCEPT`, `REJECT`, `HANGUP`, `MUTE`).
+    CallCtrl = 0x03,
+    /// `0x04`: Encrypted UTF-8 chat message or file offer.
+    ChatMsg = 0x04,
+    /// `0x05`: Initiator -> Responder mid-call PQ-Hybrid rekey initiation.
+    RekeyInit = 0x05,
+    /// `0x06`: Responder -> Initiator mid-call PQ-Hybrid rekey response.
+    RekeyResp = 0x06,
+    /// `0x07`: Encrypted voice frame fallback over reliable stream.
+    VoiceStream = 0x07,
+    /// `0x20`: Keep-alive / RTT probe request.
+    Ping = 0x20,
+    /// `0x21`: Keep-alive / RTT probe response.
+    Pong = 0x21,
+}
+
+impl FrameType {
+    /// Parses a wire frame type byte.
+    pub fn from_u8(byte: u8) -> Result<Self, WireError> {
+        match byte {
+            0x01 => Ok(Self::HsInit),
+            0x02 => Ok(Self::HsResp),
+            0x03 => Ok(Self::CallCtrl),
+            0x04 => Ok(Self::ChatMsg),
+            0x05 => Ok(Self::RekeyInit),
+            0x06 => Ok(Self::RekeyResp),
+            0x07 => Ok(Self::VoiceStream),
+            0x20 => Ok(Self::Ping),
+            0x21 => Ok(Self::Pong),
+            other => Err(WireError::UnknownFrameType(other)),
+        }
+    }
+
+    /// Returns the wire byte representation of this frame type.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// A decoded control stream frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub frame_type: FrameType,
+    pub payload: Vec<u8>,
+}
+
+/// Errors produced during control stream framing and parsing.
+#[derive(Debug)]
+pub enum WireError {
+    /// Clean end-of-file encountered at a frame boundary (0 bytes read of length header).
+    CleanEof,
+    /// Stream closed unexpectedly mid-header or mid-payload.
+    UnexpectedEof,
+    /// Frame declared `len == 0`, which cannot hold even a 1-byte `type` field.
+    ZeroLengthFrame,
+    /// Frame declared `len > MAX_FRAME_BYTES` (1 MiB).
+    FrameTooLarge { len: usize, max: usize },
+    /// Unrecognized frame type byte.
+    UnknownFrameType(u8),
+    /// Underlying async I/O error.
+    Io(io::Error),
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CleanEof => write!(f, "clean EOF on control stream"),
+            Self::UnexpectedEof => write!(f, "unexpected EOF while reading frame"),
+            Self::ZeroLengthFrame => write!(f, "invalid zero-length frame"),
+            Self::FrameTooLarge { len, max } => {
+                write!(f, "frame length {} exceeds MAX_FRAME_BYTES ({})", len, max)
+            }
+            Self::UnknownFrameType(t) => write!(f, "unknown frame type: 0x{:02x}", t),
+            Self::Io(e) => write!(f, "wire I/O error: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for WireError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for WireError {
+    fn from(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            Self::UnexpectedEof
+        } else {
+            Self::Io(err)
+        }
+    }
+}
+
+/// Writes one length-prefixed frame `[len: u32 BE][type: u8][payload]` to `writer` and flushes.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame_type: FrameType,
+    payload: &[u8],
+) -> Result<(), WireError> {
+    let body_len = 1usize
+        .checked_add(payload.len())
+        .ok_or(WireError::FrameTooLarge {
+            len: usize::MAX,
+            max: MAX_FRAME_BYTES,
+        })?;
+    if body_len > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            len: body_len,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    let len_u32 = u32::try_from(body_len).map_err(|_| WireError::FrameTooLarge {
+        len: body_len,
+        max: MAX_FRAME_BYTES,
+    })?;
+
+    writer.write_all(&len_u32.to_be_bytes()).await?;
+    writer.write_all(&[frame_type.as_u8()]).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads one length-prefixed frame `[len: u32 BE][type: u8][payload]` from `reader`.
+///
+/// Returns `Err(WireError::CleanEof)` if the stream closes cleanly on a frame boundary
+/// before any length bytes are read.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, WireError> {
+    let mut len_buf = [0u8; 4];
+    let first_read = reader.read(&mut len_buf[..1]).await.map_err(WireError::Io)?;
+    if first_read == 0 {
+        return Err(WireError::CleanEof);
+    }
+    reader.read_exact(&mut len_buf[1..]).await?;
+
+    let body_len = u32::from_be_bytes(len_buf) as usize;
+    if body_len == 0 {
+        return Err(WireError::ZeroLengthFrame);
+    }
+    if body_len > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            len: body_len,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+
+    let mut body = vec![0u8; body_len];
+    reader.read_exact(&mut body).await?;
+
+    let frame_type = FrameType::from_u8(body[0])?;
+    let payload = body.split_off(1);
+
+    Ok(Frame {
+        frame_type,
+        payload,
+    })
+}
