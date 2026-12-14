@@ -408,6 +408,27 @@ object TalkEngineManager {
                 pendingIncomingFingerprint = fp
                 CallForegroundService.handleBackgroundIncomingCall(appCtx, displayName, fp)
             }
+            "CallWaiting" -> {
+                val rawCaller = ev.optString("callerName", "Unknown")
+                val fp = ev.optString("fingerprint", "")
+                val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp)
+                CallForegroundService.handleBackgroundCallWaiting(appCtx, displayName, fp)
+                val activeListener = onUiEventListener
+                if (activeListener != null) {
+                    mainHandler.post { activeListener.invoke(ev) }
+                } else {
+                    enqueueUiEvent(ev)
+                }
+            }
+            "CallWaitingEnded" -> {
+                CallForegroundService.dismissCallWaitingAlert(appCtx)
+                val activeListener = onUiEventListener
+                if (activeListener != null) {
+                    mainHandler.post { activeListener.invoke(ev) }
+                } else {
+                    enqueueUiEvent(ev)
+                }
+            }
             "DirectMessage" -> {
                 val peerFp = ev.optString("peerFingerprint", "")
                 val rawName = ev.optString("peerName", "เพื่อน")
@@ -442,6 +463,7 @@ object TalkEngineManager {
                 pendingIncomingCaller = null
                 pendingIncomingFingerprint = null
                 CallForegroundService.dismissIncomingCallAlert(appCtx)
+                CallForegroundService.dismissCallWaitingAlert(appCtx)
                 if (inCall) {
                     stopCallMedia(appCtx)
                 }
@@ -554,6 +576,18 @@ object TalkEngineManager {
         isMuted = false
         audioEngine?.stop()
         CallForegroundService.stopCall(appCtx)
+    }
+
+    fun pauseCallAudio() {
+        audioEngine?.stop()
+    }
+
+    fun resumeCallAudio() {
+        val handle = engineHandle
+        if (inCall && handle != 0L) {
+            audioEngine?.setMuted(isMuted)
+            audioEngine?.start(handle)
+        }
     }
 
     fun setMuted(muted: Boolean): NativeTalkBridge.JniResult<JSONObject> {

@@ -310,6 +310,31 @@ class CallForegroundService : Service() {
             }
         }
 
+        fun handleBackgroundCallWaiting(
+            context: Context,
+            callerName: String,
+            @Suppress("UNUSED_PARAMETER") fingerprint: String,
+        ) {
+            val appCtx = context.applicationContext
+            try {
+                val tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 75)
+                tg.startTone(ToneGenerator.TONE_SUP_CALL_WAITING, 350)
+            } catch (_: Exception) {
+            }
+            if (TalkEngineManager.inCall && isRunning) {
+                val activePeer = TalkEngineManager.activePeerName ?: "Peer"
+                updateCall(appCtx, activePeer, "📞 สายซ้อนจาก $callerName")
+            }
+        }
+
+        fun dismissCallWaitingAlert(context: Context) {
+            val appCtx = context.applicationContext
+            if (TalkEngineManager.inCall && isRunning) {
+                val activePeer = TalkEngineManager.activePeerName ?: "Peer"
+                updateCall(appCtx, activePeer, "🔒 X25519+ML-KEM-768 · Active Call")
+            }
+        }
+
         private fun buildIncomingCallIntent(
             context: Context,
             callerName: String,

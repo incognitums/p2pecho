@@ -250,3 +250,218 @@ fn test_caller_cancel_while_ringing_dismisses_callee_incoming() {
     let _ = fs::remove_dir_all(&alice_dir);
     let _ = fs::remove_dir_all(&bob_dir);
 }
+
+#[test]
+fn test_call_waiting_reject_and_switch_preserves_stability() {
+    let base = temp_engine_dir("call_waiting");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+    let charlie_dir = base.join("charlie");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("create Alice engine");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("create Bob engine");
+    let charlie = TalkEngine::new(charlie_dir.clone()).expect("create Charlie engine");
+
+    let alice_id: Value =
+        serde_json::from_str(&alice.init_identity("อลิซ", None).expect("alice init")).unwrap();
+    let bob_id: Value =
+        serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
+    let charlie_id: Value =
+        serde_json::from_str(&charlie.init_identity("ชาร์ลี", None).expect("charlie init"))
+            .unwrap();
+
+    let alice_talk1 = alice_id["talk1"].as_str().unwrap();
+    let bob_talk1 = bob_id["talk1"].as_str().unwrap();
+    let charlie_talk1 = charlie_id["talk1"].as_str().unwrap();
+    let charlie_fp = charlie_id["fingerprint"].as_str().unwrap();
+
+    // Mutual pairing: Alice <-> Bob and Charlie <-> Bob
+    alice.pair_add(bob_talk1, None).expect("alice pair bob");
+    bob.pair_add(alice_talk1, None).expect("bob pair alice");
+    charlie.pair_add(bob_talk1, None).expect("charlie pair bob");
+    bob.pair_add(charlie_talk1, None)
+        .expect("bob pair charlie");
+
+    bob.start_listen().expect("bob start listen");
+
+    // 1. Establish active call: Alice <-> Bob
+    let alice_dial = std::thread::spawn(move || {
+        alice.dial_contact("บ็อบ").expect("alice dial bob");
+        alice
+    });
+    let bob_incoming = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::IncomingCall { .. })
+    });
+    assert!(matches!(bob_incoming, EngineEvent::IncomingCall { .. }));
+
+    bob.accept_incoming().expect("bob accept alice");
+    let alice = alice_dial.join().expect("join alice dial");
+
+    let _ = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+    let _ = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+
+    // 2. Charlie calls Bob while Alice <-> Bob are active -> Bob receives CallWaiting
+    let charlie = std::sync::Arc::new(charlie);
+    let charlie_dial1 = std::sync::Arc::clone(&charlie);
+    let dial_thread1 = std::thread::spawn(move || charlie_dial1.dial_contact("บ็อบ"));
+
+    let cw_ev = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        assert!(
+            !matches!(ev, EngineEvent::IncomingCall { .. } | EngineEvent::Hangup { .. }),
+            "must emit CallWaiting instead of IncomingCall/Hangup while busy, got {:?}",
+            ev
+        );
+        matches!(ev, EngineEvent::CallWaiting { .. })
+    });
+    match cw_ev {
+        EngineEvent::CallWaiting {
+            caller_name,
+            fingerprint,
+        } => {
+            assert_eq!(caller_name, "ชาร์ลี");
+            assert_eq!(fingerprint, charlie_fp);
+        }
+        other => panic!("expected CallWaiting, got {:?}", other),
+    }
+
+    // 3. Verify Alice <-> Bob chat and voice still work seamlessly during CallWaiting
+    alice
+        .send_chat("ยังคุยกับอลิซได้ปกติ")
+        .expect("alice send chat during call waiting");
+    let chat_ev = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Chat { .. })
+    });
+    match chat_ev {
+        EngineEvent::Chat { text, .. } => assert_eq!(text, "ยังคุยกับอลิซได้ปกติ"),
+        other => panic!("expected Chat from Alice, got {:?}", other),
+    }
+
+    for seq in 0u8..10 {
+        let mut frame = vec![0u8; 640];
+        frame[0] = 100 + seq;
+        bob.send_voice_frame(&frame)
+            .expect("bob send voice to alice during call waiting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut alice_popped = Vec::new();
+    let voice_deadline = Instant::now() + Duration::from_secs(10);
+    while alice_popped.len() < 5 && Instant::now() < voice_deadline {
+        if let Some(f) = alice.pop_voice_frame() {
+            alice_popped.push(f);
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        alice_popped.len() >= 5,
+        "Alice must still receive voice frames (got {})",
+        alice_popped.len()
+    );
+
+    // 4. Charlie cancels waiting call -> Bob receives CallWaitingEnded and Alice <-> Bob stays up
+    charlie.hangup().expect("charlie cancel waiting call");
+    let dial1_res = dial_thread1.join().expect("join charlie dial1");
+    assert!(dial1_res.is_err(), "cancelled waiting call should return Err");
+
+    let cw_ended = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        assert!(
+            !matches!(ev, EngineEvent::Hangup { .. }),
+            "cancelling call-waiting must NOT emit Hangup on primary call"
+        );
+        matches!(ev, EngineEvent::CallWaitingEnded { .. })
+    });
+    assert!(matches!(cw_ended, EngineEvent::CallWaitingEnded { .. }));
+
+    bob.send_chat("สายหลักไม่หลุด")
+        .expect("bob send chat to alice after call waiting ended");
+    let alice_chat = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Chat { .. })
+    });
+    match alice_chat {
+        EngineEvent::Chat { text, .. } => assert_eq!(text, "สายหลักไม่หลุด"),
+        other => panic!("expected Chat on Alice, got {:?}", other),
+    }
+
+    // 5. Charlie calls Bob again -> Bob accepts to hang up Alice and switch to Charlie
+    let charlie_dial2 = std::sync::Arc::clone(&charlie);
+    let dial_thread2 = std::thread::spawn(move || charlie_dial2.dial_contact("บ็อบ"));
+
+    let cw_ev2 = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::CallWaiting { .. })
+    });
+    assert!(matches!(cw_ev2, EngineEvent::CallWaiting { .. }));
+
+    bob.accept_incoming()
+        .expect("bob accept call waiting to switch to charlie");
+    dial_thread2
+        .join()
+        .expect("join charlie dial2")
+        .expect("charlie second dial succeeds");
+
+    // Alice observes Hangup; Bob & Charlie observe Connected
+    let alice_hangup = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Hangup { .. })
+    });
+    assert!(matches!(alice_hangup, EngineEvent::Hangup { .. }));
+
+    let bob_conn2 = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+    let charlie_conn = poll_until_event(&charlie, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+    assert!(matches!(bob_conn2, EngineEvent::Connected { .. }));
+    assert!(matches!(charlie_conn, EngineEvent::Connected { .. }));
+
+    // 6. Verify Charlie <-> Bob can talk and chat after switching
+    charlie
+        .send_chat("สลับสายสำเร็จแล้ว")
+        .expect("charlie send chat to bob");
+    let bob_chat2 = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Chat { .. })
+    });
+    match bob_chat2 {
+        EngineEvent::Chat { text, .. } => assert_eq!(text, "สลับสายสำเร็จแล้ว"),
+        other => panic!("expected Chat from Charlie, got {:?}", other),
+    }
+
+    for seq in 0u8..5 {
+        let mut test_frame = vec![0u8; 640];
+        test_frame[0] = 0x50 + seq;
+        test_frame[639] = 0xA0 + seq;
+        charlie
+            .send_voice_frame(&test_frame)
+            .expect("charlie send voice frame to bob");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let voice2_deadline = Instant::now() + Duration::from_secs(10);
+    let mut bob_popped2 = Vec::with_capacity(5);
+    while bob_popped2.len() < 5 && Instant::now() < voice2_deadline {
+        if let Some(f) = bob.pop_voice_frame() {
+            bob_popped2.push(f);
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(
+        bob_popped2.len(),
+        5,
+        "Bob must receive voice frames from Charlie"
+    );
+    for (idx, frame) in bob_popped2.iter().enumerate() {
+        assert_eq!(frame.len(), 640);
+        assert_eq!(frame[0], 0x50 + (idx as u8));
+        assert_eq!(frame[639], 0xA0 + (idx as u8));
+    }
+
+    bob.hangup().expect("bob hangup charlie");
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    drop(charlie);
+    let _ = fs::remove_dir_all(&base);
+}

@@ -35,6 +35,15 @@ pub enum EngineEvent {
         fingerprint: String,
     },
     #[serde(rename_all = "camelCase")]
+    CallWaiting {
+        caller_name: String,
+        fingerprint: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CallWaitingEnded {
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
     Connected {
         peer_name: String,
         route: String,
@@ -275,6 +284,7 @@ impl TalkEngine {
         let events = Arc::clone(&self.events);
         let pending_incoming = Arc::clone(&self.pending_incoming);
         let active_session = Arc::clone(&self.active_session);
+        let dial_cancel = Arc::clone(&self.dial_cancel);
         let event_pump_task = Arc::clone(&self.event_pump_task);
         let call_config = self.call_config.clone();
 
@@ -308,6 +318,14 @@ impl TalkEngine {
 
                 let caller_name = prepared.caller_name().to_string();
                 let fingerprint = prepared.peer_fingerprint_hex();
+                let is_call_waiting = active_session
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
+                    || dial_cancel
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
                 let (decision_tx, decision_rx) = oneshot::channel::<IncomingDecision>();
 
                 {
@@ -316,13 +334,23 @@ impl TalkEngine {
                     }
                 }
 
-                push_event(
-                    &events,
-                    EngineEvent::IncomingCall {
-                        caller_name,
-                        fingerprint,
-                    },
-                );
+                if is_call_waiting {
+                    push_event(
+                        &events,
+                        EngineEvent::CallWaiting {
+                            caller_name,
+                            fingerprint,
+                        },
+                    );
+                } else {
+                    push_event(
+                        &events,
+                        EngineEvent::IncomingCall {
+                            caller_name,
+                            fingerprint,
+                        },
+                    );
+                }
 
                 enum RingOutcome {
                     Decision(Result<IncomingDecision, oneshot::error::RecvError>),
@@ -339,12 +367,21 @@ impl TalkEngine {
                         if let Ok(mut slot) = pending_incoming.lock() {
                             *slot = None;
                         }
-                        push_event(
-                            &events,
-                            EngineEvent::Hangup {
-                                reason: "caller cancelled".to_string(),
-                            },
-                        );
+                        if is_call_waiting {
+                            push_event(
+                                &events,
+                                EngineEvent::CallWaitingEnded {
+                                    reason: "caller cancelled".to_string(),
+                                },
+                            );
+                        } else {
+                            push_event(
+                                &events,
+                                EngineEvent::Hangup {
+                                    reason: "caller cancelled".to_string(),
+                                },
+                            );
+                        }
                     }
                     RingOutcome::Decision(Ok(IncomingDecision::Accept(ack_tx))) => {
                         match prepared.accept(call_config.clone()).await {
@@ -438,6 +475,8 @@ impl TalkEngine {
     }
 
     /// Accepts the currently ringing incoming call and waits for `Connected` activation.
+    /// If another call session is currently active (call waiting), cleanly hangs up the previous
+    /// session and aborts its event pump before accepting the new incoming call.
     pub fn accept_incoming(&self) -> Result<(), String> {
         let slot = {
             let mut guard = self
@@ -448,6 +487,31 @@ impl TalkEngine {
                 .take()
                 .ok_or_else(|| "no pending incoming call".to_string())?
         };
+
+        if let Ok(mut cancel_guard) = self.dial_cancel.lock() {
+            if let Some(cancel_tx) = cancel_guard.take() {
+                let _ = cancel_tx.send(());
+            }
+        }
+
+        if let Ok(mut pump) = self.event_pump_task.lock() {
+            if let Some(handle) = pump.take() {
+                handle.abort();
+            }
+        }
+
+        let old_session = self
+            .active_session
+            .lock()
+            .map_err(|_| "active_session lock poisoned")?
+            .take();
+
+        if let Some(prev_session) = old_session {
+            self.rt.block_on(async move {
+                let _ = prev_session.hangup().await;
+                drop(prev_session);
+            });
+        }
 
         let (ack_tx, ack_rx) = oneshot::channel();
         slot.decision_tx
