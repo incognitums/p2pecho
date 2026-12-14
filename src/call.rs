@@ -263,6 +263,11 @@ impl PreparedIncomingCall {
         &self.caller_name
     }
 
+    /// Waits until the caller closes or aborts the incoming QUIC connection before accept.
+    pub async fn wait_closed(&self) {
+        self.conn.wait_closed().await;
+    }
+
     /// Returns the caller's 32-byte hybrid identity fingerprint.
     pub fn peer_fingerprint(&self) -> [u8; 32] {
         self.peer_fingerprint

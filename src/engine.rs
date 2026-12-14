@@ -106,6 +106,7 @@ pub struct TalkEngine {
     endpoint: Mutex<Option<TalkEndpoint>>,
     active_session: Arc<Mutex<Option<Arc<CallSession>>>>,
     pending_incoming: Arc<Mutex<Option<PendingIncomingSlot>>>,
+    dial_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     listen_task: Mutex<Option<JoinHandle<()>>>,
     event_pump_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     events: Arc<Mutex<VecDeque<EngineEvent>>>,
@@ -132,6 +133,7 @@ impl TalkEngine {
             endpoint: Mutex::new(None),
             active_session: Arc::new(Mutex::new(None)),
             pending_incoming: Arc::new(Mutex::new(None)),
+            dial_cancel: Arc::new(Mutex::new(None)),
             listen_task: Mutex::new(None),
             event_pump_task: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(VecDeque::new())),
@@ -278,8 +280,29 @@ impl TalkEngine {
                     },
                 );
 
-                match decision_rx.await {
-                    Ok(IncomingDecision::Accept(ack_tx)) => {
+                enum RingOutcome {
+                    Decision(Result<IncomingDecision, oneshot::error::RecvError>),
+                    CallerClosed,
+                }
+
+                let outcome = tokio::select! {
+                    dec = decision_rx => RingOutcome::Decision(dec),
+                    _ = prepared.wait_closed() => RingOutcome::CallerClosed,
+                };
+
+                match outcome {
+                    RingOutcome::CallerClosed => {
+                        if let Ok(mut slot) = pending_incoming.lock() {
+                            *slot = None;
+                        }
+                        push_event(
+                            &events,
+                            EngineEvent::Hangup {
+                                reason: "caller cancelled".to_string(),
+                            },
+                        );
+                    }
+                    RingOutcome::Decision(Ok(IncomingDecision::Accept(ack_tx))) => {
                         match prepared.accept(call_config.clone()).await {
                             Ok(session) => {
                                 let session = Arc::new(session);
@@ -304,10 +327,10 @@ impl TalkEngine {
                             }
                         }
                     }
-                    Ok(IncomingDecision::Reject(reason)) => {
+                    RingOutcome::Decision(Ok(IncomingDecision::Reject(reason))) => {
                         let _ = prepared.reject(&reason).await;
                     }
-                    Err(_) => {
+                    RingOutcome::Decision(Err(_)) => {
                         let _ = prepared.reject("listener stopped").await;
                     }
                 }
@@ -340,11 +363,26 @@ impl TalkEngine {
         let contact = self.lookup_contact(contact_name)?;
         let cfg = self.call_config.clone();
 
-        let session = self
-            .rt
-            .block_on(CallSession::dial(&ep, &id, &contact, cfg))
-            .map_err(|e| e.to_string())?;
-        let session = Arc::new(session);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        if let Ok(mut guard) = self.dial_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                let _ = prev.send(());
+            }
+            *guard = Some(cancel_tx);
+        }
+
+        let dial_result = self.rt.block_on(async {
+            tokio::select! {
+                res = CallSession::dial(&ep, &id, &contact, cfg) => res.map_err(|e| e.to_string()),
+                _ = cancel_rx => Err("call cancelled by caller".to_string()),
+            }
+        });
+
+        if let Ok(mut guard) = self.dial_cancel.lock() {
+            *guard = None;
+        }
+
+        let session = Arc::new(dial_result?);
 
         self.rt.block_on(install_active_session(
             &self.active_session,
@@ -435,8 +473,14 @@ impl TalkEngine {
             .map_err(|e| e.to_string())
     }
 
-    /// Sends encrypted `CallControl::Hangup` and closes the active call session.
+    /// Sends encrypted `CallControl::Hangup` and closes the active call session,
+    /// or cancels an in-progress outgoing dial immediately.
     pub fn hangup(&self) -> Result<(), String> {
+        if let Ok(mut cancel_guard) = self.dial_cancel.lock() {
+            if let Some(cancel_tx) = cancel_guard.take() {
+                let _ = cancel_tx.send(());
+            }
+        }
         let session = {
             let mut guard = self
                 .active_session

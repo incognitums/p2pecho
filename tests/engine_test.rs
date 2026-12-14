@@ -196,3 +196,57 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     let _ = fs::remove_dir_all(&alice_dir);
     let _ = fs::remove_dir_all(&bob_dir);
 }
+
+#[test]
+fn test_caller_cancel_while_ringing_dismisses_callee_incoming() {
+    let base = temp_engine_dir("caller_cancel");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("alice engine");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob engine");
+
+    let alice_id: serde_json::Value =
+        serde_json::from_str(&alice.init_identity("อลิซ", None).expect("alice init")).unwrap();
+    let bob_id: serde_json::Value =
+        serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
+
+    alice
+        .pair_add(bob_id["talk1"].as_str().unwrap(), Some("บ็อบ"))
+        .expect("alice pair bob");
+    bob.pair_add(alice_id["talk1"].as_str().unwrap(), Some("อลิซ"))
+        .expect("bob pair alice");
+
+    bob.start_listen().expect("bob start listen");
+
+    let alice = std::sync::Arc::new(alice);
+    let alice_dial = std::sync::Arc::clone(&alice);
+    let dial_thread = std::thread::spawn(move || alice_dial.dial_contact("บ็อบ"));
+
+    // Wait until Bob is ringing.
+    let incoming = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::IncomingCall { .. })
+    });
+    assert!(matches!(incoming, EngineEvent::IncomingCall { .. }));
+
+    // Caller cancels before Bob accepts.
+    alice.hangup().expect("alice cancel dial");
+    let dial_res = dial_thread.join().expect("dial thread joined");
+    assert!(dial_res.is_err(), "cancelled dial should return Err");
+
+    // Bob must receive Hangup automatically and pending incoming call must be cleared.
+    let bob_hangup = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+        matches!(ev, EngineEvent::Hangup { .. })
+    });
+    assert!(matches!(bob_hangup, EngineEvent::Hangup { .. }));
+    assert!(
+        bob.accept_incoming().is_err(),
+        "pending incoming call must be cleared after caller cancel"
+    );
+
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&alice_dir);
+    let _ = fs::remove_dir_all(&bob_dir);
+}

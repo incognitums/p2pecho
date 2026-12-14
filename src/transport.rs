@@ -204,6 +204,13 @@ pub struct TalkConnection {
     conn: Connection,
 }
 
+impl TalkConnection {
+    /// Waits until the underlying QUIC connection is closed by either peer.
+    pub async fn wait_closed(&self) {
+        let _ = self.conn.closed().await;
+    }
+}
+
 /// Active QUIC path classification (`DIRECT` IP vs `RELAY`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteKind {

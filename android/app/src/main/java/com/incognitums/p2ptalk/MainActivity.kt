@@ -11,10 +11,12 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
+import android.view.inputmethod.InputMethodManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -138,7 +140,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var callPeerText: TextView
     private lateinit var callTimerText: TextView
     private lateinit var callEpochSubText: TextView
-    private lateinit var inCallChatDrawer: LinearLayout
+    private lateinit var chatOverlayPane: LinearLayout
+    private lateinit var chatPeerTitleText: TextView
+    private lateinit var chatTimerMirrorText: TextView
     private lateinit var chatScrollView: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var chatInput: EditText
@@ -223,6 +227,9 @@ class MainActivity : AppCompatActivity() {
             val elapsedSec = ((SystemClock.elapsedRealtime() - callConnectedAtElapsedMs) / 1000L)
                 .coerceAtLeast(0L)
             callTimerText.text = formatCallDuration(elapsedSec)
+            if (::chatTimerMirrorText.isInitialized) {
+                chatTimerMirrorText.text = callTimerText.text
+            }
             mainHandler.postDelayed(this, TIMER_INTERVAL_MS)
         }
     }
@@ -232,7 +239,7 @@ class MainActivity : AppCompatActivity() {
             if (!isDialingRingback) return
             try {
                 if (ringbackTone == null) {
-                    ringbackTone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55)
+                    ringbackTone = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
                 }
                 ringbackTone?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1000)
             } catch (_: Exception) {
@@ -1598,80 +1605,7 @@ class MainActivity : AppCompatActivity() {
         heroBox.addView(callEpochSubText)
         activeCallOverlayPane.addView(heroBox)
 
-        // Collapsible In-Call UTF-8 Chat Drawer (Hidden by default)
-        inCallChatDrawer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            ).apply { bottomMargin = dp(10) }
-        }
-
-        val chatHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), dp(6))
-        }
-        val chatHeaderTitle = TextView(this).apply {
-            text = "💬 แชทระหว่างสาย (UTF-8)"
-            textSize = 12f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(COL_ACCENT)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val collapseChatBtn = Button(this).apply {
-            text = "ซ่อน"
-            isAllCaps = false
-            textSize = 12f
-            setTextColor(COL_SUBTEXT)
-            setBackgroundColor(Color.TRANSPARENT)
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            setOnClickListener { setInCallChatExpanded(false) }
-        }
-        chatHeaderRow.addView(chatHeaderTitle)
-        chatHeaderRow.addView(collapseChatBtn)
-        inCallChatDrawer.addView(chatHeaderRow)
-
-        chatScrollView = ScrollView(this).apply {
-            background = cardDrawable(COL_BG, COL_BORDER, 10)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            ).apply { bottomMargin = dp(8) }
-        }
-        chatContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        chatScrollView.addView(chatContainer)
-        inCallChatDrawer.addView(chatScrollView)
-
-        val chatSendRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        chatInput = makeEditText("พิมพ์ข้อความภาษาไทย (UTF-8)...").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { rightMargin = dp(8) }
-        }
-        sendChatButton = makeActionButton("ส่ง", COL_ACCENT, COL_BG).apply {
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            setOnClickListener { sendChatMessage() }
-        }
-        chatSendRow.addView(chatInput)
-        chatSendRow.addView(sendChatButton)
-        inCallChatDrawer.addView(chatSendRow)
-
-        activeCallOverlayPane.addView(inCallChatDrawer)
-
-        // Spacer when chat drawer is collapsed so controls sit comfortably at bottom
+        // Spacer so hero & controls are balanced cleanly
         val bottomSpacer = View(this).apply {
             tag = "call_bottom_spacer"
             layoutParams = LinearLayout.LayoutParams(
@@ -1778,6 +1712,101 @@ class MainActivity : AppCompatActivity() {
         activeCallOverlayPane.addView(controlsWrapper)
 
         overlay.addView(activeCallOverlayPane)
+
+        // 3) Dedicated Full-Screen In-Call Chat Pane (keyboard never crushes call controls)
+        chatOverlayPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        val chatTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
+        val backToCallBtn = makeActionButton("← กลับหน้าโทร", COL_SURFACE_ALT, COL_ACCENT).apply {
+            textSize = 12f
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { setInCallChatExpanded(false) }
+        }
+        val chatPeerCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply {
+                    leftMargin = dp(8)
+                    rightMargin = dp(8)
+                }
+        }
+        chatPeerTitleText = TextView(this).apply {
+            text = "คู่สาย"
+            textSize = 15f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        chatTimerMirrorText = TextView(this).apply {
+            text = "00:00"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(COL_EMERALD)
+        }
+        chatPeerCol.addView(chatPeerTitleText)
+        chatPeerCol.addView(chatTimerMirrorText)
+
+        val chatHangupMiniBtn = makeActionButton("วางสาย", COL_DANGER, COL_TEXT).apply {
+            textSize = 12f
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { hangupButton.performClick() }
+        }
+        chatTopBar.addView(backToCallBtn)
+        chatTopBar.addView(chatPeerCol)
+        chatTopBar.addView(chatHangupMiniBtn)
+        chatOverlayPane.addView(chatTopBar)
+
+        chatScrollView = ScrollView(this).apply {
+            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ).apply { bottomMargin = dp(10) }
+        }
+        chatContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        chatScrollView.addView(chatContainer)
+        chatOverlayPane.addView(chatScrollView)
+
+        val chatSendRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        chatInput = makeEditText("พิมพ์ข้อความภาษาไทย (UTF-8)...").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+        }
+        sendChatButton = makeActionButton("ส่ง", COL_ACCENT, COL_BG).apply {
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            setOnClickListener { sendChatMessage() }
+        }
+        chatSendRow.addView(chatInput)
+        chatSendRow.addView(sendChatButton)
+        chatOverlayPane.addView(chatSendRow)
+
+        overlay.addView(chatOverlayPane)
         return overlay
     }
 
@@ -1824,15 +1853,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun setInCallChatExpanded(open: Boolean) {
         isInCallChatOpen = open
-        inCallChatDrawer.visibility = if (open) View.VISIBLE else View.GONE
-        callAvatarText.visibility = if (open) View.GONE else View.VISIBLE
-        callEpochSubText.visibility = if (open) View.GONE else View.VISIBLE
-        val spacer = activeCallOverlayPane.findViewWithTag<View>("call_bottom_spacer")
-        spacer?.visibility = if (open) View.GONE else View.VISIBLE
-
         if (open) {
+            chatPeerTitleText.text = callPeerText.text
+            chatTimerMirrorText.text = callTimerText.text
+            activeCallOverlayPane.visibility = View.GONE
+            chatOverlayPane.visibility = View.VISIBLE
             unreadChatCount = 0
             chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
+        } else {
+            chatOverlayPane.visibility = View.GONE
+            if (callOverlay.visibility == View.VISIBLE && incomingOverlayPane.visibility != View.VISIBLE) {
+                activeCallOverlayPane.visibility = View.VISIBLE
+            }
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(chatInput.windowToken, 0)
         }
         updateChatToggleButton()
     }
@@ -1906,6 +1940,7 @@ class MainActivity : AppCompatActivity() {
         stopCallTimer()
         incomingOverlayPane.visibility = View.GONE
         activeCallOverlayPane.visibility = View.GONE
+        chatOverlayPane.visibility = View.GONE
         callOverlay.visibility = View.GONE
         pendingIncomingCaller = null
         pendingIncomingFingerprint = null
@@ -1923,20 +1958,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun startIncomingRingtone() {
         stopRingtoneAndRingback()
+        var started = false
         try {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             if (uri != null) {
                 val rt = RingtoneManager.getRingtone(applicationContext, uri)
                 if (rt != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        rt.audioAttributes = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         rt.isLooping = true
                     }
                     rt.play()
                     activeRingtone = rt
+                    started = true
                 }
             }
         } catch (_: Exception) {
+        }
+        if (!started) {
+            try {
+                val tg = ToneGenerator(AudioManager.STREAM_RING, 95)
+                tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 1500)
+                ringbackTone = tg
+            } catch (_: Exception) {
+            }
         }
         try {
             val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1947,7 +1998,7 @@ class MainActivity : AppCompatActivity() {
                 getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
             }
             activeVibrator = vib
-            val pattern = longArrayOf(0, 500, 700)
+            val pattern = longArrayOf(0, 600, 600)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
             } else {
