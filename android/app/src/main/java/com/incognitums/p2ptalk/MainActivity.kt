@@ -78,6 +78,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -194,9 +195,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var directChatScrollView: ScrollView
     private lateinit var directChatMessagesContainer: LinearLayout
     private lateinit var directChatEmojiGrid: LinearLayout
+    private lateinit var directChatAttachTray: LinearLayout
     private lateinit var directChatNormalInputRow: LinearLayout
     private lateinit var directChatEmojiToggleBtn: Button
     private lateinit var directChatAttachBtn: Button
+    private lateinit var directChatCameraBtn: Button
+    private lateinit var directChatGalleryBtn: Button
+    private lateinit var directChatExpandToolsBtn: Button
     private lateinit var directChatVoiceBtn: Button
     private lateinit var directChatInput: EditText
     private lateinit var directChatSendBtn: Button
@@ -206,6 +211,9 @@ class MainActivity : AppCompatActivity() {
     private var activeDirectChatContact: ContactSummary? = null
     private var directChatRecords: MutableList<ChatRecordItem> = mutableListOf()
     private var isEmojiPickerOpen: Boolean = false
+    private var isAttachTrayOpen: Boolean = false
+    private var isComposerToolsExpanded: Boolean = true
+    private var pendingCameraPhotoFile: File? = null
     private var pendingOpenChatPeerFp: String? = null
     private var pendingOpenChatPeerName: String? = null
 
@@ -328,6 +336,97 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         val targetContact = activeDirectChatContact ?: return@registerForActivityResult
         sendPickedDirectFile(targetContact, uri)
+    }
+
+    private val takeDirectPhotoLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { saved: Boolean ->
+        val photoFile = pendingCameraPhotoFile
+        pendingCameraPhotoFile = null
+        if (!saved || photoFile == null || !photoFile.exists() || photoFile.length() <= 0L) {
+            photoFile?.delete()
+            return@registerForActivityResult
+        }
+        val targetContact = activeDirectChatContact
+        if (targetContact == null) {
+            photoFile.delete()
+            return@registerForActivityResult
+        }
+        sendDirectLocalTempFile(targetContact, photoFile, "ส่งรูปถ่ายแล้ว")
+    }
+
+    private val cameraPermissionForChatLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        if (granted) {
+            launchDirectChatCamera()
+        } else {
+            toast("ต้องอนุญาตสิทธิ์กล้องเพื่อถ่ายรูป")
+        }
+    }
+
+    private fun requestCameraAndTakeDirectPhoto() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            launchDirectChatCamera()
+        } else {
+            cameraPermissionForChatLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchDirectChatCamera() {
+        try {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val photoFile = File(cacheDir, "photo_$stamp.jpg")
+            pendingCameraPhotoFile?.delete()
+            pendingCameraPhotoFile = photoFile
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
+            takeDirectPhotoLauncher.launch(uri)
+        } catch (e: Exception) {
+            pendingCameraPhotoFile?.delete()
+            pendingCameraPhotoFile = null
+            toast("เปิดกล้องไม่สำเร็จ: ${e.message}")
+        }
+    }
+
+    private fun sendDirectLocalTempFile(
+        contact: ContactSummary,
+        tempFile: File,
+        successToast: String,
+    ) {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) {
+            tempFile.delete()
+            toast("ระบบยังไม่พร้อมใช้งาน")
+            return
+        }
+        toast("กำลังส่งรูปถ่าย...")
+        worker.execute {
+            val raw = try {
+                NativeTalkBridge.nativeSendDirectFile(handle, contact.name, tempFile.absolutePath)
+            } finally {
+                tempFile.delete()
+            }
+            val parsed = NativeTalkBridge.parseObjectEnvelope(raw)
+            runOnUiThread {
+                when (parsed) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        toast(successToast)
+                        if (activeDirectChatContact?.peerFingerprint?.equals(
+                                contact.peerFingerprint,
+                                ignoreCase = true,
+                            ) == true
+                        ) {
+                            loadDirectChatHistoryAsync(contact)
+                        }
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        toast("ส่งรูปไม่สำเร็จ: ${parsed.error}")
+                    }
+                }
+            }
+        }
     }
 
     private val imageViewerLauncher = registerForActivityResult(
@@ -3178,7 +3277,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COL_BG)
-            setPadding(dp(12), dp(12), dp(12), dp(10))
+            setPadding(0, 0, 0, 0)
             visibility = View.GONE
             isClickable = true
             isFocusable = true
@@ -3188,21 +3287,30 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top Bar: [← กลับ] [Name + 🔒 PQ-Hybrid] [🔄 ส่งคิว] [📞 โทร]
+        // Flat Top Bar: [‹] [Name + 🔒 PQ-Hybrid] [🔄 ส่งคิว] [📞]
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(COL_SURFACE)
+            setPadding(dp(6), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(8) }
+            )
         }
 
-        val backBtn = makeActionButton("← กลับ", COL_SURFACE_ALT, COL_ACCENT).apply {
-            textSize = 12f
-            setPadding(dp(10), dp(7), dp(10), dp(7))
+        val backBtn = Button(this).apply {
+            text = "‹"
+            isAllCaps = false
+            textSize = 26f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(4), 0, dp(4), dp(2))
+            minWidth = dp(40)
+            minimumWidth = dp(40)
+            minHeight = dp(40)
+            minimumHeight = dp(40)
             setOnClickListener { closeDirectChatOverlay() }
         }
 
@@ -3210,13 +3318,13 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply {
-                    leftMargin = dp(8)
+                    leftMargin = dp(4)
                     rightMargin = dp(6)
                 }
         }
         directChatPeerTitleText = TextView(this).apply {
             text = "เพื่อน"
-            textSize = 15f
+            textSize = 16f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
             maxLines = 1
@@ -3235,7 +3343,7 @@ class MainActivity : AppCompatActivity() {
 
         directChatFlushBtn = makeActionButton("🔄 ส่งคิว", COL_SURFACE_ALT, COL_AMBER).apply {
             textSize = 11f
-            setPadding(dp(9), dp(7), dp(9), dp(7))
+            setPadding(dp(9), dp(6), dp(9), dp(6))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -3245,20 +3353,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         val callFromChatBtn = Button(this).apply {
-            text = "📞 โทร"
+            text = "📞"
             isAllCaps = false
-            textSize = 12f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(COL_BG)
-            background = pillDrawable(COL_EMERALD, COL_EMERALD)
-            setPadding(dp(11), dp(7), dp(11), dp(7))
+            textSize = 17f
+            setTextColor(COL_EMERALD)
+            background = circleDrawable(COL_SURFACE_ALT)
+            setPadding(0, 0, 0, 0)
             minWidth = 0
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
             setOnClickListener {
                 val target = activeDirectChatContact ?: return@setOnClickListener
                 setEmojiPickerVisible(false)
+                setAttachTrayVisible(false)
                 hideKeyboard(directChatInput)
                 dialContact(target)
             }
@@ -3270,15 +3379,32 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(callFromChatBtn)
         root.addView(topBar)
 
-        // Message List Scroll Area
+        root.addView(
+            View(this).apply {
+                setBackgroundColor(COL_BORDER)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(1),
+                )
+            }
+        )
+
+        // Full-bleed Message List Scroll Area
         directChatScrollView = ScrollView(this).apply {
-            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
+            setBackgroundColor(COL_BG)
+            isFillViewport = true
+            clipToPadding = false
             setPadding(dp(10), dp(10), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f,
-            ).apply { bottomMargin = dp(8) }
+            )
+            addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+                if (bottom < oldBottom) {
+                    post { fullScroll(View.FOCUS_DOWN) }
+                }
+            }
         }
         directChatMessagesContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3286,16 +3412,269 @@ class MainActivity : AppCompatActivity() {
         directChatScrollView.addView(directChatMessagesContainer)
         root.addView(directChatScrollView)
 
-        // Collapsible Simple Emoji Picker Grid above Input Bar
+        root.addView(
+            View(this).apply {
+                setBackgroundColor(COL_BORDER)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(1),
+                )
+            }
+        )
+
+        // Bottom Smart Composer Bar
+        val bottomBarHost = FrameLayout(this).apply {
+            setBackgroundColor(COL_SURFACE)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        directChatNormalInputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        directChatAttachBtn = Button(this).apply {
+            text = "+"
+            isAllCaps = false
+            textSize = 22f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener {
+                setAttachTrayVisible(!isAttachTrayOpen)
+            }
+        }
+
+        directChatCameraBtn = Button(this).apply {
+            text = "📷"
+            isAllCaps = false
+            textSize = 18f
+            setTextColor(COL_TEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener {
+                setEmojiPickerVisible(false)
+                setAttachTrayVisible(false)
+                requestCameraAndTakeDirectPhoto()
+            }
+        }
+
+        directChatGalleryBtn = Button(this).apply {
+            text = "🖼️"
+            isAllCaps = false
+            textSize = 18f
+            setTextColor(COL_TEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener {
+                setEmojiPickerVisible(false)
+                setAttachTrayVisible(false)
+                pickDirectFileLauncher.launch("image/*")
+            }
+        }
+
+        directChatExpandToolsBtn = Button(this).apply {
+            text = "›"
+            isAllCaps = false
+            textSize = 22f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_SUBTEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, dp(2))
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(36))
+            setOnClickListener {
+                isComposerToolsExpanded = true
+                updateDirectChatComposerState()
+            }
+        }
+
+        val inputPillWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(12), dp(2), dp(4), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply {
+                    leftMargin = dp(4)
+                    rightMargin = dp(6)
+                }
+        }
+
+        directChatInput = EditText(this).apply {
+            hint = "พิมพ์ข้อความ..."
+            textSize = 15f
+            setTextColor(COL_TEXT)
+            setHintTextColor(COL_SUBTEXT)
+            background = null
+            maxLines = 4
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setPadding(0, dp(7), dp(4), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val hasText = !s.isNullOrBlank()
+                    isComposerToolsExpanded = !hasText
+                    updateDirectChatComposerState()
+                }
+            })
+            setOnClickListener {
+                if (isEmojiPickerOpen) setEmojiPickerVisible(false)
+                if (isAttachTrayOpen) setAttachTrayVisible(false)
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    if (isEmojiPickerOpen) setEmojiPickerVisible(false)
+                    if (isAttachTrayOpen) setAttachTrayVisible(false)
+                }
+            }
+        }
+
+        directChatEmojiToggleBtn = Button(this).apply {
+            text = "😊"
+            isAllCaps = false
+            textSize = 18f
+            setTextColor(COL_TEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            setOnClickListener {
+                setEmojiPickerVisible(!isEmojiPickerOpen)
+            }
+        }
+
+        inputPillWrapper.addView(directChatInput)
+        inputPillWrapper.addView(directChatEmojiToggleBtn)
+
+        directChatVoiceBtn = Button(this).apply {
+            text = "🎙️"
+            isAllCaps = false
+            textSize = 19f
+            setTextColor(COL_TEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            setOnClickListener {
+                setEmojiPickerVisible(false)
+                setAttachTrayVisible(false)
+                startVoiceNoteRecording()
+            }
+        }
+
+        directChatSendBtn = Button(this).apply {
+            text = "➤"
+            isAllCaps = false
+            textSize = 17f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_BG)
+            background = circleDrawable(COL_ACCENT)
+            setPadding(dp(2), 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            setOnClickListener { sendDirectTextMessage() }
+        }
+
+        directChatNormalInputRow.addView(directChatAttachBtn)
+        directChatNormalInputRow.addView(directChatCameraBtn)
+        directChatNormalInputRow.addView(directChatGalleryBtn)
+        directChatNormalInputRow.addView(directChatExpandToolsBtn)
+        directChatNormalInputRow.addView(inputPillWrapper)
+        directChatNormalInputRow.addView(directChatVoiceBtn)
+        directChatNormalInputRow.addView(directChatSendBtn)
+
+        // L3: Voice Recording Bar (Hidden until user taps 🎙️)
+        directChatRecordingBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        directChatRecordSendPill = Button(this).apply {
+            text = "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง"
+            isAllCaps = false
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            background = pillDrawable(0xFF2D1219.toInt(), COL_DANGER)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+            setOnClickListener { finishAndSendVoiceNote() }
+        }
+
+        directChatRecordCancelBtn = makeActionButton("✕ ยกเลิก", COL_SURFACE_ALT, COL_SUBTEXT).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { cancelVoiceNoteRecording(silent = false) }
+        }
+
+        directChatRecordingBar.addView(directChatRecordSendPill)
+        directChatRecordingBar.addView(directChatRecordCancelBtn)
+
+        bottomBarHost.addView(directChatNormalInputRow)
+        bottomBarHost.addView(directChatRecordingBar)
+        root.addView(bottomBarHost)
+
+        // Collapsible Emoji Picker Grid BELOW Composer Bar
         directChatEmojiGrid = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardDrawable(COL_SURFACE, COL_BORDER, 12)
-            setPadding(dp(8), dp(8), dp(8), dp(6))
+            setBackgroundColor(COL_SURFACE)
+            setPadding(dp(10), dp(10), dp(10), dp(12))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(8) }
+            )
         }
         val columns = 5
         val rows = (QUICK_EMOJIS.size + columns - 1) / columns
@@ -3345,150 +3724,72 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(directChatEmojiGrid)
 
-        // Bottom Input Bar: [📎] [😊] [🎙️] [EditText] [ส่ง] + Voice Recording Status Bar
-        val bottomBarHost = FrameLayout(this).apply {
+        // Collapsible "+" Attach Tray BELOW Composer Bar
+        directChatAttachTray = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(COL_SURFACE)
+            setPadding(dp(12), dp(12), dp(12), dp(14))
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
-
-        directChatNormalInputRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-
-        directChatAttachBtn = Button(this).apply {
-            text = "📎"
-            isAllCaps = false
-            textSize = 17f
-            setTextColor(COL_TEXT)
-            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(5) }
-            setOnClickListener {
-                setEmojiPickerVisible(false)
+        directChatAttachTray.addView(
+            buildTrayActionTile("🖼️\nรูปภาพ") {
+                setAttachTrayVisible(false)
+                pickDirectFileLauncher.launch("image/*")
+            }
+        )
+        directChatAttachTray.addView(
+            buildTrayActionTile("📷\nถ่ายรูป") {
+                setAttachTrayVisible(false)
+                requestCameraAndTakeDirectPhoto()
+            }
+        )
+        directChatAttachTray.addView(
+            buildTrayActionTile("📁\nไฟล์") {
+                setAttachTrayVisible(false)
                 pickDirectFileLauncher.launch("*/*")
             }
-        }
-
-        directChatEmojiToggleBtn = Button(this).apply {
-            text = "😊"
-            isAllCaps = false
-            textSize = 17f
-            setTextColor(COL_TEXT)
-            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(5) }
-            setOnClickListener {
-                setEmojiPickerVisible(!isEmojiPickerOpen)
-            }
-        }
-
-        directChatVoiceBtn = Button(this).apply {
-            text = "🎙️"
-            isAllCaps = false
-            textSize = 17f
-            setTextColor(COL_TEXT)
-            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(6) }
-            setOnClickListener {
+        )
+        directChatAttachTray.addView(
+            buildTrayActionTile("🎙️\nข้อความเสียง", isLast = true) {
+                setAttachTrayVisible(false)
                 startVoiceNoteRecording()
             }
-        }
+        )
+        root.addView(directChatAttachTray)
 
-        directChatInput = makeEditText("พิมพ์ข้อความเข้ารหัส 1:1...").apply {
-            maxLines = 4
-            inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { rightMargin = dp(6) }
-            setOnClickListener {
-                if (isEmojiPickerOpen) {
-                    setEmojiPickerVisible(false)
-                }
-            }
-        }
+        return root
+    }
 
-        directChatSendBtn = makeActionButton("ส่ง", COL_ACCENT, COL_BG).apply {
-            textSize = 14f
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            setOnClickListener { sendDirectTextMessage() }
-        }
-
-        directChatNormalInputRow.addView(directChatAttachBtn)
-        directChatNormalInputRow.addView(directChatEmojiToggleBtn)
-        directChatNormalInputRow.addView(directChatVoiceBtn)
-        directChatNormalInputRow.addView(directChatInput)
-        directChatNormalInputRow.addView(directChatSendBtn)
-
-        // L3: Voice Recording Bar (Hidden until user taps 🎙️)
-        directChatRecordingBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-
-        directChatRecordSendPill = Button(this).apply {
-            text = "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง"
+    private fun buildTrayActionTile(
+        label: String,
+        isLast: Boolean = false,
+        onClick: () -> Unit,
+    ): Button {
+        return Button(this).apply {
+            text = label
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
-            background = pillDrawable(0xFF2D1219.toInt(), COL_DANGER)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 12)
+            setPadding(dp(6), dp(12), dp(6), dp(12))
+            minWidth = 0
+            minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { rightMargin = dp(8) }
-            setOnClickListener { finishAndSendVoiceNote() }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            ).apply {
+                if (!isLast) rightMargin = dp(8)
+            }
+            setOnClickListener { onClick() }
         }
-
-        directChatRecordCancelBtn = makeActionButton("✕ ยกเลิก", COL_SURFACE_ALT, COL_SUBTEXT).apply {
-            textSize = 13f
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setOnClickListener { cancelVoiceNoteRecording(silent = false) }
-        }
-
-        directChatRecordingBar.addView(directChatRecordSendPill)
-        directChatRecordingBar.addView(directChatRecordCancelBtn)
-
-        bottomBarHost.addView(directChatNormalInputRow)
-        bottomBarHost.addView(directChatRecordingBar)
-        root.addView(bottomBarHost)
-
-        return root
     }
 
     private fun openDirectChat(contact: ContactSummary) {
@@ -3502,6 +3803,9 @@ class MainActivity : AppCompatActivity() {
         directChatPeerTitleText.text = resolveContactDisplayName(contact)
         directChatSubBadgeText.text = "🔒 PQ-Hybrid"
         setEmojiPickerVisible(false)
+        setAttachTrayVisible(false)
+        isComposerToolsExpanded = directChatInput.text.isNullOrBlank()
+        updateDirectChatComposerState()
         directChatOverlay.visibility = View.VISIBLE
         loadDirectChatHistoryAsync(contact)
     }
@@ -3510,6 +3814,9 @@ class MainActivity : AppCompatActivity() {
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
         setEmojiPickerVisible(false)
+        setAttachTrayVisible(false)
+        isComposerToolsExpanded = true
+        updateDirectChatComposerState()
         hideKeyboard(directChatInput)
         activeDirectChatContact = null
         directChatRecords.clear()
@@ -3520,18 +3827,62 @@ class MainActivity : AppCompatActivity() {
 
     private fun setEmojiPickerVisible(visible: Boolean) {
         isEmojiPickerOpen = visible
+        if (visible && isAttachTrayOpen) {
+            setAttachTrayVisible(false)
+        }
         if (::directChatEmojiGrid.isInitialized) {
             directChatEmojiGrid.visibility = if (visible) View.VISIBLE else View.GONE
         }
         if (::directChatEmojiToggleBtn.isInitialized) {
             directChatEmojiToggleBtn.background = if (visible) {
-                pillDrawable(COL_ACCENT, COL_ACCENT)
+                circleDrawable(COL_SURFACE)
             } else {
-                pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+                null
+            }
+            if (!visible) {
+                directChatEmojiToggleBtn.setBackgroundColor(Color.TRANSPARENT)
             }
         }
         if (visible) {
             hideKeyboard(directChatInput)
+        }
+    }
+
+    private fun setAttachTrayVisible(visible: Boolean) {
+        isAttachTrayOpen = visible
+        if (visible && isEmojiPickerOpen) {
+            setEmojiPickerVisible(false)
+        }
+        if (::directChatAttachTray.isInitialized) {
+            directChatAttachTray.visibility = if (visible) View.VISIBLE else View.GONE
+        }
+        if (visible) {
+            isComposerToolsExpanded = true
+            hideKeyboard(directChatInput)
+        }
+        updateDirectChatComposerState()
+    }
+
+    private fun updateDirectChatComposerState() {
+        if (!::directChatInput.isInitialized) return
+        val hasText = !directChatInput.text.isNullOrBlank()
+        if (::directChatSendBtn.isInitialized && ::directChatVoiceBtn.isInitialized) {
+            directChatSendBtn.visibility = if (hasText) View.VISIBLE else View.GONE
+            directChatVoiceBtn.visibility = if (hasText) View.GONE else View.VISIBLE
+        }
+        val showTools = isComposerToolsExpanded || isAttachTrayOpen
+        if (::directChatAttachBtn.isInitialized) {
+            directChatAttachBtn.visibility = if (showTools) View.VISIBLE else View.GONE
+            directChatAttachBtn.text = if (isAttachTrayOpen) "✕" else "+"
+        }
+        if (::directChatCameraBtn.isInitialized) {
+            directChatCameraBtn.visibility = if (showTools) View.VISIBLE else View.GONE
+        }
+        if (::directChatGalleryBtn.isInitialized) {
+            directChatGalleryBtn.visibility = if (showTools) View.VISIBLE else View.GONE
+        }
+        if (::directChatExpandToolsBtn.isInitialized) {
+            directChatExpandToolsBtn.visibility = if (showTools) View.GONE else View.VISIBLE
         }
     }
 
@@ -3595,7 +3946,7 @@ class MainActivity : AppCompatActivity() {
             val emptyBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(16), dp(32), dp(16), dp(32))
+                setPadding(dp(16), dp(36), dp(16), dp(36))
             }
             val emptyTitle = TextView(this).apply {
                 text = "เริ่มแชทแบบเข้ารหัส PQ-Hybrid 1:1"
@@ -3606,7 +3957,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(4))
             }
             val emptySub = TextView(this).apply {
-                text = "ส่งข้อความภาษาไทย Emoji หรือกด 📎 เพื่อแนบไฟล์ได้ทันที แม้คู่สายยังไม่ได้รับสาย"
+                text = "พิมพ์ข้อความ หรือกด + / 📷 / 🖼️ / 🎙️ ด้านล่างเพื่อส่งรูป ไฟล์ และข้อความเสียงได้ทันที"
                 textSize = 12f
                 setTextColor(COL_SUBTEXT)
                 gravity = Gravity.CENTER
@@ -3617,7 +3968,29 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val todayCal = Calendar.getInstance()
+        val yesterdayCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val msgCal = Calendar.getInstance()
+        var lastDayKey: String? = null
+
         for (rec in directChatRecords) {
+            msgCal.timeInMillis = rec.ts * 1000L
+            val dayKey = "${msgCal.get(Calendar.YEAR)}-${msgCal.get(Calendar.DAY_OF_YEAR)}"
+            if (dayKey != lastDayKey) {
+                lastDayKey = dayKey
+                val label = when {
+                    msgCal.get(Calendar.YEAR) == todayCal.get(Calendar.YEAR) &&
+                        msgCal.get(Calendar.DAY_OF_YEAR) == todayCal.get(Calendar.DAY_OF_YEAR) -> "วันนี้"
+                    msgCal.get(Calendar.YEAR) == yesterdayCal.get(Calendar.YEAR) &&
+                        msgCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR) -> "เมื่อวาน"
+                    msgCal.get(Calendar.YEAR) == todayCal.get(Calendar.YEAR) ->
+                        SimpleDateFormat("d MMM", Locale("th", "TH")).format(msgCal.time)
+                    else ->
+                        SimpleDateFormat("d MMM yyyy", Locale("th", "TH")).format(msgCal.time)
+                }
+                directChatMessagesContainer.addView(buildDateSeparatorPill(label))
+            }
+
             if (rec.kind == "file") {
                 directChatMessagesContainer.addView(buildDirectFileCardView(rec))
             } else {
@@ -3625,6 +3998,30 @@ class MainActivity : AppCompatActivity() {
             }
         }
         directChatScrollView.post { directChatScrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun buildDateSeparatorPill(label: String): View {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            }
+        }
+        val pill = TextView(this).apply {
+            text = label
+            textSize = 11f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_SUBTEXT)
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        wrapper.addView(pill)
+        return wrapper
     }
 
     private fun formatRecordStatusLabel(status: String): Pair<String, Int> = when (status.lowercase(Locale.US)) {
@@ -3653,25 +4050,82 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildChatBubbleDrawable(bgColor: Int, radiusDp: Int = 16): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(bgColor)
+        }
+    }
+
+    private fun buildExternalMetaColumn(
+        isMine: Boolean,
+        rec: ChatRecordItem,
+        timeStr: String,
+    ): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (isMine) Gravity.END else Gravity.START
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                if (isMine) rightMargin = dp(6) else leftMargin = dp(6)
+                bottomMargin = dp(2)
+            }
+            if (isMine) {
+                val (statusText, statusColor) = when (rec.status.lowercase(Locale.US)) {
+                    "sent" -> "ส่งแล้ว" to COL_SUBTEXT
+                    "pending" -> "รอส่ง" to COL_AMBER
+                    "failed" -> "ล้มเหลว" to COL_DANGER
+                    else -> rec.status to COL_SUBTEXT
+                }
+                addView(
+                    TextView(this@MainActivity).apply {
+                        text = statusText
+                        textSize = 10f
+                        setTextColor(statusColor)
+                    }
+                )
+            }
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = timeStr
+                    textSize = 10f
+                    setTextColor(COL_SUBTEXT)
+                }
+            )
+        }
+    }
+
     private fun buildDirectTextBubbleView(rec: ChatRecordItem): View {
         val isMine = rec.direction == "out"
         val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(rec.ts * 1000L))
-        val bubble = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardDrawable(
-                if (isMine) 0xFF15324B.toInt() else COL_SURFACE_ALT,
-                if (isMine) COL_ACCENT else COL_BORDER,
-                12,
-            )
-            setPadding(dp(11), dp(8), dp(11), dp(8))
+        val maxBubbleWidth = (resources.displayMetrics.widthPixels * 0.72f).roundToInt()
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (isMine) (Gravity.END or Gravity.BOTTOM) else (Gravity.START or Gravity.BOTTOM)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(4)
-                if (isMine) leftMargin = dp(34) else rightMargin = dp(34)
+                topMargin = dp(3)
+                bottomMargin = dp(3)
             }
+        }
+
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = buildChatBubbleDrawable(
+                if (isMine) 0xFF1D4E89.toInt() else COL_SURFACE_ALT,
+                16,
+            )
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         val bodyTv = TextView(this).apply {
@@ -3679,35 +4133,19 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             setTextColor(COL_TEXT)
             setTextIsSelectable(true)
-            setPadding(0, 0, 0, dp(4))
+            maxWidth = maxBubbleWidth
         }
         bubble.addView(bodyTv)
 
-        val footerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val timeTv = TextView(this).apply {
-            text = timeStr
-            textSize = 10f
-            setTextColor(COL_SUBTEXT)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        footerRow.addView(timeTv)
-
+        val metaCol = buildExternalMetaColumn(isMine, rec, timeStr)
         if (isMine) {
-            val (statusText, statusColor) = formatRecordStatusLabel(rec.status)
-            val statusTv = TextView(this).apply {
-                text = statusText
-                textSize = 10f
-                setTypeface(Typeface.DEFAULT_BOLD)
-                setTextColor(statusColor)
-            }
-            footerRow.addView(statusTv)
+            row.addView(metaCol)
+            row.addView(bubble)
+        } else {
+            row.addView(bubble)
+            row.addView(metaCol)
         }
-
-        bubble.addView(footerRow)
-        return bubble
+        return row
     }
 
     private fun buildDirectFileCardView(rec: ChatRecordItem): View {
@@ -3722,106 +4160,131 @@ class MainActivity : AppCompatActivity() {
             ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
         val isInlineImage = localFile != null && ext in IMAGE_EXTENSIONS
         val isInlineAudio = localFile != null && ext in AUDIO_EXTENSIONS
+        val screenW = resources.displayMetrics.widthPixels
 
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardDrawable(
-                if (isMine) 0xFF15324B.toInt() else COL_SURFACE_ALT,
-                if (isMine) COL_ACCENT else COL_EMERALD,
-                12,
-            )
-            setPadding(dp(11), dp(9), dp(11), dp(9))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (isMine) (Gravity.END or Gravity.BOTTOM) else (Gravity.START or Gravity.BOTTOM)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 topMargin = dp(4)
                 bottomMargin = dp(4)
-                if (isMine) leftMargin = dp(24) else rightMargin = dp(24)
             }
         }
 
-        // L1: Inline Image Preview above file name & size
+        // Case 1: Borderless Rounded Image + Circular Share Button + External Meta
         if (isInlineImage && localFile != null) {
+            val maxImgW = (screenW * 0.64f).roundToInt()
             val previewImage = ImageView(this).apply {
                 adjustViewBounds = true
-                maxHeight = dp(220)
+                maxWidth = maxImgW
+                maxHeight = dp(280)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setBackgroundColor(COL_SURFACE)
-                contentDescription = "ตัวอย่างรูปภาพ $displayFileName"
+                contentDescription = "รูปภาพ $displayFileName"
                 clipToOutline = true
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(14).toFloat())
                     }
                 }
                 layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(8) }
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
                 setOnClickListener { openInAppImageViewer(localFile, displayFileName) }
+                setOnLongClickListener {
+                    openOrShareChatFile(rec, shareOnly = true)
+                    true
+                }
             }
-            card.addView(previewImage)
             loadInlineImageThumbnailAsync(localFile, previewImage)
-        }
 
-        val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
-        }
-
-        val iconTv = TextView(this).apply {
-            text = fileIconForName(displayFileName)
-            textSize = 24f
-            setPadding(0, 0, dp(10), 0)
-        }
-
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val nameTv = TextView(this).apply {
-            text = displayFileName
-            textSize = 14f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(COL_TEXT)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-        }
-        val metaText = buildString {
-            append(sizeLabel)
-            if (hasSha) {
-                append(" · SHA-256 ✓")
+            val sideCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (isMine) Gravity.END else Gravity.START
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (isMine) rightMargin = dp(8) else leftMargin = dp(8)
+                    bottomMargin = dp(2)
+                }
             }
-            append(" · ")
-            append(timeStr)
-        }
-        val metaTv = TextView(this).apply {
-            text = metaText
-            textSize = 11f
-            setTextColor(if (hasSha) COL_EMERALD else COL_SUBTEXT)
-            setPadding(0, dp(2), 0, 0)
-        }
-        infoCol.addView(nameTv)
-        infoCol.addView(metaTv)
+            val quickShareBtn = Button(this).apply {
+                text = "↗"
+                isAllCaps = false
+                textSize = 15f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(COL_TEXT)
+                background = circleDrawable(COL_SURFACE_ALT)
+                setPadding(0, 0, 0, 0)
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnClickListener { openOrShareChatFile(rec, shareOnly = true) }
+            }
+            sideCol.addView(quickShareBtn)
+            val metaCol = buildExternalMetaColumn(isMine, rec, timeStr).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            sideCol.addView(metaCol)
 
-        topRow.addView(iconTv)
-        topRow.addView(infoCol)
-        card.addView(topRow)
+            if (isMine) {
+                row.addView(sideCol)
+                row.addView(previewImage)
+            } else {
+                row.addView(previewImage)
+                row.addView(sideCol)
+            }
+            return row
+        }
 
-        // L2: Inline Audio / MP3 Player Bar
+        // Case 2: Compact Audio / Voice Note Bubble + External Meta
         if (isInlineAudio && localFile != null) {
+            val audioWidth = (screenW * 0.72f).roundToInt()
             val audioKey = rec.id.ifBlank { "${localFile.absolutePath}_${rec.ts}" }
+            val audioCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = buildChatBubbleDrawable(
+                    if (isMine) 0xFF1D4E89.toInt() else COL_SURFACE_ALT,
+                    16,
+                )
+                setPadding(dp(11), dp(9), dp(11), dp(9))
+                layoutParams = LinearLayout.LayoutParams(
+                    audioWidth,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                setOnLongClickListener {
+                    openOrShareChatFile(rec, shareOnly = true)
+                    true
+                }
+            }
+
+            val isVoiceNote = displayFileName.startsWith("voice_", ignoreCase = true)
+            val titleTv = TextView(this).apply {
+                text = if (isVoiceNote) "🎙️ ข้อความเสียง" else "🎵 $displayFileName"
+                textSize = 13f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(COL_TEXT)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                setPadding(0, 0, 0, dp(6))
+            }
+            audioCard.addView(titleTv)
+
             val audioBar = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = cardDrawable(COL_SURFACE, COL_BORDER, 10)
-                setPadding(dp(8), dp(7), dp(10), dp(7))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(8) }
             }
 
             val playPauseBtn = makeActionButton("▶ เล่น", COL_EMERALD, COL_BG).apply {
@@ -3864,7 +4327,7 @@ class MainActivity : AppCompatActivity() {
             trackCol.addView(progressBar)
             audioBar.addView(playPauseBtn)
             audioBar.addView(trackCol)
-            card.addView(audioBar)
+            audioCard.addView(audioBar)
 
             val binding = AudioPlayerRowUi(
                 playButton = playPauseBtn,
@@ -3874,7 +4337,6 @@ class MainActivity : AppCompatActivity() {
             )
             audioRowBindings[audioKey] = binding
 
-            // Reflect current active player state or cached duration
             if (activeAudioKey == audioKey && activeAudioPlayer != null) {
                 val posMs = try {
                     activeAudioPlayer?.currentPosition?.coerceAtLeast(0) ?: 0
@@ -3894,30 +4356,81 @@ class MainActivity : AppCompatActivity() {
             playPauseBtn.setOnClickListener {
                 toggleAudioPlayback(audioKey, localFile)
             }
+
+            val metaCol = buildExternalMetaColumn(isMine, rec, timeStr)
+            if (isMine) {
+                row.addView(metaCol)
+                row.addView(audioCard)
+            } else {
+                row.addView(audioCard)
+                row.addView(metaCol)
+            }
+            return row
         }
+
+        // Case 3: Generic Document / File Card + External Meta
+        val fileCardWidth = (screenW * 0.74f).roundToInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = buildChatBubbleDrawable(
+                if (isMine) 0xFF1D4E89.toInt() else COL_SURFACE_ALT,
+                14,
+            )
+            setPadding(dp(11), dp(9), dp(11), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                fileCardWidth,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val iconTv = TextView(this).apply {
+            text = fileIconForName(displayFileName)
+            textSize = 24f
+            setPadding(0, 0, dp(10), 0)
+        }
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val nameTv = TextView(this).apply {
+            text = displayFileName
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        val metaText = buildString {
+            append(sizeLabel)
+            if (hasSha) {
+                append(" · SHA-256 ✓")
+            }
+        }
+        val metaTv = TextView(this).apply {
+            text = metaText
+            textSize = 11f
+            setTextColor(if (hasSha) COL_EMERALD else COL_SUBTEXT)
+            setPadding(0, dp(2), 0, 0)
+        }
+        infoCol.addView(nameTv)
+        infoCol.addView(metaTv)
+
+        topRow.addView(iconTv)
+        topRow.addView(infoCol)
+        card.addView(topRow)
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.END
         }
-
-        if (isMine) {
-            val (statusText, statusColor) = formatRecordStatusLabel(rec.status)
-            val statusTv = TextView(this).apply {
-                text = statusText
-                textSize = 11f
-                setTypeface(Typeface.DEFAULT_BOLD)
-                setTextColor(statusColor)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            actionRow.addView(statusTv)
-        } else {
-            val spacer = View(this).apply {
-                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-            }
-            actionRow.addView(spacer)
-        }
-
         val openBtn = makeActionButton("เปิดดู", COL_ACCENT, COL_BG).apply {
             textSize = 11f
             setPadding(dp(11), dp(5), dp(11), dp(5))
@@ -3925,13 +4438,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { rightMargin = dp(6) }
-            setOnClickListener {
-                if (isInlineImage && localFile != null) {
-                    openInAppImageViewer(localFile, displayFileName)
-                } else {
-                    openOrShareChatFile(rec, shareOnly = false)
-                }
-            }
+            setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
         }
         val shareBtn = makeActionButton("แชร์ต่อ", COL_SURFACE, COL_TEXT).apply {
             textSize = 11f
@@ -3942,14 +4449,15 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(shareBtn)
         card.addView(actionRow)
 
-        card.setOnClickListener {
-            if (isInlineImage && localFile != null) {
-                openInAppImageViewer(localFile, displayFileName)
-            } else {
-                openOrShareChatFile(rec, shareOnly = false)
-            }
+        val metaCol = buildExternalMetaColumn(isMine, rec, timeStr)
+        if (isMine) {
+            row.addView(metaCol)
+            row.addView(card)
+        } else {
+            row.addView(card)
+            row.addView(metaCol)
         }
-        return card
+        return row
     }
 
     private fun openInAppImageViewer(file: File, displayName: String) {
