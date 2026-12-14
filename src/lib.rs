@@ -13,6 +13,7 @@
 #[cfg(feature = "android-jni")]
 pub mod android_jni;
 pub mod call;
+pub mod chat_store;
 pub mod engine;
 pub mod jitter;
 pub mod pairing;
@@ -23,7 +24,12 @@ pub mod wire;
 
 pub use call::{
     run_interactive_cli_session, CallConfig, CallControl, CallError, CallEvent, CallSession,
-    ChatEnvelope, PreparedIncomingCall, DEFAULT_REKEY_INTERVAL,
+    ChatEnvelope, DirectClientStream, IncomingSessionKind, PreparedDirectSession,
+    PreparedIncomingCall, DEFAULT_REKEY_INTERVAL,
+};
+pub use chat_store::{
+    append_record, list_pending_outbox, load_history, sanitize_filename, update_status,
+    ChatRecord,
 };
 pub use engine::{EngineEvent, TalkEngine};
 pub use jitter::{
@@ -46,4 +52,7 @@ pub use transport::{
     QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
     P2PTALK_ALPN,
 };
-pub use wire::{read_frame, write_frame, Frame, FrameType, WireError, MAX_FRAME_BYTES};
+pub use wire::{
+    read_frame, write_frame, DirectAckPayload, DirectTextPayload, FileEndPayload,
+    FileStartPayload, Frame, FrameType, WireError, FILE_CHUNK_SIZE, MAX_FRAME_BYTES,
+};

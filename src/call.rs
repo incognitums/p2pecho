@@ -13,7 +13,7 @@ use crate::storage::{ContactRecord, ContactStore, StorageError, StoredIdentity};
 use crate::transport::{
     QuicBiStream, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
 };
-use crate::wire::{read_frame, write_frame, FrameType, WireError};
+use crate::wire::{read_frame, write_frame, DirectAckPayload, FrameType, WireError};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -322,15 +322,122 @@ impl PreparedIncomingCall {
     }
 }
 
+/// Authenticated silent direct-messaging or file-transfer session (`DirectText` or `FileStart`).
+pub struct PreparedDirectSession {
+    conn: TalkConnection,
+    ctrl: QuicBiStream,
+    cipher: SessionCipher,
+    peer_fingerprint: [u8; 32],
+    peer_name: String,
+    first_frame_type: FrameType,
+    first_plaintext: Vec<u8>,
+}
+
+impl PreparedDirectSession {
+    /// Returns the sender's display name / contact alias.
+    pub fn peer_name(&self) -> &str {
+        &self.peer_name
+    }
+
+    /// Returns the sender's 32-byte hybrid identity fingerprint.
+    pub fn peer_fingerprint(&self) -> [u8; 32] {
+        self.peer_fingerprint
+    }
+
+    /// Returns the sender's hex-encoded hybrid identity fingerprint.
+    pub fn peer_fingerprint_hex(&self) -> String {
+        hex::encode(self.peer_fingerprint)
+    }
+
+    /// Returns the first encrypted control frame type (`DirectText` or `FileStart`).
+    pub fn first_frame_type(&self) -> FrameType {
+        self.first_frame_type
+    }
+
+    /// Returns the already-decrypted payload of the first frame (`DirectTextPayload` or `FileStartPayload` JSON).
+    pub fn first_plaintext(&self) -> &[u8] {
+        &self.first_plaintext
+    }
+
+    /// Reads and decrypts the next frame on the direct stream.
+    pub async fn read_next_frame(&mut self) -> Result<(FrameType, Vec<u8>), CallError> {
+        let frame = read_frame(&mut self.ctrl).await?;
+        let pt = self
+            .cipher
+            .decrypt_stream_payload(frame.frame_type.as_u8(), &frame.payload)?;
+        Ok((frame.frame_type, pt))
+    }
+
+    /// Encrypts and writes `DirectAckPayload` back to the sender and finishes the outbound stream.
+    pub async fn send_ack_and_finish(&mut self, ack: &DirectAckPayload) -> Result<(), CallError> {
+        let json = serde_json::to_vec(ack).map_err(|e| CallError::Protocol(e.to_string()))?;
+        let ct = self
+            .cipher
+            .encrypt_stream_payload(FrameType::DirectAck.as_u8(), &json)?;
+        write_frame(&mut self.ctrl, FrameType::DirectAck, &ct).await?;
+        let _ = self.ctrl.send.finish();
+        // Keep connection alive briefly so peer reads DirectAck before QUIC close
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = &self.conn;
+        Ok(())
+    }
+}
+
+/// Demultiplexed post-handshake incoming connection: either a ringing voice call or a silent direct message/file.
+pub enum IncomingSessionKind {
+    Call(PreparedIncomingCall),
+    Direct(PreparedDirectSession),
+}
+
+/// Outbound PQ-Hybrid authenticated stream for direct text/file delivery.
+pub struct DirectClientStream {
+    _conn: TalkConnection,
+    ctrl: QuicBiStream,
+    cipher: SessionCipher,
+}
+
+impl DirectClientStream {
+    /// Encrypts and writes one frame over the direct control stream.
+    pub async fn send_encrypted(
+        &mut self,
+        frame_type: FrameType,
+        plaintext: &[u8],
+    ) -> Result<(), CallError> {
+        let ct = self
+            .cipher
+            .encrypt_stream_payload(frame_type.as_u8(), plaintext)?;
+        write_frame(&mut self.ctrl, frame_type, &ct).await?;
+        Ok(())
+    }
+
+    /// Finishes the outbound send half and reads the peer's encrypted `DirectAck`.
+    pub async fn finish_and_recv_ack(&mut self) -> Result<DirectAckPayload, CallError> {
+        let _ = self.ctrl.send.finish();
+        let ack_frame = read_frame(&mut self.ctrl).await?;
+        if ack_frame.frame_type != FrameType::DirectAck {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::DirectAck,
+                got: ack_frame.frame_type,
+            }));
+        }
+        let ack_pt = self
+            .cipher
+            .decrypt_stream_payload(FrameType::DirectAck.as_u8(), &ack_frame.payload)?;
+        serde_json::from_slice::<DirectAckPayload>(&ack_pt)
+            .map_err(|e| CallError::Protocol(e.to_string()))
+    }
+}
+
 impl CallSession {
-    /// Accepts one incoming QUIC connection, authenticates the caller via PQ-Hybrid handshake
-    /// against `contacts`, decrypts `CallControl::Ring`, and returns a [`PreparedIncomingCall`]
-    /// ready to be accepted or rejected asynchronously.
-    pub async fn prepare_incoming(
+    /// Accepts one incoming QUIC connection, authenticates the peer via PQ-Hybrid handshake
+    /// against `contacts`, inspects the first encrypted control frame, and dispatches either
+    /// [`IncomingSessionKind::Call`] (`CallControl::Ring`) or [`IncomingSessionKind::Direct`]
+    /// (`FrameType::DirectText` / `FrameType::FileStart`).
+    pub async fn prepare_incoming_connection(
         endpoint: &TalkEndpoint,
         local_identity: &StoredIdentity,
         contacts: &ContactStore,
-    ) -> Result<PreparedIncomingCall, CallError> {
+    ) -> Result<IncomingSessionKind, CallError> {
         let conn = endpoint.accept().await?;
         let mut ctrl = conn.accept_control_stream().await?;
 
@@ -357,39 +464,107 @@ impl CallSession {
         let (resp_msg, mut cipher) = responder.respond(&init_msg)?;
         write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
 
-        let ring_frame = read_frame(&mut ctrl).await?;
-        if ring_frame.frame_type != FrameType::CallCtrl {
-            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+        let first_frame = read_frame(&mut ctrl).await?;
+        match first_frame.frame_type {
+            FrameType::CallCtrl => {
+                let ring_pt = cipher
+                    .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &first_frame.payload)?;
+                let caller_name = match CallControl::decode(&ring_pt)? {
+                    CallControl::Ring { caller_name } => caller_name,
+                    other => {
+                        return Err(CallError::Protocol(format!(
+                            "expected RING, got {:?}",
+                            other
+                        )))
+                    }
+                };
+
+                let display_peer = if caller_name.trim().is_empty() {
+                    contact.name.clone()
+                } else {
+                    caller_name
+                };
+
+                Ok(IncomingSessionKind::Call(PreparedIncomingCall {
+                    conn,
+                    ctrl,
+                    cipher,
+                    our_identity: local_identity.identity_keypair(),
+                    peer_pk,
+                    peer_fingerprint: peer_fp,
+                    caller_name: display_peer,
+                }))
+            }
+            FrameType::DirectText | FrameType::FileStart => {
+                let first_pt = cipher.decrypt_stream_payload(
+                    first_frame.frame_type.as_u8(),
+                    &first_frame.payload,
+                )?;
+                Ok(IncomingSessionKind::Direct(PreparedDirectSession {
+                    conn,
+                    ctrl,
+                    cipher,
+                    peer_fingerprint: peer_fp,
+                    peer_name: contact.name.clone(),
+                    first_frame_type: first_frame.frame_type,
+                    first_plaintext: first_pt,
+                }))
+            }
+            other => Err(CallError::Transport(TransportError::UnexpectedFrame {
                 expected: FrameType::CallCtrl,
-                got: ring_frame.frame_type,
+                got: other,
+            })),
+        }
+    }
+
+    /// Accepts one incoming QUIC connection, authenticates the caller via PQ-Hybrid handshake
+    /// against `contacts`, decrypts `CallControl::Ring`, and returns a [`PreparedIncomingCall`]
+    /// ready to be accepted or rejected asynchronously.
+    pub async fn prepare_incoming(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contacts: &ContactStore,
+    ) -> Result<PreparedIncomingCall, CallError> {
+        match Self::prepare_incoming_connection(endpoint, local_identity, contacts).await? {
+            IncomingSessionKind::Call(call) => Ok(call),
+            IncomingSessionKind::Direct(direct) => Err(CallError::Protocol(format!(
+                "expected incoming call, got direct frame {:?}",
+                direct.first_frame_type()
+            ))),
+        }
+    }
+
+    /// Opens an outbound QUIC connection to `contact` and completes the PQ-Hybrid handshake
+    /// for silent direct message or streaming file transfer.
+    pub async fn connect_direct_stream(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contact: &ContactRecord,
+    ) -> Result<DirectClientStream, CallError> {
+        let remote_addr = contact.endpoint_addr()?;
+        let expected_fp = contact.peer_fingerprint_bytes()?;
+        let psk = contact.psk_bytes()?;
+
+        let conn = endpoint.connect(remote_addr).await?;
+        let mut ctrl = conn.open_control_stream().await?;
+
+        let hs = PqHandshakeInitiator::new(local_identity.identity_keypair(), expected_fp, psk)?;
+        write_frame(&mut ctrl, FrameType::HsInit, &hs.init_message().encode()).await?;
+
+        let resp_frame = read_frame(&mut ctrl).await?;
+        if resp_frame.frame_type != FrameType::HsResp {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsResp,
+                got: resp_frame.frame_type,
             }));
         }
-        let ring_pt =
-            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_frame.payload)?;
-        let caller_name = match CallControl::decode(&ring_pt)? {
-            CallControl::Ring { caller_name } => caller_name,
-            other => {
-                return Err(CallError::Protocol(format!(
-                    "expected RING, got {:?}",
-                    other
-                )))
-            }
-        };
+        let resp_msg = HsRespMessage::decode(&resp_frame.payload)?;
+        let cipher = hs.finish(&resp_msg)?;
 
-        let display_peer = if caller_name.trim().is_empty() {
-            contact.name.clone()
-        } else {
-            caller_name
-        };
-
-        Ok(PreparedIncomingCall {
-            conn,
+        Ok(DirectClientStream {
+            _conn: conn,
             ctrl,
             cipher,
-            our_identity: local_identity.identity_keypair(),
-            peer_pk,
-            peer_fingerprint: peer_fp,
-            caller_name: display_peer,
         })
     }
 
@@ -844,7 +1019,14 @@ impl CallSession {
                         let mut send = inner_ctrl.ctrl_send.lock().await;
                         let _ = write_frame(&mut *send, FrameType::Pong, &frame.payload).await;
                     }
-                    FrameType::Pong | FrameType::HsInit | FrameType::HsResp => {}
+                    FrameType::Pong
+                    | FrameType::HsInit
+                    | FrameType::HsResp
+                    | FrameType::DirectText
+                    | FrameType::FileStart
+                    | FrameType::FileChunk
+                    | FrameType::FileEnd
+                    | FrameType::DirectAck => {}
                 }
             }
         }));

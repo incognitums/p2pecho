@@ -4,12 +4,16 @@
 //! `[len: uint32 BE][type: uint8][payload]`
 //! where `len` is the byte count of `[type: uint8][payload]` (`1 <= len <= MAX_FRAME_BYTES`).
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Maximum permitted frame body length (`type + payload`) = 1 MiB.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum plaintext chunk size for streaming file transfers (`64 KiB`).
+pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Control stream frame type identifiers (`docs/spec.md §4.1`).
 #[repr(u8)]
@@ -21,7 +25,7 @@ pub enum FrameType {
     HsResp = 0x02,
     /// `0x03`: Encrypted call signaling (`RING`, `ACCEPT`, `REJECT`, `HANGUP`, `MUTE`).
     CallCtrl = 0x03,
-    /// `0x04`: Encrypted UTF-8 chat message or file offer.
+    /// `0x04`: Encrypted UTF-8 chat message or file offer (in-call).
     ChatMsg = 0x04,
     /// `0x05`: Initiator -> Responder mid-call PQ-Hybrid rekey initiation.
     RekeyInit = 0x05,
@@ -29,6 +33,16 @@ pub enum FrameType {
     RekeyResp = 0x06,
     /// `0x07`: Encrypted voice frame fallback over reliable stream.
     VoiceStream = 0x07,
+    /// `0x08`: Direct silent PQ-Hybrid UTF-8 text message (no call ringing).
+    DirectText = 0x08,
+    /// `0x09`: Direct silent PQ-Hybrid file transfer metadata header.
+    FileStart = 0x09,
+    /// `0x0A`: Direct silent PQ-Hybrid encrypted file data chunk (`<= 64 KiB` plaintext).
+    FileChunk = 0x0A,
+    /// `0x0B`: Direct silent PQ-Hybrid file transfer completion & SHA-256 verification.
+    FileEnd = 0x0B,
+    /// `0x0C`: Direct silent PQ-Hybrid delivery/transfer acknowledgement.
+    DirectAck = 0x0C,
     /// `0x20`: Keep-alive / RTT probe request.
     Ping = 0x20,
     /// `0x21`: Keep-alive / RTT probe response.
@@ -46,6 +60,11 @@ impl FrameType {
             0x05 => Ok(Self::RekeyInit),
             0x06 => Ok(Self::RekeyResp),
             0x07 => Ok(Self::VoiceStream),
+            0x08 => Ok(Self::DirectText),
+            0x09 => Ok(Self::FileStart),
+            0x0A => Ok(Self::FileChunk),
+            0x0B => Ok(Self::FileEnd),
+            0x0C => Ok(Self::DirectAck),
             0x20 => Ok(Self::Ping),
             0x21 => Ok(Self::Pong),
             other => Err(WireError::UnknownFrameType(other)),
@@ -57,6 +76,41 @@ impl FrameType {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+}
+
+/// Encrypted payload for `FrameType::DirectText` (`0x08`). Supports full UTF-8 (Thai + Emoji).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectTextPayload {
+    pub id: String,
+    pub text: String,
+    pub ts: u64,
+}
+
+/// Encrypted metadata header payload for `FrameType::FileStart` (`0x09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStartPayload {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mime: String,
+    pub ts: u64,
+}
+
+/// Encrypted completion payload for `FrameType::FileEnd` (`0x0B`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEndPayload {
+    pub id: String,
+    pub sha256: String,
+}
+
+/// Encrypted acknowledgement payload for `FrameType::DirectAck` (`0x0C`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectAckPayload {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A decoded control stream frame.

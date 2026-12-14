@@ -1,15 +1,26 @@
 //! Platform-neutral synchronous/non-blocking `TalkEngine` facade for Android JNI and desktop FFI.
 
-use crate::call::{CallConfig, CallEvent, CallSession, PreparedIncomingCall};
+use crate::call::{
+    CallConfig, CallEvent, CallSession, IncomingSessionKind, PreparedDirectSession,
+};
+use crate::chat_store::{self, sanitize_filename, ChatRecord};
 use crate::jitter::JitterPop;
 use crate::pairing::PairingBundle;
-use crate::storage::{ContactRecord, ContactStore, StoredIdentity};
+use crate::storage::{ensure_state_dir, ContactRecord, ContactStore, StoredIdentity};
 use crate::transport::TalkEndpoint;
+use crate::wire::{
+    DirectAckPayload, DirectTextPayload, FileEndPayload, FileStartPayload, FrameType,
+    FILE_CHUNK_SIZE,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -34,6 +45,25 @@ pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     Chat {
         text: String,
+        ts: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    DirectMessage {
+        id: String,
+        peer_fingerprint: String,
+        peer_name: String,
+        text: String,
+        ts: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    DirectFileReceived {
+        id: String,
+        peer_fingerprint: String,
+        peer_name: String,
+        file_name: String,
+        file_path: String,
+        file_size: u64,
+        sha256: String,
         ts: u64,
     },
     #[serde(rename_all = "camelCase")]
@@ -233,12 +263,14 @@ impl TalkEngine {
         Ok(false)
     }
 
-    /// Starts background listening for incoming `p2ptalk/1` calls on the local `TalkEndpoint`.
+    /// Starts background listening for incoming `p2ptalk/1` calls and silent direct
+    /// messages / file transfers on the local `TalkEndpoint`.
     pub fn start_listen(&self) -> Result<(), String> {
         let id = self.require_identity()?;
         let ep = self.ensure_endpoint(&id)?;
         self.stop_listen();
 
+        let state_dir = self.state_dir.clone();
         let contacts = self.contacts.clone();
         let events = Arc::clone(&self.events);
         let pending_incoming = Arc::clone(&self.pending_incoming);
@@ -248,9 +280,9 @@ impl TalkEngine {
 
         let handle = self.rt.spawn(async move {
             loop {
-                let prepared: PreparedIncomingCall =
-                    match CallSession::prepare_incoming(&ep, &id, &contacts).await {
-                        Ok(p) => p,
+                let incoming_kind =
+                    match CallSession::prepare_incoming_connection(&ep, &id, &contacts).await {
+                        Ok(k) => k,
                         Err(e) => {
                             let msg = e.to_string();
                             if msg.contains("endpoint closed") {
@@ -261,6 +293,18 @@ impl TalkEngine {
                             continue;
                         }
                     };
+
+                let prepared = match incoming_kind {
+                    IncomingSessionKind::Direct(direct) => {
+                        let sd = state_dir.clone();
+                        let ev_q = Arc::clone(&events);
+                        tokio::spawn(async move {
+                            handle_incoming_direct_session(sd, ev_q, direct).await;
+                        });
+                        continue;
+                    }
+                    IncomingSessionKind::Call(call) => call,
+                };
 
                 let caller_name = prepared.caller_name().to_string();
                 let fingerprint = prepared.peer_fingerprint_hex();
@@ -438,6 +482,259 @@ impl TalkEngine {
         self.rt
             .block_on(session.send_chat(text))
             .map_err(|e| e.to_string())
+    }
+
+    /// Sends a direct PQ-Hybrid encrypted UTF-8 text message to `contact_name` without initiating
+    /// a ringing voice call. If the peer is offline or unreachable, the message is persisted locally
+    /// with `status = "pending"` in `<state_dir>/chats/<peer_fingerprint>.jsonl` for later
+    /// delivery via [`TalkEngine::flush_outbox`], and returns the serialized `ChatRecord` JSON.
+    pub fn send_direct_text(&self, contact_name: &str, text: &str) -> Result<String, String> {
+        let id = self.require_identity()?;
+        let ep = self.ensure_endpoint(&id)?;
+        let contact = self.lookup_contact(contact_name)?;
+
+        let msg_id = generate_msg_id();
+        let ts = now_unix_secs();
+        let payload = DirectTextPayload {
+            id: msg_id.clone(),
+            text: text.to_string(),
+            ts,
+        };
+
+        let delivery_ok = self.rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut stream =
+                    match CallSession::connect_direct_stream(&ep, &id, &contact).await {
+                        Ok(s) => s,
+                        Err(_) => return false,
+                    };
+                let json_bytes = match serde_json::to_vec(&payload) {
+                    Ok(b) => b,
+                    Err(_) => return false,
+                };
+                if stream
+                    .send_encrypted(FrameType::DirectText, &json_bytes)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                match stream.finish_and_recv_ack().await {
+                    Ok(ack) => ack.ok && ack.id == msg_id,
+                    Err(_) => false,
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+
+        let status = if delivery_ok { "sent" } else { "pending" };
+        let record = ChatRecord {
+            id: msg_id,
+            peer_fingerprint: contact.peer_fingerprint.clone(),
+            direction: "out".to_string(),
+            kind: "text".to_string(),
+            text: Some(text.to_string()),
+            file_name: None,
+            file_path: None,
+            file_size: None,
+            sha256: None,
+            ts,
+            status: status.to_string(),
+        };
+
+        chat_store::append_record(&self.state_dir, &record).map_err(|e| e.to_string())?;
+        serde_json::to_string(&record).map_err(|e| e.to_string())
+    }
+
+    /// Streams `file_path` to `contact_name` over a silent PQ-Hybrid session in `<= 64 KiB` chunks
+    /// (constant RAM), verifies `SHA-256` end-to-end via `DirectAck`, persists the record in
+    /// `chat_store`, and returns the serialized `ChatRecord` JSON.
+    pub fn send_direct_file(&self, contact_name: &str, file_path: &str) -> Result<String, String> {
+        let id = self.require_identity()?;
+        let ep = self.ensure_endpoint(&id)?;
+        let contact = self.lookup_contact(contact_name)?;
+
+        let src_path = Path::new(file_path);
+        let meta = fs::metadata(src_path)
+            .map_err(|e| format!("cannot access file '{}': {}", file_path, e))?;
+        if !meta.is_file() {
+            return Err(format!("'{}' is not a regular file", file_path));
+        }
+        let file_size = meta.len();
+
+        // Pass 1: compute streaming SHA-256 without loading entire file into RAM
+        let sha256_hex = compute_file_sha256_streaming(src_path)?;
+
+        let raw_name = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin");
+        let safe_name = sanitize_filename(raw_name);
+        let mime = guess_mime_from_name(&safe_name).to_string();
+        let msg_id = generate_msg_id();
+        let ts = now_unix_secs();
+
+        let start_payload = FileStartPayload {
+            id: msg_id.clone(),
+            name: safe_name.clone(),
+            size: file_size,
+            sha256: sha256_hex.clone(),
+            mime,
+            ts,
+        };
+        let end_payload = FileEndPayload {
+            id: msg_id.clone(),
+            sha256: sha256_hex.clone(),
+        };
+
+        let send_res: Result<(), String> = self.rt.block_on(async {
+            let mut stream = CallSession::connect_direct_stream(&ep, &id, &contact)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let start_json = serde_json::to_vec(&start_payload).map_err(|e| e.to_string())?;
+            stream
+                .send_encrypted(FrameType::FileStart, &start_json)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut file = fs::File::open(src_path).map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+            loop {
+                let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                stream
+                    .send_encrypted(FrameType::FileChunk, &buf[..n])
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let end_json = serde_json::to_vec(&end_payload).map_err(|e| e.to_string())?;
+            stream
+                .send_encrypted(FrameType::FileEnd, &end_json)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let ack = stream
+                .finish_and_recv_ack()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !ack.ok {
+                return Err(ack
+                    .error
+                    .unwrap_or_else(|| "peer rejected file transfer".to_string()));
+            }
+            Ok(())
+        });
+
+        let status = if send_res.is_ok() { "sent" } else { "failed" };
+        let canonical_src = fs::canonicalize(src_path)
+            .unwrap_or_else(|_| src_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+
+        let record = ChatRecord {
+            id: msg_id,
+            peer_fingerprint: contact.peer_fingerprint.clone(),
+            direction: "out".to_string(),
+            kind: "file".to_string(),
+            text: None,
+            file_name: Some(safe_name),
+            file_path: Some(canonical_src),
+            file_size: Some(file_size),
+            sha256: Some(sha256_hex),
+            ts,
+            status: status.to_string(),
+        };
+        chat_store::append_record(&self.state_dir, &record).map_err(|e| e.to_string())?;
+
+        send_res?;
+        serde_json::to_string(&record).map_err(|e| e.to_string())
+    }
+
+    /// Loads up to `limit` stored chat records for `peer_fingerprint` as a JSON array.
+    pub fn get_chat_history_json(
+        &self,
+        peer_fingerprint: &str,
+        limit: usize,
+    ) -> Result<String, String> {
+        let records = chat_store::load_history(&self.state_dir, peer_fingerprint, limit)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&records).map_err(|e| e.to_string())
+    }
+
+    /// Flushes all pending outbound text messages for `contact_name`, updating each confirmed
+    /// record's status from `"pending"` to `"sent"` in `chat_store`. Returns the count sent.
+    pub fn flush_outbox(&self, contact_name: &str) -> Result<usize, String> {
+        let id = self.require_identity()?;
+        let ep = self.ensure_endpoint(&id)?;
+        let contact = self.lookup_contact(contact_name)?;
+
+        let pending = chat_store::list_pending_outbox(&self.state_dir, &contact.peer_fingerprint)
+            .map_err(|e| e.to_string())?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let mut sent_count = 0usize;
+        for rec in pending {
+            if rec.kind != "text" {
+                continue;
+            }
+            let Some(ref text_body) = rec.text else {
+                continue;
+            };
+            let payload = DirectTextPayload {
+                id: rec.id.clone(),
+                text: text_body.clone(),
+                ts: rec.ts,
+            };
+
+            let delivered = self.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    let mut stream =
+                        match CallSession::connect_direct_stream(&ep, &id, &contact).await {
+                            Ok(s) => s,
+                            Err(_) => return false,
+                        };
+                    let json_bytes = match serde_json::to_vec(&payload) {
+                        Ok(b) => b,
+                        Err(_) => return false,
+                    };
+                    if stream
+                        .send_encrypted(FrameType::DirectText, &json_bytes)
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    match stream.finish_and_recv_ack().await {
+                        Ok(ack) => ack.ok && ack.id == rec.id,
+                        Err(_) => false,
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            });
+
+            if delivered {
+                chat_store::update_status(
+                    &self.state_dir,
+                    &contact.peer_fingerprint,
+                    &rec.id,
+                    "sent",
+                )
+                .map_err(|e| e.to_string())?;
+                sent_count += 1;
+            } else {
+                break;
+            }
+        }
+
+        Ok(sent_count)
     }
 
     /// Encrypts and transmits one 20 ms encoded voice frame over the active call session.
@@ -694,4 +991,402 @@ fn extract_direct_addr(ep_addr: &iroh::EndpointAddr) -> Option<String> {
         .or_else(|| addrs.iter().find(|a| a.is_ipv4() && !a.ip().is_unspecified()))
         .or_else(|| addrs.first())
         .map(|s| s.to_string())
+}
+
+fn generate_msg_id() -> String {
+    let mut rand_id = [0u8; 12];
+    let _ = getrandom::fill(&mut rand_id);
+    hex::encode(rand_id)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn compute_file_sha256_streaming(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn guess_mime_from_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".json") {
+        "text/plain"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".mp3") || lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        "audio/ogg"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn allocate_unique_target_path(dir: &Path, safe_name: &str) -> PathBuf {
+    let candidate = dir.join(safe_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path_ref = Path::new(safe_name);
+    let stem = path_ref
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let ext = path_ref.extension().and_then(|s| s.to_str());
+
+    for idx in 1u32..10_000 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{}_{}.{}", stem, idx, e),
+            _ => format!("{}_{}", stem, idx),
+        };
+        let next_path = dir.join(next_name);
+        if !next_path.exists() {
+            return next_path;
+        }
+    }
+    dir.join(format!("{}_{}", generate_msg_id(), safe_name))
+}
+
+async fn handle_incoming_direct_session(
+    state_dir: PathBuf,
+    events: Arc<Mutex<VecDeque<EngineEvent>>>,
+    mut direct: PreparedDirectSession,
+) {
+    let peer_fp = direct.peer_fingerprint_hex();
+    let peer_name = direct.peer_name().to_string();
+
+    match direct.first_frame_type() {
+        FrameType::DirectText => {
+            let payload = match serde_json::from_slice::<DirectTextPayload>(direct.first_plaintext()) {
+                Ok(p) => p,
+                Err(e) => {
+                    let ack = DirectAckPayload {
+                        id: String::new(),
+                        ok: false,
+                        error: Some(format!("invalid DirectText payload: {}", e)),
+                    };
+                    let _ = direct.send_ack_and_finish(&ack).await;
+                    push_event(
+                        &events,
+                        EngineEvent::Error {
+                            message: format!("invalid DirectText payload: {}", e),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let record = ChatRecord {
+                id: payload.id.clone(),
+                peer_fingerprint: peer_fp.clone(),
+                direction: "in".to_string(),
+                kind: "text".to_string(),
+                text: Some(payload.text.clone()),
+                file_name: None,
+                file_path: None,
+                file_size: None,
+                sha256: None,
+                ts: payload.ts,
+                status: "received".to_string(),
+            };
+
+            if let Err(e) = chat_store::append_record(&state_dir, &record) {
+                let ack = DirectAckPayload {
+                    id: payload.id,
+                    ok: false,
+                    error: Some(format!("chat_store write error: {}", e)),
+                };
+                let _ = direct.send_ack_and_finish(&ack).await;
+                push_event(
+                    &events,
+                    EngineEvent::Error {
+                        message: format!("chat_store write error: {}", e),
+                    },
+                );
+                return;
+            }
+
+            let ack = DirectAckPayload {
+                id: payload.id.clone(),
+                ok: true,
+                error: None,
+            };
+            let _ = direct.send_ack_and_finish(&ack).await;
+
+            push_event(
+                &events,
+                EngineEvent::DirectMessage {
+                    id: payload.id,
+                    peer_fingerprint: peer_fp,
+                    peer_name,
+                    text: payload.text,
+                    ts: payload.ts,
+                },
+            );
+        }
+        FrameType::FileStart => {
+            let start = match serde_json::from_slice::<FileStartPayload>(direct.first_plaintext()) {
+                Ok(s) => s,
+                Err(e) => {
+                    let ack = DirectAckPayload {
+                        id: String::new(),
+                        ok: false,
+                        error: Some(format!("invalid FileStart payload: {}", e)),
+                    };
+                    let _ = direct.send_ack_and_finish(&ack).await;
+                    push_event(
+                        &events,
+                        EngineEvent::Error {
+                            message: format!("invalid FileStart payload: {}", e),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let safe_name = sanitize_filename(&start.name);
+            let safe_id: String = start
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(48)
+                .collect();
+            let id_prefix = if safe_id.is_empty() {
+                generate_msg_id()
+            } else {
+                safe_id
+            };
+
+            let recv_dir = state_dir.join("received_files");
+            if let Err(e) = ensure_state_dir(&recv_dir) {
+                let ack = DirectAckPayload {
+                    id: start.id,
+                    ok: false,
+                    error: Some(format!("cannot create received_files dir: {}", e)),
+                };
+                let _ = direct.send_ack_and_finish(&ack).await;
+                return;
+            }
+
+            let part_path = recv_dir.join(format!("{}_{}.part", id_prefix, safe_name));
+            let file_res = (|| -> Result<BufWriter<fs::File>, String> {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let f = opts.open(&part_path).map_err(|e| e.to_string())?;
+                Ok(BufWriter::new(f))
+            })();
+
+            let mut writer = match file_res {
+                Ok(w) => w,
+                Err(e) => {
+                    let ack = DirectAckPayload {
+                        id: start.id,
+                        ok: false,
+                        error: Some(format!("failed to open .part file: {}", e)),
+                    };
+                    let _ = direct.send_ack_and_finish(&ack).await;
+                    return;
+                }
+            };
+
+            let mut hasher = Sha256::new();
+            let mut received_bytes: u64 = 0;
+
+            let end_payload: FileEndPayload = loop {
+                match direct.read_next_frame().await {
+                    Ok((FrameType::FileChunk, chunk)) => {
+                        if chunk.len() > FILE_CHUNK_SIZE {
+                            let _ = fs::remove_file(&part_path);
+                            let ack = DirectAckPayload {
+                                id: start.id,
+                                ok: false,
+                                error: Some("FileChunk exceeds 64 KiB limit".to_string()),
+                            };
+                            let _ = direct.send_ack_and_finish(&ack).await;
+                            return;
+                        }
+                        if let Err(e) = writer.write_all(&chunk) {
+                            let _ = fs::remove_file(&part_path);
+                            let ack = DirectAckPayload {
+                                id: start.id,
+                                ok: false,
+                                error: Some(format!("disk write failed: {}", e)),
+                            };
+                            let _ = direct.send_ack_and_finish(&ack).await;
+                            return;
+                        }
+                        hasher.update(&chunk);
+                        received_bytes = received_bytes.saturating_add(chunk.len() as u64);
+                    }
+                    Ok((FrameType::FileEnd, end_bytes)) => {
+                        match serde_json::from_slice::<FileEndPayload>(&end_bytes) {
+                            Ok(ep) => break ep,
+                            Err(e) => {
+                                let _ = fs::remove_file(&part_path);
+                                let ack = DirectAckPayload {
+                                    id: start.id,
+                                    ok: false,
+                                    error: Some(format!("invalid FileEnd payload: {}", e)),
+                                };
+                                let _ = direct.send_ack_and_finish(&ack).await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok((other, _)) => {
+                        let _ = fs::remove_file(&part_path);
+                        let ack = DirectAckPayload {
+                            id: start.id,
+                            ok: false,
+                            error: Some(format!("unexpected frame {:?} during file transfer", other)),
+                        };
+                        let _ = direct.send_ack_and_finish(&ack).await;
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&part_path);
+                        push_event(
+                            &events,
+                            EngineEvent::Error {
+                                message: format!("file transfer stream interrupted: {}", e),
+                            },
+                        );
+                        return;
+                    }
+                }
+            };
+
+            if let Err(e) = writer.flush().and_then(|_| writer.get_ref().sync_all()) {
+                drop(writer);
+                let _ = fs::remove_file(&part_path);
+                let ack = DirectAckPayload {
+                    id: start.id,
+                    ok: false,
+                    error: Some(format!("failed to flush file: {}", e)),
+                };
+                let _ = direct.send_ack_and_finish(&ack).await;
+                return;
+            }
+            drop(writer);
+
+            let actual_sha256 = hex::encode(hasher.finalize());
+            let hash_matches = actual_sha256.eq_ignore_ascii_case(start.sha256.trim())
+                && actual_sha256.eq_ignore_ascii_case(end_payload.sha256.trim())
+                && received_bytes == start.size;
+
+            if !hash_matches {
+                let _ = fs::remove_file(&part_path);
+                let ack = DirectAckPayload {
+                    id: start.id,
+                    ok: false,
+                    error: Some(format!(
+                        "SHA-256 or byte-length mismatch (expected {} / {}B, got {} / {}B)",
+                        start.sha256, start.size, actual_sha256, received_bytes
+                    )),
+                };
+                let _ = direct.send_ack_and_finish(&ack).await;
+                push_event(
+                    &events,
+                    EngineEvent::Error {
+                        message: "incoming file failed SHA-256 integrity verification".to_string(),
+                    },
+                );
+                return;
+            }
+
+            let final_path = allocate_unique_target_path(&recv_dir, &safe_name);
+            if let Err(e) = fs::rename(&part_path, &final_path) {
+                let _ = fs::remove_file(&part_path);
+                let ack = DirectAckPayload {
+                    id: start.id,
+                    ok: false,
+                    error: Some(format!("failed to finalize received file: {}", e)),
+                };
+                let _ = direct.send_ack_and_finish(&ack).await;
+                return;
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600));
+            }
+
+            let canonical_final = fs::canonicalize(&final_path)
+                .unwrap_or_else(|_| final_path.clone())
+                .to_string_lossy()
+                .into_owned();
+
+            let record = ChatRecord {
+                id: start.id.clone(),
+                peer_fingerprint: peer_fp.clone(),
+                direction: "in".to_string(),
+                kind: "file".to_string(),
+                text: None,
+                file_name: Some(safe_name.clone()),
+                file_path: Some(canonical_final.clone()),
+                file_size: Some(received_bytes),
+                sha256: Some(actual_sha256.clone()),
+                ts: start.ts,
+                status: "received".to_string(),
+            };
+
+            if let Err(e) = chat_store::append_record(&state_dir, &record) {
+                let ack = DirectAckPayload {
+                    id: start.id,
+                    ok: false,
+                    error: Some(format!("chat_store write error: {}", e)),
+                };
+                let _ = direct.send_ack_and_finish(&ack).await;
+                return;
+            }
+
+            let ack = DirectAckPayload {
+                id: start.id.clone(),
+                ok: true,
+                error: None,
+            };
+            let _ = direct.send_ack_and_finish(&ack).await;
+
+            push_event(
+                &events,
+                EngineEvent::DirectFileReceived {
+                    id: start.id,
+                    peer_fingerprint: peer_fp,
+                    peer_name,
+                    file_name: safe_name,
+                    file_path: canonical_final,
+                    file_size: received_bytes,
+                    sha256: actual_sha256,
+                    ts: start.ts,
+                },
+            );
+        }
+        _ => {}
+    }
 }

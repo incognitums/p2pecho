@@ -348,6 +348,72 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendC
     })
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendDirectText(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    contact_name: JString<'_>,
+    text: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let contact = read_jstring_req(env, &contact_name, "contactName")?;
+        let msg = read_jstring_req(env, &text, "text")?;
+        let raw = engine.send_direct_text(&contact, &msg)?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendDirectFile(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    contact_name: JString<'_>,
+    file_path: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let contact = read_jstring_req(env, &contact_name, "contactName")?;
+        let path = read_jstring_req(env, &file_path, "filePath")?;
+        let raw = engine.send_direct_file(&contact, &path)?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeGetChatHistoryJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fingerprint: JString<'_>,
+    limit: jint,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let peer_fp = read_jstring_req(env, &peer_fingerprint, "peerFingerprint")?;
+        let max_items = if limit <= 0 { 0 } else { limit as usize };
+        let raw = engine.get_chat_history_json(&peer_fp, max_items)?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeFlushOutbox(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    contact_name: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let contact = read_jstring_req(env, &contact_name, "contactName")?;
+        let sent_count = engine.flush_outbox(&contact)?;
+        Ok(json_ok(serde_json::json!({ "sentCount": sent_count })))
+    })
+}
+
 /// Sends one encoded 20 ms voice frame. Returns `0` on success, `< 0` on error.
 #[no_mangle]
 pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendVoiceFrame(
