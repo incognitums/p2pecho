@@ -1,0 +1,1003 @@
+//! Encrypted 1:1 call signaling (`CALL_CTRL`), live session multiplexing, and mid-call rekeying.
+
+use crate::jitter::{
+    CodecError, JitterBuffer, JitterPop, JitterStats, PassthroughCodec, VoiceCodec,
+    DEFAULT_MAX_CAPACITY, DEFAULT_TARGET_DELAY_FRAMES,
+};
+use crate::pq_crypto::{
+    CryptoError, HsInitMessage, HsRespMessage, IdentityKeypair, IdentityPublicKey,
+    PqHandshakeInitiator, PqHandshakeResponder, RekeyInitMessage, RekeyInitiatorState,
+    RekeyRespMessage, SessionCipher, VOICE_DATAGRAM_HEADER_LEN,
+};
+use crate::storage::{ContactRecord, ContactStore, StorageError, StoredIdentity};
+use crate::transport::{
+    QuicBiStream, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
+};
+use crate::wire::{read_frame, write_frame, FrameType, WireError};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::task::JoinHandle;
+
+/// Default automatic mid-call rekey interval (`3 minutes`, per `docs/spec.md §3.2`).
+pub const DEFAULT_REKEY_INTERVAL: Duration = Duration::from_secs(180);
+
+/// Encrypted call control messages carried over `FrameType::CallCtrl` (`0x03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CallControl {
+    Ring { caller_name: String },
+    Accept,
+    Reject { reason: String },
+    Hangup,
+    Mute { muted: bool },
+}
+
+impl CallControl {
+    /// Serializes this `CallControl` message into UTF-8 JSON bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, CallError> {
+        serde_json::to_vec(self).map_err(|e| CallError::Protocol(e.to_string()))
+    }
+
+    /// Deserializes a `CallControl` message from UTF-8 JSON bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CallError> {
+        serde_json::from_slice(bytes).map_err(|e| CallError::Protocol(e.to_string()))
+    }
+}
+
+/// Structured encrypted chat payload carried over `FrameType::ChatMsg` (`0x04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEnvelope {
+    pub id: String,
+    pub ts: u64,
+    pub kind: String,
+    pub body: String,
+}
+
+impl ChatEnvelope {
+    /// Creates a new UTF-8 text chat message envelope.
+    pub fn text(body: impl Into<String>) -> Self {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut rand_id = [0u8; 8];
+        let _ = getrandom::fill(&mut rand_id);
+        Self {
+            id: hex::encode(rand_id),
+            ts,
+            kind: "text".to_string(),
+            body: body.into(),
+        }
+    }
+}
+
+/// Errors produced during call signaling and live 1:1 sessions.
+#[derive(Debug)]
+pub enum CallError {
+    Transport(TransportError),
+    Wire(WireError),
+    Crypto(CryptoError),
+    Storage(StorageError),
+    Codec(CodecError),
+    CallRejected(String),
+    UnknownCaller(String),
+    Protocol(String),
+    SessionClosed,
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "transport error: {}", e),
+            Self::Wire(e) => write!(f, "wire error: {}", e),
+            Self::Crypto(e) => write!(f, "crypto error: {}", e),
+            Self::Storage(e) => write!(f, "storage error: {}", e),
+            Self::Codec(e) => write!(f, "codec error: {}", e),
+            Self::CallRejected(reason) => write!(f, "call rejected by peer: {}", reason),
+            Self::UnknownCaller(fp) => write!(f, "incoming call from unpaired fingerprint: {}", fp),
+            Self::Protocol(msg) => write!(f, "call protocol error: {}", msg),
+            Self::SessionClosed => write!(f, "call session closed"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
+impl From<TransportError> for CallError {
+    fn from(e: TransportError) -> Self {
+        Self::Transport(e)
+    }
+}
+
+impl From<WireError> for CallError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+impl From<CryptoError> for CallError {
+    fn from(e: CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+impl From<StorageError> for CallError {
+    fn from(e: StorageError) -> Self {
+        Self::Storage(e)
+    }
+}
+
+impl From<CodecError> for CallError {
+    fn from(e: CodecError) -> Self {
+        Self::Codec(e)
+    }
+}
+
+/// Configuration parameters for a live [`CallSession`].
+#[derive(Clone, Debug)]
+pub struct CallConfig {
+    /// Optional periodic mid-call rekey timer (`None` disables automatic timer rekeying).
+    pub rekey_interval: Option<Duration>,
+    /// Target playout buffer delay in 20 ms frames (default `3`).
+    pub jitter_target_frames: usize,
+    /// Maximum jitter buffer capacity in frames (default `64`).
+    pub jitter_max_capacity: usize,
+}
+
+impl Default for CallConfig {
+    fn default() -> Self {
+        Self {
+            rekey_interval: Some(DEFAULT_REKEY_INTERVAL),
+            jitter_target_frames: DEFAULT_TARGET_DELAY_FRAMES,
+            jitter_max_capacity: DEFAULT_MAX_CAPACITY,
+        }
+    }
+}
+
+/// Asynchronous events emitted by a live [`CallSession`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallEvent {
+    ChatReceived {
+        sender: String,
+        text: String,
+        ts: u64,
+    },
+    VoiceFrameReceived {
+        seq: u64,
+    },
+    Rekeyed {
+        new_epoch: u32,
+    },
+    PeerMuted {
+        muted: bool,
+    },
+    Hangup {
+        reason: String,
+    },
+    Error(String),
+}
+
+struct SessionInner {
+    conn: TalkConnection,
+    ctrl_send: Mutex<iroh::endpoint::SendStream>,
+    cipher: Mutex<SessionCipher>,
+    our_identity: IdentityKeypair,
+    peer_pk: IdentityPublicKey,
+    peer_name: String,
+    jitter: Mutex<JitterBuffer>,
+    codec: Mutex<Box<dyn VoiceCodec>>,
+    pending_rekey: Mutex<Option<(RekeyInitiatorState, oneshot::Sender<Result<u32, CallError>>)>>,
+    stream_voice_tx_seq: Mutex<u64>,
+    muted: Mutex<bool>,
+}
+
+impl SessionInner {
+    async fn send_encrypted_frame(
+        &self,
+        frame_type: FrameType,
+        plaintext: &[u8],
+    ) -> Result<(), CallError> {
+        let encrypted = {
+            let mut cipher = self.cipher.lock().await;
+            cipher.encrypt_stream_payload(frame_type.as_u8(), plaintext)?
+        };
+        let mut send = self.ctrl_send.lock().await;
+        write_frame(&mut *send, frame_type, &encrypted).await?;
+        Ok(())
+    }
+
+    async fn initiate_rekey(&self) -> Result<u32, CallError> {
+        let (rx, init_wire) = {
+            let mut pending = self.pending_rekey.lock().await;
+            if pending.is_some() {
+                return Err(CallError::Protocol("rekey already in progress".to_string()));
+            }
+            let (state, init_msg) = {
+                let cipher = self.cipher.lock().await;
+                cipher.begin_rekey(&self.our_identity)?
+            };
+            let wire = init_msg.encode();
+            let (tx, rx) = oneshot::channel();
+            *pending = Some((state, tx));
+            (rx, wire)
+        };
+
+        {
+            let mut send = self.ctrl_send.lock().await;
+            if let Err(e) = write_frame(&mut *send, FrameType::RekeyInit, &init_wire).await {
+                let mut pending = self.pending_rekey.lock().await;
+                *pending = None;
+                return Err(CallError::Wire(e));
+            }
+        }
+
+        rx.await.map_err(|_| CallError::SessionClosed)?
+    }
+}
+
+/// Active, post-handshake 1:1 encrypted call & chat session over `iroh` QUIC.
+pub struct CallSession {
+    inner: Arc<SessionInner>,
+    events_rx: mpsc::UnboundedReceiver<CallEvent>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl CallSession {
+    /// Dials `contact` over `endpoint`, completes PQ-Hybrid handshake, sends `RING`,
+    /// awaits `ACCEPT`, and starts the concurrent control + voice session tasks.
+    pub async fn dial(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contact: &ContactRecord,
+        config: CallConfig,
+    ) -> Result<Self, CallError> {
+        let remote_addr = contact.endpoint_addr()?;
+        let expected_fp = contact.peer_fingerprint_bytes()?;
+        let psk = contact.psk_bytes()?;
+
+        let conn = endpoint.connect(remote_addr).await?;
+        let mut ctrl = conn.open_control_stream().await?;
+
+        let hs = PqHandshakeInitiator::new(
+            local_identity.identity_keypair(),
+            expected_fp,
+            psk,
+        )?;
+        write_frame(&mut ctrl, FrameType::HsInit, &hs.init_message().encode()).await?;
+
+        let resp_frame = read_frame(&mut ctrl).await?;
+        if resp_frame.frame_type != FrameType::HsResp {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsResp,
+                got: resp_frame.frame_type,
+            }));
+        }
+        let resp_msg = HsRespMessage::decode(&resp_frame.payload)?;
+        let peer_pk = resp_msg.identity_pk.clone();
+        let mut cipher = hs.finish(&resp_msg)?;
+
+        // Send encrypted CallControl::Ring
+        let ring_bytes = CallControl::Ring {
+            caller_name: local_identity.display_name.clone(),
+        }
+        .encode()?;
+        let ring_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_bytes)?;
+        write_frame(&mut ctrl, FrameType::CallCtrl, &ring_ct).await?;
+
+        // Wait for encrypted CallControl::Accept or Reject
+        let answer_frame = read_frame(&mut ctrl).await?;
+        if answer_frame.frame_type != FrameType::CallCtrl {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::CallCtrl,
+                got: answer_frame.frame_type,
+            }));
+        }
+        let answer_pt =
+            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &answer_frame.payload)?;
+        match CallControl::decode(&answer_pt)? {
+            CallControl::Accept => {}
+            CallControl::Reject { reason } => return Err(CallError::CallRejected(reason)),
+            other => {
+                return Err(CallError::Protocol(format!(
+                    "expected ACCEPT or REJECT, got {:?}",
+                    other
+                )))
+            }
+        }
+
+        Ok(Self::spawn_active(
+            conn,
+            ctrl,
+            cipher,
+            local_identity.identity_keypair(),
+            peer_pk,
+            contact.name.clone(),
+            config,
+        ))
+    }
+
+    /// Accepts an incoming QUIC connection on `endpoint`, authenticates the caller against
+    /// `contacts` using `local_identity.pairing_psk`, reads `RING`, and replies with `ACCEPT`
+    /// or `REJECT` based on `decide_accept(caller_name)`.
+    pub async fn accept_incoming<F>(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contacts: &ContactStore,
+        config: CallConfig,
+        decide_accept: F,
+    ) -> Result<Self, CallError>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let conn = endpoint.accept().await?;
+        let mut ctrl = conn.accept_control_stream().await?;
+
+        let init_frame = read_frame(&mut ctrl).await?;
+        if init_frame.frame_type != FrameType::HsInit {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsInit,
+                got: init_frame.frame_type,
+            }));
+        }
+        let init_msg = HsInitMessage::decode(&init_frame.payload)?;
+        let peer_pk = init_msg.identity_pk.clone();
+        let peer_fp = peer_pk.fingerprint();
+
+        let contact = contacts
+            .get_by_fingerprint(&peer_fp)?
+            .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
+
+        let responder = PqHandshakeResponder::new(
+            local_identity.identity_keypair(),
+            peer_fp,
+            *local_identity.pairing_psk,
+        );
+        let (resp_msg, mut cipher) = responder.respond(&init_msg)?;
+        write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
+
+        // Read encrypted CallControl::Ring
+        let ring_frame = read_frame(&mut ctrl).await?;
+        if ring_frame.frame_type != FrameType::CallCtrl {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::CallCtrl,
+                got: ring_frame.frame_type,
+            }));
+        }
+        let ring_pt =
+            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_frame.payload)?;
+        let caller_name = match CallControl::decode(&ring_pt)? {
+            CallControl::Ring { caller_name } => caller_name,
+            other => {
+                return Err(CallError::Protocol(format!(
+                    "expected RING, got {:?}",
+                    other
+                )))
+            }
+        };
+
+        let display_peer = if caller_name.trim().is_empty() {
+            contact.name.clone()
+        } else {
+            caller_name
+        };
+
+        if !decide_accept(&display_peer) {
+            let rej = CallControl::Reject {
+                reason: "call declined".to_string(),
+            }
+            .encode()?;
+            let rej_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &rej)?;
+            let _ = write_frame(&mut ctrl, FrameType::CallCtrl, &rej_ct).await;
+            let _ = ctrl.send.finish();
+            return Err(CallError::CallRejected("declined locally".to_string()));
+        }
+
+        let acc = CallControl::Accept.encode()?;
+        let acc_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &acc)?;
+        write_frame(&mut ctrl, FrameType::CallCtrl, &acc_ct).await?;
+
+        Ok(Self::spawn_active(
+            conn,
+            ctrl,
+            cipher,
+            local_identity.identity_keypair(),
+            peer_pk,
+            display_peer,
+            config,
+        ))
+    }
+
+    /// Accepts an incoming QUIC connection using a `StoredIdentity` and explicit `ContactRecord`.
+    pub async fn accept_from_stored_contact<F>(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contact: &ContactRecord,
+        config: CallConfig,
+        decide_accept: F,
+    ) -> Result<Self, CallError>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let conn = endpoint.accept().await?;
+        let mut ctrl = conn.accept_control_stream().await?;
+
+        let init_frame = read_frame(&mut ctrl).await?;
+        if init_frame.frame_type != FrameType::HsInit {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsInit,
+                got: init_frame.frame_type,
+            }));
+        }
+        let init_msg = HsInitMessage::decode(&init_frame.payload)?;
+        let peer_pk = init_msg.identity_pk.clone();
+        let expected_fp = contact.peer_fingerprint_bytes()?;
+        let psk = contact.psk_bytes()?;
+
+        let responder = PqHandshakeResponder::new(local_identity.identity_keypair(), expected_fp, psk);
+        let (resp_msg, mut cipher) = responder.respond(&init_msg)?;
+        write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
+
+        let ring_frame = read_frame(&mut ctrl).await?;
+        if ring_frame.frame_type != FrameType::CallCtrl {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::CallCtrl,
+                got: ring_frame.frame_type,
+            }));
+        }
+        let ring_pt =
+            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_frame.payload)?;
+        let caller_name = match CallControl::decode(&ring_pt)? {
+            CallControl::Ring { caller_name } => caller_name,
+            other => {
+                return Err(CallError::Protocol(format!(
+                    "expected RING, got {:?}",
+                    other
+                )))
+            }
+        };
+
+        let display_peer = if caller_name.trim().is_empty() {
+            contact.name.clone()
+        } else {
+            caller_name
+        };
+
+        if !decide_accept(&display_peer) {
+            let rej = CallControl::Reject {
+                reason: "call declined".to_string(),
+            }
+            .encode()?;
+            let rej_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &rej)?;
+            let _ = write_frame(&mut ctrl, FrameType::CallCtrl, &rej_ct).await;
+            let _ = ctrl.send.finish();
+            return Err(CallError::CallRejected("declined locally".to_string()));
+        }
+
+        let acc = CallControl::Accept.encode()?;
+        let acc_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &acc)?;
+        write_frame(&mut ctrl, FrameType::CallCtrl, &acc_ct).await?;
+
+        Ok(Self::spawn_active(
+            conn,
+            ctrl,
+            cipher,
+            local_identity.identity_keypair(),
+            peer_pk,
+            display_peer,
+            config,
+        ))
+    }
+
+    fn spawn_active(
+        conn: TalkConnection,
+        ctrl: QuicBiStream,
+        cipher: SessionCipher,
+        our_identity: IdentityKeypair,
+        peer_pk: IdentityPublicKey,
+        peer_name: String,
+        config: CallConfig,
+    ) -> Self {
+        let QuicBiStream { send, mut recv } = ctrl;
+        let jitter = JitterBuffer::new(config.jitter_target_frames, config.jitter_max_capacity);
+        let codec: Box<dyn VoiceCodec> = Box::new(PassthroughCodec::default());
+
+        let inner = Arc::new(SessionInner {
+            conn: conn.clone(),
+            ctrl_send: Mutex::new(send),
+            cipher: Mutex::new(cipher),
+            our_identity,
+            peer_pk,
+            peer_name,
+            jitter: Mutex::new(jitter),
+            codec: Mutex::new(codec),
+            pending_rekey: Mutex::new(None),
+            stream_voice_tx_seq: Mutex::new(0),
+            muted: Mutex::new(false),
+        });
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let mut tasks = Vec::with_capacity(3);
+
+        // Task 1: Reliable Control Bi-Stream Reader (`CALL_CTRL`, `CHAT_MSG`, `REKEY_*`, `VOICE_STREAM`, `PING`/`PONG`)
+        let inner_ctrl = Arc::clone(&inner);
+        let tx_ctrl = events_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let frame = match read_frame(&mut recv).await {
+                    Ok(f) => f,
+                    Err(WireError::CleanEof) => {
+                        let _ = tx_ctrl.send(CallEvent::Hangup {
+                            reason: "peer closed stream".to_string(),
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                        break;
+                    }
+                };
+
+                match frame.frame_type {
+                    FrameType::CallCtrl => {
+                        let pt = {
+                            let mut cipher = inner_ctrl.cipher.lock().await;
+                            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &frame.payload)
+                        };
+                        match pt.map_err(CallError::Crypto).and_then(|b| CallControl::decode(&b)) {
+                            Ok(CallControl::Hangup) => {
+                                let _ = tx_ctrl.send(CallEvent::Hangup {
+                                    reason: "peer hung up".to_string(),
+                                });
+                                break;
+                            }
+                            Ok(CallControl::Mute { muted }) => {
+                                let _ = tx_ctrl.send(CallEvent::PeerMuted { muted });
+                            }
+                            Ok(CallControl::Reject { reason }) => {
+                                let _ = tx_ctrl.send(CallEvent::Hangup { reason });
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    FrameType::ChatMsg => {
+                        let pt = {
+                            let mut cipher = inner_ctrl.cipher.lock().await;
+                            cipher.decrypt_stream_payload(FrameType::ChatMsg.as_u8(), &frame.payload)
+                        };
+                        match pt {
+                            Ok(bytes) => {
+                                if let Ok(env) = serde_json::from_slice::<ChatEnvelope>(&bytes) {
+                                    let _ = tx_ctrl.send(CallEvent::ChatReceived {
+                                        sender: inner_ctrl.peer_name.clone(),
+                                        text: env.body,
+                                        ts: env.ts,
+                                    });
+                                } else if let Ok(text) = String::from_utf8(bytes) {
+                                    let _ = tx_ctrl.send(CallEvent::ChatReceived {
+                                        sender: inner_ctrl.peer_name.clone(),
+                                        text,
+                                        ts: 0,
+                                    });
+                                } else {
+                                    let _ = tx_ctrl
+                                        .send(CallEvent::Error("invalid UTF-8 in CHAT_MSG".to_string()));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    FrameType::RekeyInit => {
+                        let res = async {
+                            let init_msg = RekeyInitMessage::decode(&frame.payload)?;
+                            let resp_msg = {
+                                let mut cipher = inner_ctrl.cipher.lock().await;
+                                cipher.respond_rekey(
+                                    &inner_ctrl.our_identity,
+                                    &inner_ctrl.peer_pk,
+                                    &init_msg,
+                                )?
+                            };
+                            let new_epoch = init_msg.next_epoch;
+                            let mut send = inner_ctrl.ctrl_send.lock().await;
+                            write_frame(&mut *send, FrameType::RekeyResp, &resp_msg.encode()).await?;
+                            Ok::<u32, CallError>(new_epoch)
+                        }
+                        .await;
+
+                        match res {
+                            Ok(new_epoch) => {
+                                let _ = tx_ctrl.send(CallEvent::Rekeyed { new_epoch });
+                            }
+                            Err(e) => {
+                                let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    FrameType::RekeyResp => {
+                        let pending_item = {
+                            let mut pending = inner_ctrl.pending_rekey.lock().await;
+                            pending.take()
+                        };
+                        if let Some((state, waiter)) = pending_item {
+                            match RekeyRespMessage::decode(&frame.payload) {
+                                Ok(resp_msg) => {
+                                    let new_epoch = resp_msg.next_epoch;
+                                    let finish_res = {
+                                        let mut cipher = inner_ctrl.cipher.lock().await;
+                                        cipher.finish_rekey(state, &inner_ctrl.peer_pk, &resp_msg)
+                                    };
+                                    match finish_res {
+                                        Ok(()) => {
+                                            let _ = waiter.send(Ok(new_epoch));
+                                            let _ = tx_ctrl.send(CallEvent::Rekeyed { new_epoch });
+                                        }
+                                        Err(e) => {
+                                            let err_str = e.to_string();
+                                            let _ = waiter.send(Err(CallError::Crypto(e)));
+                                            let _ = tx_ctrl.send(CallEvent::Error(err_str));
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let err_str = e.to_string();
+                                    let _ = waiter.send(Err(CallError::Crypto(e)));
+                                    let _ = tx_ctrl.send(CallEvent::Error(err_str));
+                                    break;
+                                }
+                            }
+                        } else {
+                            let _ = tx_ctrl.send(CallEvent::Error(
+                                "unexpected REKEY_RESP with no pending rekey".to_string(),
+                            ));
+                        }
+                    }
+                    FrameType::VoiceStream => {
+                        // Wire fallback: [seq: 8B BE][encrypted_stream_payload]
+                        if frame.payload.len() < 8 {
+                            let _ = tx_ctrl
+                                .send(CallEvent::Error("VOICE_STREAM frame too short".to_string()));
+                            break;
+                        }
+                        let mut seq_bytes = [0u8; 8];
+                        seq_bytes.copy_from_slice(&frame.payload[..8]);
+                        let seq = u64::from_be_bytes(seq_bytes);
+                        let pt = {
+                            let mut cipher = inner_ctrl.cipher.lock().await;
+                            cipher.decrypt_stream_payload(
+                                FrameType::VoiceStream.as_u8(),
+                                &frame.payload[8..],
+                            )
+                        };
+                        match pt {
+                            Ok(voice_bytes) => {
+                                let mut jb = inner_ctrl.jitter.lock().await;
+                                jb.push(seq, voice_bytes);
+                                let _ = tx_ctrl.send(CallEvent::VoiceFrameReceived { seq });
+                            }
+                            Err(e) => {
+                                let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    FrameType::Ping => {
+                        let mut send = inner_ctrl.ctrl_send.lock().await;
+                        let _ = write_frame(&mut *send, FrameType::Pong, &frame.payload).await;
+                    }
+                    FrameType::Pong | FrameType::HsInit | FrameType::HsResp => {}
+                }
+            }
+        }));
+
+        // Task 2: QUIC Unreliable Datagram Reader (`SessionCipher::decrypt_voice_datagram` -> `JitterBuffer`)
+        let inner_dgram = Arc::clone(&inner);
+        let tx_dgram = events_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let dgram = match inner_dgram.conn.recv_voice_datagram().await {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
+                if dgram.len() < VOICE_DATAGRAM_HEADER_LEN {
+                    continue;
+                }
+                let mut sq = [0u8; 8];
+                sq.copy_from_slice(&dgram[4..12]);
+                let seq = u64::from_be_bytes(sq);
+
+                let pt = {
+                    let mut cipher = inner_dgram.cipher.lock().await;
+                    cipher.decrypt_voice_datagram(&dgram)
+                };
+                if let Ok(voice_bytes) = pt {
+                    let mut jb = inner_dgram.jitter.lock().await;
+                    jb.push(seq, voice_bytes);
+                    let _ = tx_dgram.send(CallEvent::VoiceFrameReceived { seq });
+                }
+            }
+        }));
+
+        // Task 3: Optional Periodic Mid-Call Rekey Timer
+        if let Some(interval_dur) = config.rekey_interval {
+            if !interval_dur.is_zero() {
+                let inner_timer = Arc::clone(&inner);
+                tasks.push(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval_dur);
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        if inner_timer.initiate_rekey().await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+
+        Self {
+            inner,
+            events_rx,
+            tasks,
+        }
+    }
+
+    /// Returns the remote peer's display name / alias.
+    pub fn peer_name(&self) -> &str {
+        &self.inner.peer_name
+    }
+
+    /// Inspects the active `iroh` QUIC route (`DIRECT` vs `RELAY` + RTT).
+    pub fn route_status(&self) -> RouteStatus {
+        self.inner.conn.route_status()
+    }
+
+    /// Returns `"DATAGRAM"` when RFC 9221 QUIC unreliable datagrams are active,
+    /// or `"VOICE_STREAM"` when using reliable control-stream fallback.
+    pub fn transport_mode(&self) -> &'static str {
+        if self.inner.conn.max_datagram_size().is_some() {
+            "DATAGRAM"
+        } else {
+            "VOICE_STREAM"
+        }
+    }
+
+    /// Returns the current 24-bit cryptographic rekey epoch.
+    pub async fn epoch(&self) -> u32 {
+        self.inner.cipher.lock().await.epoch()
+    }
+
+    /// Sends an encrypted UTF-8 `CHAT_MSG` (supports Thai text).
+    pub async fn send_chat(&self, text: &str) -> Result<(), CallError> {
+        let env = ChatEnvelope::text(text);
+        let json = serde_json::to_vec(&env).map_err(|e| CallError::Protocol(e.to_string()))?;
+        self.inner
+            .send_encrypted_frame(FrameType::ChatMsg, &json)
+            .await
+    }
+
+    /// Encodes a 20 ms PCM16 frame via the configured `VoiceCodec` and transmits it encrypted
+    /// over QUIC Unreliable Datagrams (or `VOICE_STREAM` fallback if datagrams are disabled).
+    pub async fn send_voice_pcm(&self, pcm: &[i16]) -> Result<(), CallError> {
+        if *self.inner.muted.lock().await {
+            return Ok(());
+        }
+        let encoded = {
+            let mut codec = self.inner.codec.lock().await;
+            codec.encode_frame(pcm)?
+        };
+        self.send_voice_encoded(&encoded).await
+    }
+
+    /// Encrypts and transmits an already-encoded 20 ms voice frame over QUIC Unreliable Datagrams
+    /// (or `VOICE_STREAM` fallback when datagrams are unavailable).
+    pub async fn send_voice_encoded(&self, encoded_frame: &[u8]) -> Result<(), CallError> {
+        if *self.inner.muted.lock().await {
+            return Ok(());
+        }
+        if self.inner.conn.max_datagram_size().is_some() {
+            let dgram = {
+                let mut cipher = self.inner.cipher.lock().await;
+                cipher.encrypt_voice_datagram(encoded_frame)?
+            };
+            self.inner
+                .conn
+                .send_voice_datagram(Bytes::from(dgram))?;
+        } else {
+            let seq = {
+                let mut s = self.inner.stream_voice_tx_seq.lock().await;
+                let cur = *s;
+                *s = cur.saturating_add(1);
+                cur
+            };
+            let ct = {
+                let mut cipher = self.inner.cipher.lock().await;
+                cipher.encrypt_stream_payload(FrameType::VoiceStream.as_u8(), encoded_frame)?
+            };
+            let mut payload = Vec::with_capacity(8 + ct.len());
+            payload.extend_from_slice(&seq.to_be_bytes());
+            payload.extend_from_slice(&ct);
+            let mut send = self.inner.ctrl_send.lock().await;
+            write_frame(&mut *send, FrameType::VoiceStream, &payload).await?;
+        }
+        Ok(())
+    }
+
+    /// Pops the next sequence-ordered voice frame from the inbound [`JitterBuffer`].
+    pub async fn pop_voice_frame(&self) -> JitterPop {
+        self.inner.jitter.lock().await.pop_next()
+    }
+
+    /// Returns a snapshot of inbound [`JitterStats`].
+    pub async fn jitter_stats(&self) -> JitterStats {
+        self.inner.jitter.lock().await.stats()
+    }
+
+    /// Triggers an on-demand PQ-Hybrid mid-call rekey (`epoch -> epoch + 1`) and waits for
+    /// `REKEY_RESP` confirmation from the peer.
+    pub async fn trigger_rekey(&self) -> Result<u32, CallError> {
+        self.inner.initiate_rekey().await
+    }
+
+    /// Updates local mute state and notifies the peer via encrypted `CallControl::Mute`.
+    pub async fn set_muted(&self, muted: bool) -> Result<(), CallError> {
+        *self.inner.muted.lock().await = muted;
+        let payload = CallControl::Mute { muted }.encode()?;
+        self.inner
+            .send_encrypted_frame(FrameType::CallCtrl, &payload)
+            .await
+    }
+
+    /// Sends encrypted `CallControl::Hangup` and cleanly finishes the outbound control stream.
+    pub async fn hangup(&self) -> Result<(), CallError> {
+        let payload = CallControl::Hangup.encode()?;
+        let _ = self
+            .inner
+            .send_encrypted_frame(FrameType::CallCtrl, &payload)
+            .await;
+        let mut send = self.inner.ctrl_send.lock().await;
+        let _ = send.finish();
+        Ok(())
+    }
+
+    /// Awaits the next asynchronous [`CallEvent`] from the session.
+    pub async fn next_event(&mut self) -> Option<CallEvent> {
+        self.events_rx.recv().await
+    }
+}
+
+impl Drop for CallSession {
+    fn drop(&mut self) {
+        for handle in &self.tasks {
+            handle.abort();
+        }
+    }
+}
+
+/// Runs an interactive terminal 1:1 chat + call loop on top of an established [`CallSession`].
+pub async fn run_interactive_cli_session(mut session: CallSession) -> Result<(), CallError> {
+    println!(
+        "[call] Connected with '{}' | route={} | voice={}",
+        session.peer_name(),
+        session.route_status(),
+        session.transport_mode()
+    );
+    println!("[call] Type a message to chat, or use /rekey, /mute, /unmute, /stats, /hangup");
+
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<Option<String>>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) => {
+                    if line_tx.send(Some(l)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = line_tx.send(None);
+                    break;
+                }
+            }
+        }
+        let _ = line_tx.send(None);
+    });
+
+    let mut is_muted = false;
+    loop {
+        tokio::select! {
+            ev = session.next_event() => {
+                match ev {
+                    Some(CallEvent::ChatReceived { sender, text, .. }) => {
+                        println!("[{}] {}", sender, text);
+                    }
+                    Some(CallEvent::Rekeyed { new_epoch }) => {
+                        println!("[rekey] PQ-Hybrid keys rotated -> epoch={}", new_epoch);
+                    }
+                    Some(CallEvent::PeerMuted { muted }) => {
+                        println!("[call] {} is now {}", session.peer_name(), if muted { "MUTED" } else { "UNMUTED" });
+                    }
+                    Some(CallEvent::VoiceFrameReceived { .. }) => {
+                        let _ = session.pop_voice_frame().await;
+                    }
+                    Some(CallEvent::Hangup { reason }) => {
+                        println!("[call] Ended: {}", reason);
+                        break;
+                    }
+                    Some(CallEvent::Error(err)) => {
+                        eprintln!("[call] Session error: {}", err);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            line_opt = line_rx.recv() => {
+                match line_opt {
+                    Some(Some(raw_line)) => {
+                        let line = raw_line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        match line {
+                            "/hangup" | "/quit" | "/exit" => {
+                                session.hangup().await?;
+                                println!("[call] Hung up.");
+                                break;
+                            }
+                            "/rekey" => {
+                                match session.trigger_rekey().await {
+                                    Ok(ep) => println!("[rekey] Manual rotation complete -> epoch={}", ep),
+                                    Err(e) => eprintln!("[rekey] Failed: {}", e),
+                                }
+                            }
+                            "/mute" => {
+                                is_muted = true;
+                                session.set_muted(true).await?;
+                                println!("[call] Microphone muted");
+                            }
+                            "/unmute" => {
+                                is_muted = false;
+                                session.set_muted(false).await?;
+                                println!("[call] Microphone unmuted");
+                            }
+                            "/stats" => {
+                                let ep = session.epoch().await;
+                                let stats = session.jitter_stats().await;
+                                println!(
+                                    "[stats] route={} | epoch={} | muted={} | jitter={:?}",
+                                    session.route_status(),
+                                    ep,
+                                    is_muted,
+                                    stats
+                                );
+                            }
+                            msg => {
+                                session.send_chat(msg).await?;
+                            }
+                        }
+                    }
+                    Some(None) | None => {
+                        session.hangup().await?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

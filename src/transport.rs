@@ -203,7 +203,73 @@ pub struct TalkConnection {
     conn: Connection,
 }
 
+/// Active QUIC path classification (`DIRECT` IP vs `RELAY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteKind {
+    Direct,
+    Relay,
+    Unknown,
+}
+
+impl fmt::Display for RouteKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => write!(f, "DIRECT"),
+            Self::Relay => write!(f, "RELAY"),
+            Self::Unknown => write!(f, "UNKNOWN"),
+        }
+    }
+}
+
+/// Snapshot of the currently selected `iroh` QUIC network path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteStatus {
+    pub kind: RouteKind,
+    pub remote_addr: String,
+    pub rtt_ms: Option<f64>,
+}
+
+impl fmt::Display for RouteStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.rtt_ms {
+            Some(rtt) => write!(f, "{} (remote={}, rtt={:.1}ms)", self.kind, self.remote_addr, rtt),
+            None => write!(f, "{} (remote={})", self.kind, self.remote_addr),
+        }
+    }
+}
+
 impl TalkConnection {
+    /// Returns a reference to the underlying `iroh::endpoint::Connection`.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Inspects the active selected path (`DIRECT` vs `RELAY` + RTT) on this `iroh` connection.
+    pub fn route_status(&self) -> RouteStatus {
+        let paths = self.conn.paths();
+        if let Some(selected) = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next()) {
+            let kind = if selected.is_ip() {
+                RouteKind::Direct
+            } else if selected.is_relay() {
+                RouteKind::Relay
+            } else {
+                RouteKind::Unknown
+            };
+            let rtt_ms = Some(selected.rtt().as_secs_f64() * 1000.0);
+            RouteStatus {
+                kind,
+                remote_addr: selected.remote_addr().to_string(),
+                rtt_ms,
+            }
+        } else {
+            RouteStatus {
+                kind: RouteKind::Unknown,
+                remote_addr: "none".to_string(),
+                rtt_ms: None,
+            }
+        }
+    }
+
     /// Returns the remote peer's `EndpointId`.
     pub fn remote_id(&self) -> EndpointId {
         self.conn.remote_id()

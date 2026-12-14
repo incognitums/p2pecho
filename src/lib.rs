@@ -10,16 +10,36 @@
 //! - [`transport`]: Native `iroh` QUIC endpoint and connection wrapper supporting ALPN
 //!   `p2ptalk/1`, bidirectional control streams, and RFC 9221 unreliable voice datagrams.
 
+pub mod call;
+pub mod jitter;
+pub mod pairing;
 pub mod pq_crypto;
+pub mod storage;
 pub mod transport;
 pub mod wire;
 
+pub use call::{
+    run_interactive_cli_session, CallConfig, CallControl, CallError, CallEvent, CallSession,
+    ChatEnvelope, DEFAULT_REKEY_INTERVAL,
+};
+pub use jitter::{
+    CodecError, JitterBuffer, JitterPop, JitterStats, PassthroughCodec, VoiceCodec,
+    DEFAULT_FRAME_SAMPLES, DEFAULT_MAX_CAPACITY, DEFAULT_SAMPLE_RATE_HZ,
+    DEFAULT_TARGET_DELAY_FRAMES,
+};
+pub use pairing::{
+    render_terminal_qr, PairingBundle, PairingError, PAIRING_PREFIX, PAIRING_VERSION,
+};
 pub use pq_crypto::{
     CryptoError, HybridSignature, IdentityKeypair, IdentityPublicKey, PqHandshakeInitiator,
     PqHandshakeResponder, RekeyInitMessage, RekeyInitiatorState, RekeyRespMessage, ReplayWindow,
     SessionCipher, VOICE_DATAGRAM_HEADER_LEN, VOICE_DATAGRAM_MAGIC,
 };
+pub use storage::{
+    default_state_dir, ensure_state_dir, ContactRecord, ContactStore, StorageError, StoredIdentity,
+};
 pub use transport::{
-    QuicBiStream, TalkConnection, TalkEndpoint, TransportError, P2PTALK_ALPN,
+    QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
+    P2PTALK_ALPN,
 };
 pub use wire::{read_frame, write_frame, Frame, FrameType, WireError, MAX_FRAME_BYTES};

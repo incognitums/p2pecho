@@ -1,0 +1,593 @@
+//! Encrypted local identity (`identity.enc`) and atomic contact store (`contacts.json`).
+
+use crate::pairing::PairingBundle;
+use crate::pq_crypto::IdentityKeypair;
+use aes_gcm::{
+    aead::{Aead, Payload},
+    Aes256Gcm, Key, KeyInit as _, Nonce,
+};
+use iroh::{EndpointAddr, EndpointId, SecretKey};
+use scrypt::{scrypt, Params as ScryptParams};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+const IDENTITY_MAGIC: &[u8; 11] = b"P2PTALK_ID\x01";
+const IDENTITY_HEADER_LEN: usize = 11 + 1 + 1 + 4 + 4 + 16 + 12; // 49 bytes
+const IDENTITY_MODE_NO_PASSPHRASE: u8 = 0x00;
+const IDENTITY_MODE_PASSPHRASE: u8 = 0x01;
+const DEFAULT_NO_PASSPHRASE_KEY: &[u8] = b"p2ptalk-no-passphrase-default-v1";
+const DEFAULT_SCRYPT_LOG_N: u8 = 14;
+const DEFAULT_SCRYPT_R: u32 = 8;
+const DEFAULT_SCRYPT_P: u32 = 1;
+
+/// Errors produced by encrypted identity storage and contact persistence.
+#[derive(Debug)]
+pub enum StorageError {
+    Io(std::io::Error),
+    RngFailure,
+    KdfError(String),
+    PassphraseRequired,
+    InvalidPassphrase,
+    CorruptedIdentity(&'static str),
+    InvalidUtf8,
+    Json(serde_json::Error),
+    InvalidHex(&'static str),
+    InvalidEndpoint(&'static str),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "storage I/O error: {}", e),
+            Self::RngFailure => write!(f, "OS CSPRNG failure"),
+            Self::KdfError(e) => write!(f, "scrypt key derivation error: {}", e),
+            Self::PassphraseRequired => write!(f, "passphrase required to unlock identity.enc"),
+            Self::InvalidPassphrase => write!(f, "invalid passphrase or tampered identity.enc"),
+            Self::CorruptedIdentity(ctx) => write!(f, "corrupted identity.enc: {}", ctx),
+            Self::InvalidUtf8 => write!(f, "invalid UTF-8 in stored identity"),
+            Self::Json(e) => write!(f, "contacts JSON serialization error: {}", e),
+            Self::InvalidHex(field) => write!(f, "invalid 32-byte hex field in contact: {}", field),
+            Self::InvalidEndpoint(ctx) => write!(f, "invalid endpoint in contact: {}", ctx),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<std::io::Error> for StorageError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for StorageError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
+    }
+}
+
+/// Resolves the default state directory (`~/.p2ptalk`).
+pub fn default_state_dir() -> PathBuf {
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".p2ptalk");
+    }
+    if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
+        let mut pb = PathBuf::from(drive);
+        pb.push(path);
+        pb.push(".p2ptalk");
+        return pb;
+    }
+    PathBuf::from(".p2ptalk")
+}
+
+/// Ensures `<state_dir>` exists and enforces `0700` permissions on Unix.
+pub fn ensure_state_dir(dir: &Path) -> Result<(), StorageError> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Long-term local identity persisted in `<state_dir>/identity.enc`.
+#[derive(Clone)]
+pub struct StoredIdentity {
+    pub ed25519_seed: Zeroizing<[u8; 32]>,
+    pub ml_dsa_seed: Zeroizing<[u8; 32]>,
+    pub iroh_secret_key: Zeroizing<[u8; 32]>,
+    pub pairing_psk: Zeroizing<[u8; 32]>,
+    pub display_name: String,
+}
+
+impl fmt::Debug for StoredIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredIdentity")
+            .field("ed25519_seed", &"[REDACTED]")
+            .field("ml_dsa_seed", &"[REDACTED]")
+            .field("iroh_secret_key", &"[REDACTED]")
+            .field("pairing_psk", &"[REDACTED]")
+            .field("display_name", &self.display_name)
+            .finish()
+    }
+}
+
+impl StoredIdentity {
+    /// Generates a fresh random local identity from the OS CSPRNG.
+    pub fn generate(display_name: impl Into<String>) -> Result<Self, StorageError> {
+        let mut ed25519_seed = Zeroizing::new([0u8; 32]);
+        let mut ml_dsa_seed = Zeroizing::new([0u8; 32]);
+        let mut iroh_secret_key = Zeroizing::new([0u8; 32]);
+        let mut pairing_psk = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *ed25519_seed).map_err(|_| StorageError::RngFailure)?;
+        getrandom::fill(&mut *ml_dsa_seed).map_err(|_| StorageError::RngFailure)?;
+        getrandom::fill(&mut *iroh_secret_key).map_err(|_| StorageError::RngFailure)?;
+        getrandom::fill(&mut *pairing_psk).map_err(|_| StorageError::RngFailure)?;
+        Ok(Self {
+            ed25519_seed,
+            ml_dsa_seed,
+            iroh_secret_key,
+            pairing_psk,
+            display_name: display_name.into(),
+        })
+    }
+
+    /// Reconstructs the PQ-Hybrid `IdentityKeypair` (`Ed25519 + ML-DSA-65`).
+    pub fn identity_keypair(&self) -> IdentityKeypair {
+        IdentityKeypair::from_seeds(*self.ed25519_seed, *self.ml_dsa_seed)
+    }
+
+    /// Reconstructs the persistent `iroh::SecretKey`.
+    pub fn iroh_secret_key(&self) -> SecretKey {
+        SecretKey::from_bytes(&self.iroh_secret_key)
+    }
+
+    /// Returns the 256-bit hybrid identity fingerprint.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.identity_keypair().fingerprint()
+    }
+
+    /// Returns the 32-byte `iroh::EndpointId`.
+    pub fn endpoint_id(&self) -> [u8; 32] {
+        *self.iroh_secret_key().public().as_bytes()
+    }
+
+    /// Builds a `TALK1.` pairing bundle using this identity's `pairing_psk`.
+    pub fn pairing_bundle(&self, direct_addr: Option<String>) -> PairingBundle {
+        PairingBundle::new(
+            *self.pairing_psk,
+            self.fingerprint(),
+            self.endpoint_id(),
+            direct_addr,
+            self.display_name.clone(),
+        )
+    }
+
+    /// Encrypts and saves this identity to `<state_dir>/identity.enc` using `scrypt + AES-256-GCM`.
+    pub fn save_to_state_dir(
+        &self,
+        state_dir: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<PathBuf, StorageError> {
+        ensure_state_dir(state_dir)?;
+        let path = state_dir.join("identity.enc");
+        self.save_encrypted(&path, passphrase)?;
+        Ok(path)
+    }
+
+    /// Loads and decrypts `<state_dir>/identity.enc`.
+    pub fn load_from_state_dir(
+        state_dir: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<Self, StorageError> {
+        let path = state_dir.join("identity.enc");
+        Self::load_encrypted(&path, passphrase)
+    }
+
+    /// Encrypts and writes this identity to `path` atomically with `0600` permissions on Unix.
+    pub fn save_encrypted(&self, path: &Path, passphrase: Option<&str>) -> Result<(), StorageError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_state_dir(parent)?;
+            }
+        }
+
+        let (mode, pw_bytes): (u8, &[u8]) = match passphrase {
+            Some(pw) if !pw.is_empty() => (IDENTITY_MODE_PASSPHRASE, pw.as_bytes()),
+            _ => (IDENTITY_MODE_NO_PASSPHRASE, DEFAULT_NO_PASSPHRASE_KEY),
+        };
+
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::fill(&mut salt).map_err(|_| StorageError::RngFailure)?;
+        getrandom::fill(&mut nonce_bytes).map_err(|_| StorageError::RngFailure)?;
+
+        let params = ScryptParams::new(
+            DEFAULT_SCRYPT_LOG_N,
+            DEFAULT_SCRYPT_R,
+            DEFAULT_SCRYPT_P,
+            32,
+        )
+        .map_err(|e| StorageError::KdfError(e.to_string()))?;
+        let mut derived_key = Zeroizing::new([0u8; 32]);
+        scrypt(pw_bytes, &salt, &params, &mut *derived_key)
+            .map_err(|e| StorageError::KdfError(e.to_string()))?;
+
+        let name_bytes = self.display_name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| StorageError::CorruptedIdentity("display_name too long"))?;
+
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(128 + 2 + name_bytes.len()));
+        plaintext.extend_from_slice(&*self.ed25519_seed);
+        plaintext.extend_from_slice(&*self.ml_dsa_seed);
+        plaintext.extend_from_slice(&*self.iroh_secret_key);
+        plaintext.extend_from_slice(&*self.pairing_psk);
+        plaintext.extend_from_slice(&name_len.to_be_bytes());
+        plaintext.extend_from_slice(name_bytes);
+
+        let mut header = Vec::with_capacity(IDENTITY_HEADER_LEN);
+        header.extend_from_slice(IDENTITY_MAGIC);
+        header.push(mode);
+        header.push(DEFAULT_SCRYPT_LOG_N);
+        header.extend_from_slice(&DEFAULT_SCRYPT_R.to_be_bytes());
+        header.extend_from_slice(&DEFAULT_SCRYPT_P.to_be_bytes());
+        header.extend_from_slice(&salt);
+        header.extend_from_slice(&nonce_bytes);
+
+        let key = Key::<Aes256Gcm>::try_from(derived_key.as_slice())
+            .map_err(|_| StorageError::KdfError("invalid key size".to_string()))?;
+        let cipher = Aes256Gcm::new(&key);
+        let nonce = Nonce::try_from(nonce_bytes.as_slice())
+            .map_err(|_| StorageError::KdfError("invalid nonce size".to_string()))?;
+
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .map_err(|_| StorageError::KdfError("AES-256-GCM encrypt failed".to_string()))?;
+
+        let mut file_bytes = Vec::with_capacity(header.len() + ciphertext.len());
+        file_bytes.extend_from_slice(&header);
+        file_bytes.extend_from_slice(&ciphertext);
+
+        atomic_write_secret_file(path, &file_bytes)
+    }
+
+    /// Reads and decrypts `identity.enc` from `path`.
+    pub fn load_encrypted(path: &Path, passphrase: Option<&str>) -> Result<Self, StorageError> {
+        let raw = fs::read(path)?;
+        if raw.len() < IDENTITY_HEADER_LEN + 128 + 2 + 16 {
+            return Err(StorageError::CorruptedIdentity("file too short"));
+        }
+        if &raw[..11] != IDENTITY_MAGIC {
+            return Err(StorageError::CorruptedIdentity("invalid magic header"));
+        }
+
+        let mode = raw[11];
+        let pw_bytes: &[u8] = match mode {
+            IDENTITY_MODE_PASSPHRASE => match passphrase {
+                Some(pw) if !pw.is_empty() => pw.as_bytes(),
+                _ => return Err(StorageError::PassphraseRequired),
+            },
+            IDENTITY_MODE_NO_PASSPHRASE => match passphrase {
+                None | Some("") => DEFAULT_NO_PASSPHRASE_KEY,
+                Some(_) => return Err(StorageError::InvalidPassphrase),
+            },
+            _ => return Err(StorageError::CorruptedIdentity("unknown encryption mode")),
+        };
+
+        let log_n = raw[12];
+        let r = u32::from_be_bytes([raw[13], raw[14], raw[15], raw[16]]);
+        let p = u32::from_be_bytes([raw[17], raw[18], raw[19], raw[20]]);
+        let salt = &raw[21..37];
+        let nonce_bytes = &raw[37..49];
+        let header = &raw[..IDENTITY_HEADER_LEN];
+        let ciphertext = &raw[IDENTITY_HEADER_LEN..];
+
+        let params = ScryptParams::new(log_n, r, p, 32)
+            .map_err(|e| StorageError::KdfError(e.to_string()))?;
+        let mut derived_key = Zeroizing::new([0u8; 32]);
+        scrypt(pw_bytes, salt, &params, &mut *derived_key)
+            .map_err(|e| StorageError::KdfError(e.to_string()))?;
+
+        let key = Key::<Aes256Gcm>::try_from(derived_key.as_slice())
+            .map_err(|_| StorageError::KdfError("invalid key size".to_string()))?;
+        let cipher = Aes256Gcm::new(&key);
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| StorageError::KdfError("invalid nonce size".to_string()))?;
+
+        let pt_vec = cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: header,
+                },
+            )
+            .map_err(|_| StorageError::InvalidPassphrase)?;
+        let pt = Zeroizing::new(pt_vec);
+
+        if pt.len() < 130 {
+            return Err(StorageError::CorruptedIdentity("decrypted payload too short"));
+        }
+        let mut ed25519_seed = Zeroizing::new([0u8; 32]);
+        let mut ml_dsa_seed = Zeroizing::new([0u8; 32]);
+        let mut iroh_secret_key = Zeroizing::new([0u8; 32]);
+        let mut pairing_psk = Zeroizing::new([0u8; 32]);
+        ed25519_seed.copy_from_slice(&pt[0..32]);
+        ml_dsa_seed.copy_from_slice(&pt[32..64]);
+        iroh_secret_key.copy_from_slice(&pt[64..96]);
+        pairing_psk.copy_from_slice(&pt[96..128]);
+
+        let name_len = u16::from_be_bytes([pt[128], pt[129]]) as usize;
+        if 130 + name_len != pt.len() {
+            return Err(StorageError::CorruptedIdentity("display_name length mismatch"));
+        }
+        let display_name =
+            String::from_utf8(pt[130..130 + name_len].to_vec()).map_err(|_| StorageError::InvalidUtf8)?;
+
+        Ok(Self {
+            ed25519_seed,
+            ml_dsa_seed,
+            iroh_secret_key,
+            pairing_psk,
+            display_name,
+        })
+    }
+}
+
+/// A paired peer record stored in `<state_dir>/contacts.json`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactRecord {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub peer_fingerprint: String,
+    pub psk: String,
+    pub endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_addr: Option<String>,
+    pub added_at: u64,
+}
+
+impl fmt::Debug for ContactRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactRecord")
+            .field("name", &self.name)
+            .field("alias", &self.alias)
+            .field("peer_fingerprint", &self.peer_fingerprint)
+            .field("psk", &"[REDACTED]")
+            .field("endpoint_id", &self.endpoint_id)
+            .field("direct_addr", &self.direct_addr)
+            .field("added_at", &self.added_at)
+            .finish()
+    }
+}
+
+impl ContactRecord {
+    /// Creates a `ContactRecord` from a decoded `PairingBundle` and optional local alias.
+    pub fn from_pairing_bundle(bundle: &PairingBundle, alias: Option<&str>) -> Self {
+        let clean_alias = alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let effective_name = clean_alias
+            .clone()
+            .unwrap_or_else(|| bundle.name.clone());
+        let added_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        Self {
+            name: effective_name,
+            alias: clean_alias,
+            peer_fingerprint: hex::encode(bundle.peer_fingerprint),
+            psk: hex::encode(bundle.psk),
+            endpoint_id: hex::encode(bundle.endpoint_id),
+            direct_addr: bundle.direct_addr.clone(),
+            added_at,
+        }
+    }
+
+    /// Decodes the 32-byte `psk`.
+    pub fn psk_bytes(&self) -> Result<[u8; 32], StorageError> {
+        decode_hex_32(&self.psk, "psk")
+    }
+
+    /// Decodes the 32-byte `peer_fingerprint`.
+    pub fn peer_fingerprint_bytes(&self) -> Result<[u8; 32], StorageError> {
+        decode_hex_32(&self.peer_fingerprint, "peer_fingerprint")
+    }
+
+    /// Decodes the 32-byte `endpoint_id`.
+    pub fn endpoint_id_bytes(&self) -> Result<[u8; 32], StorageError> {
+        decode_hex_32(&self.endpoint_id, "endpoint_id")
+    }
+
+    /// Constructs an `iroh::EndpointAddr` for dialing this contact.
+    pub fn endpoint_addr(&self) -> Result<EndpointAddr, StorageError> {
+        let id_bytes = self.endpoint_id_bytes()?;
+        let id = EndpointId::from_bytes(&id_bytes)
+            .map_err(|_| StorageError::InvalidEndpoint("invalid iroh EndpointId bytes"))?;
+        let mut addr = EndpointAddr::new(id);
+        if let Some(ref raw_sock) = self.direct_addr {
+            let sock: SocketAddr = raw_sock
+                .parse()
+                .map_err(|_| StorageError::InvalidEndpoint("invalid direct_addr socket"))?;
+            addr = addr.with_ip_addr(sock);
+        }
+        Ok(addr)
+    }
+}
+
+fn decode_hex_32(s: &str, field: &'static str) -> Result<[u8; 32], StorageError> {
+    let bytes = hex::decode(s.trim()).map_err(|_| StorageError::InvalidHex(field))?;
+    if bytes.len() != 32 {
+        return Err(StorageError::InvalidHex(field));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(arr)
+}
+
+/// Atomic JSON file store for paired contacts (`<state_dir>/contacts.json`).
+#[derive(Clone, Debug)]
+pub struct ContactStore {
+    path: PathBuf,
+}
+
+impl ContactStore {
+    /// Creates a `ContactStore` rooted at `<state_dir>/contacts.json`.
+    pub fn from_state_dir(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("contacts.json"),
+        }
+    }
+
+    /// Creates a `ContactStore` pointing directly to `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Returns the path to `contacts.json`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Lists all saved contacts (returns empty list if `contacts.json` does not exist yet).
+    pub fn list(&self) -> Result<Vec<ContactRecord>, StorageError> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&self.path)?;
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let records: Vec<ContactRecord> = serde_json::from_str(&raw)?;
+        Ok(records)
+    }
+
+    /// Inserts a new contact or updates an existing entry matching `peer_fingerprint` or `name`.
+    pub fn add_or_update(&self, record: ContactRecord) -> Result<(), StorageError> {
+        let mut records = self.list()?;
+        if let Some(existing) = records.iter_mut().find(|r| {
+            r.peer_fingerprint.eq_ignore_ascii_case(&record.peer_fingerprint)
+                || r.name == record.name
+        }) {
+            *existing = record;
+        } else {
+            records.push(record);
+        }
+        self.save_all(&records)
+    }
+
+    /// Looks up a contact by `name` or `alias`.
+    pub fn get_by_name(&self, query: &str) -> Result<Option<ContactRecord>, StorageError> {
+        let q = query.trim();
+        let records = self.list()?;
+        if let Some(exact) = records
+            .iter()
+            .find(|r| r.name == q || r.alias.as_deref() == Some(q))
+        {
+            return Ok(Some(exact.clone()));
+        }
+        let ci = records.into_iter().find(|r| {
+            r.name.eq_ignore_ascii_case(q)
+                || r.alias
+                    .as_deref()
+                    .map(|a| a.eq_ignore_ascii_case(q))
+                    .unwrap_or(false)
+        });
+        Ok(ci)
+    }
+
+    /// Looks up a contact by its 32-byte `peer_fingerprint`.
+    pub fn get_by_fingerprint(&self, fp: &[u8; 32]) -> Result<Option<ContactRecord>, StorageError> {
+        let target_hex = hex::encode(fp);
+        let records = self.list()?;
+        Ok(records
+            .into_iter()
+            .find(|r| r.peer_fingerprint.eq_ignore_ascii_case(&target_hex)))
+    }
+
+    /// Removes a contact by `name` or `alias`. Returns `true` if a record was removed.
+    pub fn remove(&self, query: &str) -> Result<bool, StorageError> {
+        let q = query.trim();
+        let mut records = self.list()?;
+        let before = records.len();
+        records.retain(|r| {
+            !(r.name == q
+                || r.alias.as_deref() == Some(q)
+                || r.name.eq_ignore_ascii_case(q)
+                || r.alias
+                    .as_deref()
+                    .map(|a| a.eq_ignore_ascii_case(q))
+                    .unwrap_or(false))
+        });
+        if records.len() == before {
+            return Ok(false);
+        }
+        self.save_all(&records)?;
+        Ok(true)
+    }
+
+    fn save_all(&self, records: &[ContactRecord]) -> Result<(), StorageError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_state_dir(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(records)?;
+        atomic_write_secret_file(&self.path, json.as_bytes())
+    }
+}
+
+fn atomic_write_secret_file(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let mut nonce = [0u8; 4];
+    let _ = getrandom::fill(&mut nonce);
+    let suffix = hex::encode(nonce);
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let tmp_path = target.with_file_name(format!(".{}.tmp.{}", file_name, suffix));
+
+    let write_res = (|| -> Result<(), StorageError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
