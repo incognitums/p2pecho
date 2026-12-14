@@ -11,12 +11,21 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Outline
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
@@ -36,8 +45,10 @@ import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Base64
+import android.util.LruCache
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
@@ -47,6 +58,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -68,6 +80,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -76,6 +89,9 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val POLL_INTERVAL_MS = 200L
         private const val TIMER_INTERVAL_MS = 1000L
+        private const val AUDIO_PROGRESS_INTERVAL_MS = 200L
+        private const val MAX_IMAGE_PREVIEW_DIM_PX = 480
+        private const val IMAGE_CACHE_BYTES = 8 * 1024 * 1024
         private const val PREFS_NICKNAMES = "p2ptalk_contact_nicknames"
         private const val MESSAGE_CHANNEL_ID = "p2ptalk_messages"
         const val EXTRA_OPEN_CHAT_PEER_FP = "open_chat_peer_fp"
@@ -84,6 +100,9 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_INCOMING_CALLER = "incoming_caller"
         const val EXTRA_INCOMING_FP = "incoming_fp"
         const val EXTRA_AUTO_ACCEPT = "auto_accept_incoming"
+
+        private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif")
+        private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "wav", "opus")
 
         private val QUICK_EMOJIS = listOf(
             "😊", "😂", "🥰", "😍", "😎",
@@ -121,9 +140,37 @@ class MainActivity : AppCompatActivity() {
         val fingerprintHex: String,
     )
 
+    private data class AudioPlayerRowUi(
+        val playButton: Button,
+        val timeText: TextView,
+        val progressBar: ProgressBar,
+        val filePath: String,
+    )
+
     private val worker = Executors.newSingleThreadExecutor()
     private val controlExecutor = Executors.newSingleThreadExecutor()
+    private val mediaExecutor = Executors.newFixedThreadPool(2)
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // L1: In-memory LRU thumbnail cache (8 MiB, max 480px dimension)
+    private val imagePreviewCache = object : LruCache<String, Bitmap>(IMAGE_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    // L2: Shared MediaPlayer state & duration cache for inline audio playback
+    private val audioDurationCache = ConcurrentHashMap<String, Int>()
+    private val audioRowBindings = HashMap<String, AudioPlayerRowUi>()
+    private var activeAudioPlayer: MediaPlayer? = null
+    private var activeAudioKey: String? = null
+    private var activeAudioFilePath: String? = null
+    private var activeAudioDurationMs: Int = 0
+    private var isAudioPlaying: Boolean = false
+
+    // L3: Voice Note Recorder state
+    private var activeVoiceRecorder: MediaRecorder? = null
+    private var activeVoiceRecordFile: File? = null
+    private var isRecordingVoiceNote: Boolean = false
+    private var voiceNoteStartedAtElapsedMs: Long = 0L
 
     // Navigation (2 tabs: 0 = รายชื่อ, 1 = QR ของฉัน)
     private var activeTab = 0
@@ -146,10 +193,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var directChatScrollView: ScrollView
     private lateinit var directChatMessagesContainer: LinearLayout
     private lateinit var directChatEmojiGrid: LinearLayout
+    private lateinit var directChatNormalInputRow: LinearLayout
     private lateinit var directChatEmojiToggleBtn: Button
     private lateinit var directChatAttachBtn: Button
+    private lateinit var directChatVoiceBtn: Button
     private lateinit var directChatInput: EditText
     private lateinit var directChatSendBtn: Button
+    private lateinit var directChatRecordingBar: LinearLayout
+    private lateinit var directChatRecordSendPill: Button
+    private lateinit var directChatRecordCancelBtn: Button
     private var activeDirectChatContact: ContactSummary? = null
     private var directChatRecords: MutableList<ChatRecordItem> = mutableListOf()
     private var isEmojiPickerOpen: Boolean = false
@@ -169,6 +221,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var meFingerprintText: TextView
     private lateinit var meEndpointText: TextView
     private lateinit var meTalk1CodeText: TextView
+    private lateinit var receivedStorageStatsText: TextView
+    private lateinit var clearReceivedFilesBtn: Button
     private lateinit var renameInput: EditText
     private var advancedExpanded = false
     private var currentIdentity: IdentitySummary? = null
@@ -312,6 +366,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val audioProgressRunnable = object : Runnable {
+        override fun run() {
+            val player = activeAudioPlayer
+            val key = activeAudioKey
+            if (player == null || key == null || !isAudioPlaying) return
+            try {
+                val posMs = player.currentPosition.coerceAtLeast(0)
+                val durMs = (if (player.duration > 0) player.duration else activeAudioDurationMs)
+                    .coerceAtLeast(0)
+                activeAudioDurationMs = durMs
+                updateAudioRowProgressUi(key, posMs, durMs, playing = true)
+            } catch (_: Exception) {
+            }
+            mainHandler.postDelayed(this, AUDIO_PROGRESS_INTERVAL_MS)
+        }
+    }
+
+    private val voiceNoteTimerRunnable = object : Runnable {
+        override fun run() {
+            if (!isRecordingVoiceNote) return
+            val elapsedSec = ((SystemClock.elapsedRealtime() - voiceNoteStartedAtElapsedMs) / 1000L)
+                .coerceAtLeast(0L)
+            if (::directChatRecordSendPill.isInitialized) {
+                directChatRecordSendPill.text =
+                    "🔴 กำลังอัด ${formatShortDurationSec(elapsedSec)} · แตะเพื่อส่ง"
+            }
+            mainHandler.postDelayed(this, TIMER_INTERVAL_MS)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyLockScreenWakeupFlags()
@@ -366,6 +450,8 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.isActivityForeground = false
         TalkEngineManager.detachUiEventListener(uiEventListener)
         mainHandler.removeCallbacks(fallbackEventPoller)
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
         super.onPause()
     }
 
@@ -374,11 +460,15 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.detachUiEventListener(uiEventListener)
         mainHandler.removeCallbacks(fallbackEventPoller)
         mainHandler.removeCallbacks(callTimerRunnable)
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
+        imagePreviewCache.evictAll()
         stopRingtoneAndRingback()
         TalkEngineManager.onExternalHangupCallback = null
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
         controlExecutor.shutdown()
+        mediaExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -649,6 +739,9 @@ class MainActivity : AppCompatActivity() {
 
         styleTabButton(tabBtnContacts, index == 0)
         styleTabButton(tabBtnMe, index == 1)
+        if (index == 1) {
+            refreshReceivedStorageStatsAsync()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1507,15 +1600,54 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(batteryOptBtn)
 
+        // L4: Storage usage & cleanup for received_files
+        advancedContentContainer.addView(
+            makeFieldLabel("พื้นที่จัดเก็บไฟล์ที่รับมา (received_files)").apply {
+                setPadding(0, dp(14), 0, dp(4))
+            }
+        )
+        receivedStorageStatsText = TextView(this).apply {
+            text = "กำลังคำนวณพื้นที่ไฟล์ที่รับมา..."
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(COL_TEXT)
+            background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 10)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+        advancedContentContainer.addView(receivedStorageStatsText)
+
+        clearReceivedFilesBtn = makeActionButton(
+            "🧹 ล้างไฟล์ที่รับมา",
+            COL_SURFACE_ALT,
+            COL_DANGER,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { confirmAndClearReceivedFiles() }
+        }
+        advancedContentContainer.addView(clearReceivedFilesBtn)
+
         advHeaderRow.setOnClickListener {
             advancedExpanded = !advancedExpanded
             advancedContentContainer.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
             advancedChevronText.text = if (advancedExpanded) "▾" else "▸"
+            if (advancedExpanded) {
+                refreshReceivedStorageStatsAsync()
+            }
         }
 
         advCard.addView(advancedContentContainer)
         col.addView(advCard)
 
+        refreshReceivedStorageStatsAsync()
         scroll.addView(col)
         return scroll
     }
@@ -2296,6 +2428,8 @@ class MainActivity : AppCompatActivity() {
     // Call Actions (Dial / Accept / Reject / Rekey / Chat)
     // -------------------------------------------------------------------------
     private fun dialContact(contact: ContactSummary) {
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
         if (!hasMicPermission()) {
             requestRequiredPermissions()
             toast("กรุณาอนุญาตไมโครโฟนแล้วกดโทรอีกครั้ง")
@@ -2339,6 +2473,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun acceptIncomingCall() {
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
         stopRingtoneAndRingback()
         CallForegroundService.dismissIncomingCallAlert(applicationContext)
         if (!hasMicPermission()) {
@@ -2511,6 +2647,8 @@ class MainActivity : AppCompatActivity() {
                 showIncomingOverlay(caller, fp)
             }
             "Connected" -> {
+                stopAndReleaseAudioPlayer()
+                cancelVoiceNoteRecording(silent = true)
                 stopRingtoneAndRingback()
                 CallForegroundService.dismissIncomingCallAlert(applicationContext)
                 if (hangupRequested) return
@@ -2942,19 +3080,30 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(directChatEmojiGrid)
 
-        // Bottom Input Bar: [📎] [😊] [EditText] [ส่ง]
-        val bottomBar = LinearLayout(this).apply {
+        // Bottom Input Bar: [📎] [😊] [🎙️] [EditText] [ส่ง] + Voice Recording Status Bar
+        val bottomBarHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        directChatNormalInputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         directChatAttachBtn = Button(this).apply {
             text = "📎"
             isAllCaps = false
-            textSize = 18f
+            textSize = 17f
             setTextColor(COL_TEXT)
             background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
-            setPadding(dp(10), dp(9), dp(10), dp(9))
+            setPadding(dp(9), dp(9), dp(9), dp(9))
             minWidth = 0
             minimumWidth = 0
             minHeight = 0
@@ -2962,7 +3111,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(6) }
+            ).apply { rightMargin = dp(5) }
             setOnClickListener {
                 setEmojiPickerVisible(false)
                 pickDirectFileLauncher.launch("*/*")
@@ -2972,10 +3121,30 @@ class MainActivity : AppCompatActivity() {
         directChatEmojiToggleBtn = Button(this).apply {
             text = "😊"
             isAllCaps = false
-            textSize = 18f
+            textSize = 17f
             setTextColor(COL_TEXT)
             background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
-            setPadding(dp(10), dp(9), dp(10), dp(9))
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(5) }
+            setOnClickListener {
+                setEmojiPickerVisible(!isEmojiPickerOpen)
+            }
+        }
+
+        directChatVoiceBtn = Button(this).apply {
+            text = "🎙️"
+            isAllCaps = false
+            textSize = 17f
+            setTextColor(COL_TEXT)
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(9), dp(9), dp(9), dp(9))
             minWidth = 0
             minimumWidth = 0
             minHeight = 0
@@ -2985,7 +3154,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { rightMargin = dp(6) }
             setOnClickListener {
-                setEmojiPickerVisible(!isEmojiPickerOpen)
+                startVoiceNoteRecording()
             }
         }
 
@@ -3005,15 +3174,54 @@ class MainActivity : AppCompatActivity() {
 
         directChatSendBtn = makeActionButton("ส่ง", COL_ACCENT, COL_BG).apply {
             textSize = 14f
-            setPadding(dp(15), dp(10), dp(15), dp(10))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             setOnClickListener { sendDirectTextMessage() }
         }
 
-        bottomBar.addView(directChatAttachBtn)
-        bottomBar.addView(directChatEmojiToggleBtn)
-        bottomBar.addView(directChatInput)
-        bottomBar.addView(directChatSendBtn)
-        root.addView(bottomBar)
+        directChatNormalInputRow.addView(directChatAttachBtn)
+        directChatNormalInputRow.addView(directChatEmojiToggleBtn)
+        directChatNormalInputRow.addView(directChatVoiceBtn)
+        directChatNormalInputRow.addView(directChatInput)
+        directChatNormalInputRow.addView(directChatSendBtn)
+
+        // L3: Voice Recording Bar (Hidden until user taps 🎙️)
+        directChatRecordingBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        directChatRecordSendPill = Button(this).apply {
+            text = "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง"
+            isAllCaps = false
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            background = pillDrawable(0xFF2D1219.toInt(), COL_DANGER)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+            setOnClickListener { finishAndSendVoiceNote() }
+        }
+
+        directChatRecordCancelBtn = makeActionButton("✕ ยกเลิก", COL_SURFACE_ALT, COL_SUBTEXT).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { cancelVoiceNoteRecording(silent = false) }
+        }
+
+        directChatRecordingBar.addView(directChatRecordSendPill)
+        directChatRecordingBar.addView(directChatRecordCancelBtn)
+
+        bottomBarHost.addView(directChatNormalInputRow)
+        bottomBarHost.addView(directChatRecordingBar)
+        root.addView(bottomBarHost)
 
         return root
     }
@@ -3034,10 +3242,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closeDirectChatOverlay() {
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
         setEmojiPickerVisible(false)
         hideKeyboard(directChatInput)
         activeDirectChatContact = null
         directChatRecords.clear()
+        audioRowBindings.clear()
         directChatOverlay.visibility = View.GONE
         renderContactListFromCache()
     }
@@ -3107,6 +3318,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderDirectChatMessages() {
         if (!::directChatMessagesContainer.isInitialized) return
         directChatMessagesContainer.removeAllViews()
+        audioRowBindings.clear()
 
         val pendingCount = directChatRecords.count { it.direction == "out" && it.status == "pending" }
         directChatFlushBtn.visibility = if (pendingCount > 0) View.VISIBLE else View.GONE
@@ -3239,6 +3451,12 @@ class MainActivity : AppCompatActivity() {
         val displayFileName = rec.fileName?.takeIf { it.isNotBlank() } ?: "file.bin"
         val sizeLabel = formatFileSizeHuman(rec.fileSize)
         val hasSha = !rec.sha256.isNullOrBlank()
+        val ext = displayFileName.substringAfterLast('.', "").lowercase(Locale.US)
+        val rawPath = rec.filePath?.trim().orEmpty()
+        val localFile = rawPath.takeIf { it.isNotEmpty() }?.let { File(it) }
+            ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+        val isInlineImage = localFile != null && ext in IMAGE_EXTENSIONS
+        val isInlineAudio = localFile != null && ext in AUDIO_EXTENSIONS
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3256,6 +3474,30 @@ class MainActivity : AppCompatActivity() {
                 bottomMargin = dp(4)
                 if (isMine) leftMargin = dp(24) else rightMargin = dp(24)
             }
+        }
+
+        // L1: Inline Image Preview above file name & size
+        if (isInlineImage && localFile != null) {
+            val previewImage = ImageView(this).apply {
+                adjustViewBounds = true
+                maxHeight = dp(220)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setBackgroundColor(COL_SURFACE)
+                contentDescription = "ตัวอย่างรูปภาพ $displayFileName"
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+                setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
+            }
+            card.addView(previewImage)
+            loadInlineImageThumbnailAsync(localFile, previewImage)
         }
 
         val topRow = LinearLayout(this).apply {
@@ -3303,6 +3545,92 @@ class MainActivity : AppCompatActivity() {
         topRow.addView(infoCol)
         card.addView(topRow)
 
+        // L2: Inline Audio / MP3 Player Bar
+        if (isInlineAudio && localFile != null) {
+            val audioKey = rec.id.ifBlank { "${localFile.absolutePath}_${rec.ts}" }
+            val audioBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = cardDrawable(COL_SURFACE, COL_BORDER, 10)
+                setPadding(dp(8), dp(7), dp(10), dp(7))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+            }
+
+            val playPauseBtn = makeActionButton("▶ เล่น", COL_EMERALD, COL_BG).apply {
+                textSize = 11f
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = dp(8) }
+            }
+
+            val trackCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val timeTv = TextView(this).apply {
+                text = "00:00 / --:--"
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(COL_TEXT)
+                setPadding(0, 0, 0, dp(4))
+            }
+
+            val progressBar = ProgressBar(
+                this,
+                null,
+                android.R.attr.progressBarStyleHorizontal,
+            ).apply {
+                max = 1000
+                progress = 0
+                progressDrawable = createAudioProgressDrawable()
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(6),
+                )
+            }
+
+            trackCol.addView(timeTv)
+            trackCol.addView(progressBar)
+            audioBar.addView(playPauseBtn)
+            audioBar.addView(trackCol)
+            card.addView(audioBar)
+
+            val binding = AudioPlayerRowUi(
+                playButton = playPauseBtn,
+                timeText = timeTv,
+                progressBar = progressBar,
+                filePath = localFile.absolutePath,
+            )
+            audioRowBindings[audioKey] = binding
+
+            // Reflect current active player state or cached duration
+            if (activeAudioKey == audioKey && activeAudioPlayer != null) {
+                val posMs = try {
+                    activeAudioPlayer?.currentPosition?.coerceAtLeast(0) ?: 0
+                } catch (_: Exception) {
+                    0
+                }
+                updateAudioRowProgressUi(audioKey, posMs, activeAudioDurationMs, isAudioPlaying)
+            } else {
+                val cachedDur = audioDurationCache[localFile.absolutePath]
+                if (cachedDur != null && cachedDur > 0) {
+                    timeTv.text = "00:00 / ${formatShortDurationMs(cachedDur)}"
+                } else {
+                    probeAudioDurationAsync(audioKey, localFile)
+                }
+            }
+
+            playPauseBtn.setOnClickListener {
+                toggleAudioPlayback(audioKey, localFile)
+            }
+        }
+
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3345,6 +3673,586 @@ class MainActivity : AppCompatActivity() {
 
         card.setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
         return card
+    }
+
+    // -------------------------------------------------------------------------
+    // L1: Async Downsampled Image Preview + LRU Cache (<= 480px)
+    // -------------------------------------------------------------------------
+    private fun loadInlineImageThumbnailAsync(file: File, imageView: ImageView) {
+        val cacheKey = "${file.absolutePath}:${file.lastModified()}:${file.length()}"
+        imageView.tag = cacheKey
+        val cached = imagePreviewCache.get(cacheKey)
+        if (cached != null && !cached.isRecycled) {
+            imageView.setImageBitmap(cached)
+            return
+        }
+
+        mediaExecutor.execute {
+            val bitmap = decodeDownsampledBitmap(file, MAX_IMAGE_PREVIEW_DIM_PX) ?: return@execute
+            imagePreviewCache.put(cacheKey, bitmap)
+            runOnUiThread {
+                if (!isDestroyed && imageView.tag == cacheKey && !bitmap.isRecycled) {
+                    imageView.setImageBitmap(bitmap)
+                }
+            }
+        }
+    }
+
+    private fun decodeDownsampledBitmap(file: File, maxDimPx: Int): Bitmap? {
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            val rawW = boundsOpts.outWidth
+            val rawH = boundsOpts.outHeight
+            if (rawW <= 0 || rawH <= 0) return null
+
+            var inSampleSize = 1
+            val maxSide = maxOf(rawW, rawH)
+            while (maxSide / inSampleSize > maxDimPx) {
+                inSampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+            applyExifOrientationIfNeeded(file, decoded)
+        } catch (_: OutOfMemoryError) {
+            imagePreviewCache.evictAll()
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun applyExifOrientationIfNeeded(file: File, source: Bitmap): Bitmap {
+        return try {
+            val exif = ExifInterface(file.absolutePath)
+            val orientation = exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+            val degrees = when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+            if (degrees == 0f) {
+                source
+            } else {
+                val matrix = Matrix().apply { postRotate(degrees) }
+                val rotated = Bitmap.createBitmap(
+                    source,
+                    0,
+                    0,
+                    source.width,
+                    source.height,
+                    matrix,
+                    true,
+                )
+                if (rotated !== source) {
+                    source.recycle()
+                }
+                rotated
+            }
+        } catch (_: Exception) {
+            source
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // L2: Shared Single-Instance Inline Audio / MP3 Player
+    // -------------------------------------------------------------------------
+    private fun createAudioProgressDrawable(): LayerDrawable {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(4).toFloat()
+            setColor(COL_BORDER)
+        }
+        val fgShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(4).toFloat()
+            setColor(COL_ACCENT)
+        }
+        val clip = ClipDrawable(fgShape, Gravity.START, ClipDrawable.HORIZONTAL)
+        return LayerDrawable(arrayOf(bg, clip)).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+        }
+    }
+
+    private fun probeAudioDurationAsync(audioKey: String, file: File) {
+        mediaExecutor.execute {
+            val durationMs = try {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(file.absolutePath)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toIntOrNull()
+                        ?.coerceAtLeast(0)
+                        ?: 0
+                } finally {
+                    retriever.release()
+                }
+            } catch (_: Exception) {
+                0
+            }
+            if (durationMs > 0) {
+                audioDurationCache[file.absolutePath] = durationMs
+                runOnUiThread {
+                    if (activeAudioKey != audioKey) {
+                        val binding = audioRowBindings[audioKey] ?: return@runOnUiThread
+                        binding.timeText.text = "00:00 / ${formatShortDurationMs(durationMs)}"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun toggleAudioPlayback(audioKey: String, file: File) {
+        if (!file.exists() || !file.isFile) {
+            toast("ไม่พบไฟล์เสียงในเครื่อง")
+            return
+        }
+
+        // Toggle pause/resume on the currently loaded track
+        if (activeAudioKey == audioKey && activeAudioPlayer != null) {
+            val player = activeAudioPlayer ?: return
+            try {
+                if (isAudioPlaying) {
+                    player.pause()
+                    isAudioPlaying = false
+                    mainHandler.removeCallbacks(audioProgressRunnable)
+                    val posMs = player.currentPosition.coerceAtLeast(0)
+                    updateAudioRowProgressUi(audioKey, posMs, activeAudioDurationMs, playing = false)
+                } else {
+                    player.start()
+                    isAudioPlaying = true
+                    val posMs = player.currentPosition.coerceAtLeast(0)
+                    updateAudioRowProgressUi(audioKey, posMs, activeAudioDurationMs, playing = true)
+                    mainHandler.removeCallbacks(audioProgressRunnable)
+                    mainHandler.post(audioProgressRunnable)
+                }
+            } catch (_: Exception) {
+                stopAndReleaseAudioPlayer()
+            }
+            return
+        }
+
+        // Stop and release any previous MediaPlayer before starting a new track
+        stopAndReleaseAudioPlayer()
+
+        try {
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                prepare()
+            }
+            val durationMs = player.duration.coerceAtLeast(0)
+            if (durationMs > 0) {
+                audioDurationCache[file.absolutePath] = durationMs
+            }
+
+            player.setOnCompletionListener {
+                stopAndReleaseAudioPlayer()
+            }
+            player.setOnErrorListener { _, _, _ ->
+                stopAndReleaseAudioPlayer()
+                toast("เกิดข้อผิดพลาดระหว่างเล่นไฟล์เสียง")
+                true
+            }
+
+            activeAudioPlayer = player
+            activeAudioKey = audioKey
+            activeAudioFilePath = file.absolutePath
+            activeAudioDurationMs = durationMs
+            isAudioPlaying = true
+
+            player.start()
+            updateAudioRowProgressUi(audioKey, 0, durationMs, playing = true)
+            mainHandler.removeCallbacks(audioProgressRunnable)
+            mainHandler.post(audioProgressRunnable)
+        } catch (e: Exception) {
+            stopAndReleaseAudioPlayer()
+            toast("ไม่สามารถเล่นไฟล์เสียงนี้ได้: ${e.message}")
+        }
+    }
+
+    private fun stopAndReleaseAudioPlayer() {
+        mainHandler.removeCallbacks(audioProgressRunnable)
+        val prevKey = activeAudioKey
+        val prevDuration = activeAudioDurationMs
+        val prevPath = activeAudioFilePath
+
+        val player = activeAudioPlayer
+        activeAudioPlayer = null
+        activeAudioKey = null
+        activeAudioFilePath = null
+        activeAudioDurationMs = 0
+        isAudioPlaying = false
+
+        if (player != null) {
+            try {
+                if (player.isPlaying) {
+                    player.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                player.reset()
+                player.release()
+            } catch (_: Exception) {
+            }
+        }
+
+        if (prevKey != null) {
+            val dur = if (prevDuration > 0) {
+                prevDuration
+            } else {
+                prevPath?.let { audioDurationCache[it] } ?: 0
+            }
+            updateAudioRowProgressUi(prevKey, 0, dur, playing = false)
+        }
+    }
+
+    private fun updateAudioRowProgressUi(
+        audioKey: String,
+        posMs: Int,
+        durationMs: Int,
+        playing: Boolean,
+    ) {
+        val binding = audioRowBindings[audioKey] ?: return
+        if (playing) {
+            binding.playButton.text = "⏸ หยุด"
+            binding.playButton.background = pillDrawable(COL_AMBER, COL_AMBER)
+            binding.playButton.setTextColor(COL_BG)
+        } else {
+            binding.playButton.text = "▶ เล่น"
+            binding.playButton.background = pillDrawable(COL_EMERALD, COL_EMERALD)
+            binding.playButton.setTextColor(COL_BG)
+        }
+
+        val totalLabel = if (durationMs > 0) formatShortDurationMs(durationMs) else "--:--"
+        binding.timeText.text = "${formatShortDurationMs(posMs)} / $totalLabel"
+        binding.progressBar.progress = if (durationMs > 0) {
+            ((posMs.toLong() * 1000L) / durationMs.toLong()).toInt().coerceIn(0, 1000)
+        } else {
+            0
+        }
+    }
+
+    private fun formatShortDurationMs(ms: Int): String =
+        formatShortDurationSec((ms.coerceAtLeast(0) / 1000L))
+
+    private fun formatShortDurationSec(totalSeconds: Long): String {
+        val sec = totalSeconds.coerceAtLeast(0L)
+        val hours = sec / 3600L
+        val minutes = (sec % 3600L) / 60L
+        val seconds = sec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // L3: Voice Note Recorder (🎙️) in 1:1 Direct Chat
+    // -------------------------------------------------------------------------
+    private fun startVoiceNoteRecording() {
+        if (isRecordingVoiceNote) {
+            finishAndSendVoiceNote()
+            return
+        }
+        val target = activeDirectChatContact ?: return
+        if (TalkEngineManager.engineHandle == 0L) {
+            toast("ระบบยังไม่พร้อมใช้งาน")
+            return
+        }
+        if (TalkEngineManager.inCall) {
+            toast("ไม่สามารถบันทึกเสียงระหว่างกำลังสนทนาโทรศัพท์ได้")
+            return
+        }
+        if (!hasMicPermission()) {
+            requestRequiredPermissions()
+            toast("กรุณาอนุญาตไมโครโฟนเพื่อบันทึกข้อความเสียง")
+            return
+        }
+
+        stopAndReleaseAudioPlayer()
+        setEmojiPickerVisible(false)
+        hideKeyboard(directChatInput)
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val outFile = File(cacheDir, "voice_$stamp.m4a")
+
+        val recorder = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+        } catch (e: Exception) {
+            toast("ไม่สามารถเตรียมตัวบันทึกเสียงได้: ${e.message}")
+            return
+        }
+
+        try {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioEncodingBitRate(64_000)
+            recorder.setAudioSamplingRate(24_000)
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.prepare()
+            recorder.start()
+        } catch (e: Exception) {
+            try {
+                recorder.reset()
+                recorder.release()
+            } catch (_: Exception) {
+            }
+            outFile.delete()
+            toast("เริ่มบันทึกเสียงไม่สำเร็จ: ${e.message}")
+            return
+        }
+
+        activeVoiceRecorder = recorder
+        activeVoiceRecordFile = outFile
+        isRecordingVoiceNote = true
+        voiceNoteStartedAtElapsedMs = SystemClock.elapsedRealtime()
+
+        directChatNormalInputRow.visibility = View.GONE
+        directChatRecordingBar.visibility = View.VISIBLE
+        directChatRecordSendPill.text = "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง"
+        mainHandler.removeCallbacks(voiceNoteTimerRunnable)
+        mainHandler.postDelayed(voiceNoteTimerRunnable, TIMER_INTERVAL_MS)
+        // Keep target referenced cleanly
+        if (target.name.isBlank()) {
+            cancelVoiceNoteRecording(silent = true)
+        }
+    }
+
+    private fun finishAndSendVoiceNote() {
+        if (!isRecordingVoiceNote) return
+        mainHandler.removeCallbacks(voiceNoteTimerRunnable)
+        isRecordingVoiceNote = false
+
+        val recorder = activeVoiceRecorder
+        val recordedFile = activeVoiceRecordFile
+        activeVoiceRecorder = null
+        activeVoiceRecordFile = null
+
+        directChatRecordingBar.visibility = View.GONE
+        directChatNormalInputRow.visibility = View.VISIBLE
+
+        if (recorder != null) {
+            try {
+                recorder.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                recorder.reset()
+                recorder.release()
+            } catch (_: Exception) {
+            }
+        }
+
+        val target = activeDirectChatContact
+        val handle = TalkEngineManager.engineHandle
+        if (recordedFile == null || !recordedFile.exists() || recordedFile.length() <= 0L) {
+            recordedFile?.delete()
+            toast("บันทึกเสียงสั้นเกินไป")
+            return
+        }
+        if (target == null || handle == 0L) {
+            recordedFile.delete()
+            return
+        }
+
+        directChatVoiceBtn.isEnabled = false
+        toast("กำลังส่งข้อความเสียง...")
+
+        worker.execute {
+            val raw = try {
+                NativeTalkBridge.nativeSendDirectFile(handle, target.name, recordedFile.absolutePath)
+            } finally {
+                recordedFile.delete()
+            }
+            val parsed = NativeTalkBridge.parseObjectEnvelope(raw)
+
+            runOnUiThread {
+                directChatVoiceBtn.isEnabled = true
+                when (parsed) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        toast("ส่งข้อความเสียงแล้ว")
+                        if (activeDirectChatContact?.peerFingerprint?.equals(
+                                target.peerFingerprint,
+                                ignoreCase = true,
+                            ) == true
+                        ) {
+                            loadDirectChatHistoryAsync(target)
+                        }
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        toast("ส่งข้อความเสียงไม่สำเร็จ: ${parsed.error}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelVoiceNoteRecording(silent: Boolean = false) {
+        mainHandler.removeCallbacks(voiceNoteTimerRunnable)
+        val wasRecording = isRecordingVoiceNote || activeVoiceRecorder != null
+        isRecordingVoiceNote = false
+
+        val recorder = activeVoiceRecorder
+        val recordedFile = activeVoiceRecordFile
+        activeVoiceRecorder = null
+        activeVoiceRecordFile = null
+
+        if (recorder != null) {
+            try {
+                recorder.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                recorder.reset()
+                recorder.release()
+            } catch (_: Exception) {
+            }
+        }
+        recordedFile?.delete()
+
+        if (::directChatRecordingBar.isInitialized) {
+            directChatRecordingBar.visibility = View.GONE
+        }
+        if (::directChatNormalInputRow.isInitialized) {
+            directChatNormalInputRow.visibility = View.VISIBLE
+        }
+        if (wasRecording && !silent) {
+            toast("ยกเลิกการบันทึกเสียงแล้ว")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // L4: Received Files Storage Usage & Safe Cleanup
+    // -------------------------------------------------------------------------
+    private fun getReceivedFilesDir(): File =
+        File(File(filesDir, "p2ptalk-state"), "received_files")
+
+    private fun computeReceivedFilesStats(): Pair<Int, Long> {
+        val dir = getReceivedFilesDir()
+        if (!dir.exists() || !dir.isDirectory) return 0 to 0L
+        var count = 0
+        var totalBytes = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) {
+                count += 1
+                totalBytes += f.length().coerceAtLeast(0L)
+            }
+        }
+        return count to totalBytes
+    }
+
+    private fun formatMegabytes(bytes: Long): String {
+        val mb = bytes.coerceAtLeast(0L) / (1024.0 * 1024.0)
+        return String.format(Locale.US, "%.2f MB", mb)
+    }
+
+    private fun refreshReceivedStorageStatsAsync() {
+        if (!::receivedStorageStatsText.isInitialized) return
+        mediaExecutor.execute {
+            val (fileCount, totalBytes) = computeReceivedFilesStats()
+            runOnUiThread {
+                if (isDestroyed || !::receivedStorageStatsText.isInitialized) return@runOnUiThread
+                receivedStorageStatsText.text =
+                    "ไฟล์ที่รับมา: $fileCount ไฟล์ (${formatMegabytes(totalBytes)})"
+                if (::clearReceivedFilesBtn.isInitialized) {
+                    clearReceivedFilesBtn.isEnabled = fileCount > 0
+                }
+            }
+        }
+    }
+
+    private fun confirmAndClearReceivedFiles() {
+        mediaExecutor.execute {
+            val (fileCount, totalBytes) = computeReceivedFilesStats()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (fileCount == 0) {
+                    toast("ไม่มีไฟล์ที่รับมาให้ล้าง")
+                    refreshReceivedStorageStatsAsync()
+                    return@runOnUiThread
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("ยืนยันการล้างไฟล์ที่รับมา?")
+                    .setMessage(
+                        "ต้องการลบไฟล์ทั้งหมดใน received_files ($fileCount ไฟล์, ${formatMegabytes(totalBytes)}) หรือไม่?\n\nประวัติแชท รายชื่อเพื่อน และกุญแจตัวตนจะยังคงอยู่ครบถ้วน"
+                    )
+                    .setPositiveButton("ล้างไฟล์") { _, _ ->
+                        executeClearReceivedFilesAsync()
+                    }
+                    .setNegativeButton("ยกเลิก", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun executeClearReceivedFilesAsync() {
+        if (::clearReceivedFilesBtn.isInitialized) {
+            clearReceivedFilesBtn.isEnabled = false
+        }
+        mediaExecutor.execute {
+            val stateRoot = File(filesDir, "p2ptalk-state").canonicalFile
+            val receivedDir = File(stateRoot, "received_files").canonicalFile
+            var deletedFiles = 0
+            if (receivedDir.parentFile == stateRoot && receivedDir.exists() && receivedDir.isDirectory) {
+                val children = receivedDir.listFiles().orEmpty()
+                for (child in children) {
+                    val countBefore = if (child.isFile) {
+                        1
+                    } else {
+                        child.walkTopDown().count { it.isFile }
+                    }
+                    if (child.deleteRecursively()) {
+                        deletedFiles += countBefore
+                    }
+                }
+            }
+            val (remainingCount, remainingBytes) = computeReceivedFilesStats()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                val playingPath = activeAudioFilePath
+                if (playingPath != null && !File(playingPath).exists()) {
+                    stopAndReleaseAudioPlayer()
+                }
+                imagePreviewCache.evictAll()
+                audioDurationCache.clear()
+                if (::receivedStorageStatsText.isInitialized) {
+                    receivedStorageStatsText.text =
+                        "ไฟล์ที่รับมา: $remainingCount ไฟล์ (${formatMegabytes(remainingBytes)})"
+                }
+                if (::clearReceivedFilesBtn.isInitialized) {
+                    clearReceivedFilesBtn.isEnabled = remainingCount > 0
+                }
+                if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
+                    renderDirectChatMessages()
+                }
+                toast("ล้างไฟล์ที่รับมาแล้ว ($deletedFiles ไฟล์)")
+            }
+        }
     }
 
     private fun openOrShareChatFile(rec: ChatRecordItem, shareOnly: Boolean) {
@@ -3566,6 +4474,9 @@ class MainActivity : AppCompatActivity() {
         fallbackPeerName: String,
         record: ChatRecordItem,
     ) {
+        if (record.kind == "file") {
+            refreshReceivedStorageStatsAsync()
+        }
         val key = peerFingerprint.lowercase(Locale.US)
         val isViewingThisPeer = ::directChatOverlay.isInitialized &&
             directChatOverlay.visibility == View.VISIBLE &&
