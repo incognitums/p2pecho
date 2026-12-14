@@ -358,3 +358,46 @@ fn test_rekey_epoch_rotation_and_old_key_isolation() {
         .decrypt_voice_datagram(&dgram_e1)
         .is_err());
 }
+
+#[test]
+fn test_interleaved_voice_datagrams_then_stream_chat_no_seq_mismatch() {
+    let (alice_id, bob_id, mut alice, mut bob) = establish_pair();
+
+    // Send 50 voice datagrams first (previously bumped shared tx_seq and broke stream seq=0).
+    for i in 0u8..50 {
+        let dg = alice
+            .encrypt_voice_datagram(&[0xF0, i, 0x01])
+            .expect("encrypt datagram");
+        let pt = bob.decrypt_voice_datagram(&dg).expect("decrypt datagram");
+        assert_eq!(pt, vec![0xF0, i, 0x01]);
+    }
+
+    // Stream chat/control must still start at stream seq 0 without SequenceMismatch.
+    let msg = "อะหยัง ทดสอบแชทหลังส่งเสียง 50 เฟรม";
+    let ct = alice
+        .encrypt_stream_payload(FrameType::ChatMsg.as_u8(), msg.as_bytes())
+        .expect("encrypt stream chat after datagrams");
+    let pt = bob
+        .decrypt_stream_payload(FrameType::ChatMsg.as_u8(), &ct)
+        .expect("decrypt stream chat after datagrams");
+    assert_eq!(String::from_utf8(pt).expect("utf8"), msg);
+
+    // Rekey and interleave again in epoch 1.
+    SessionCipher::rekey_pair(&mut alice, &alice_id, &mut bob, &bob_id).expect("rekey");
+    for i in 0u8..10 {
+        let dg = bob
+            .encrypt_voice_datagram(&[0xA0, i])
+            .expect("encrypt post-rekey datagram");
+        let pt = alice
+            .decrypt_voice_datagram(&dg)
+            .expect("decrypt post-rekey datagram");
+        assert_eq!(pt, vec![0xA0, i]);
+    }
+    let ct2 = bob
+        .encrypt_stream_payload(FrameType::CallCtrl.as_u8(), b"mute")
+        .expect("encrypt post-rekey call_ctrl");
+    let pt2 = alice
+        .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ct2)
+        .expect("decrypt post-rekey call_ctrl");
+    assert_eq!(pt2, b"mute");
+}

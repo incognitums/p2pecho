@@ -11,12 +11,19 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -84,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val worker = Executors.newSingleThreadExecutor()
+    private val controlExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // Navigation (2 tabs: 0 = รายชื่อ, 1 = QR ของฉัน)
@@ -129,14 +137,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var callAvatarText: TextView
     private lateinit var callPeerText: TextView
     private lateinit var callTimerText: TextView
+    private lateinit var callEpochSubText: TextView
     private lateinit var inCallChatDrawer: LinearLayout
     private lateinit var chatScrollView: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var chatInput: EditText
     private lateinit var sendChatButton: Button
     private lateinit var muteButton: Button
+    private lateinit var muteLabelText: TextView
     private lateinit var speakerButton: Button
+    private lateinit var speakerLabelText: TextView
     private lateinit var chatToggleButton: Button
+    private lateinit var chatLabelText: TextView
     private lateinit var hangupButton: Button
 
     private var currentEpoch: Int = 1
@@ -148,6 +160,11 @@ class MainActivity : AppCompatActivity() {
     private var isCallTimerRunning: Boolean = false
     private var isInCallChatOpen: Boolean = false
     private var unreadChatCount: Int = 0
+    private var hangupRequested: Boolean = false
+    private var activeRingtone: Ringtone? = null
+    private var activeVibrator: Vibrator? = null
+    private var ringbackTone: ToneGenerator? = null
+    private var isDialingRingback: Boolean = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -210,6 +227,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val ringbackRunnable = object : Runnable {
+        override fun run() {
+            if (!isDialingRingback) return
+            try {
+                if (ringbackTone == null) {
+                    ringbackTone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55)
+                }
+                ringbackTone?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1000)
+            } catch (_: Exception) {
+            }
+            mainHandler.postDelayed(this, 3200L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildDarkNavyUi()
@@ -247,9 +278,11 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(eventPoller)
         mainHandler.removeCallbacks(callTimerRunnable)
+        stopRingtoneAndRingback()
         TalkEngineManager.onExternalHangupCallback = null
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
+        controlExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -1501,20 +1534,20 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(10))
         }
         callStatusBadge = TextView(this).apply {
-            text = "🔒 PQ · DIRECT · --ms · E1"
+            text = "🔒 PQ · DIRECT · --ms"
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(COL_EMERALD)
             background = pillDrawable(COL_EMERALD_BG, COL_EMERALD)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { rightMargin = dp(8) }
         }
-        rekeyButton = makeActionButton("🔄 หมุนคีย์ (Rekey)", COL_SURFACE_ALT, COL_ACCENT).apply {
-            textSize = 11f
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+        rekeyButton = makeActionButton("🔄 หมุนคีย์", COL_SURFACE_ALT, COL_ACCENT).apply {
+            textSize = 12f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { triggerRekey() }
         }
         topStatusRow.addView(callStatusBadge)
@@ -1525,37 +1558,44 @@ class MainActivity : AppCompatActivity() {
         val heroBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(8), dp(12), dp(8), dp(10))
+            setPadding(dp(8), dp(22), dp(8), dp(14))
         }
         callAvatarText = TextView(this).apply {
             text = "P"
-            textSize = 32f
+            textSize = 38f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = circleDrawable(COL_ACCENT)
-            layoutParams = LinearLayout.LayoutParams(dp(78), dp(78)).apply {
-                bottomMargin = dp(10)
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(96)).apply {
+                bottomMargin = dp(14)
             }
         }
         callPeerText = TextView(this).apply {
             text = "คู่สาย"
-            textSize = 24f
+            textSize = 26f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
             gravity = Gravity.CENTER
         }
         callTimerText = TextView(this).apply {
             text = "00:00"
-            textSize = 20f
+            textSize = 22f
             typeface = Typeface.MONOSPACE
             setTextColor(COL_ACCENT)
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(4))
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        callEpochSubText = TextView(this).apply {
+            text = "Epoch 0 · X25519 + ML-KEM-768"
+            textSize = 12f
+            setTextColor(COL_SUBTEXT)
+            gravity = Gravity.CENTER
         }
         heroBox.addView(callAvatarText)
         heroBox.addView(callPeerText)
         heroBox.addView(callTimerText)
+        heroBox.addView(callEpochSubText)
         activeCallOverlayPane.addView(heroBox)
 
         // Collapsible In-Call UTF-8 Chat Drawer (Hidden by default)
@@ -1642,88 +1682,151 @@ class MainActivity : AppCompatActivity() {
         }
         activeCallOverlayPane.addView(bottomSpacer)
 
-        // Primary Control Row: ปิดไมค์ | ลำโพง | 💬 แชท | วางสาย
-        val ctrlRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Classic Phone-Style Controls: 3 circular buttons (Mute, Speaker, Chat) + centered red Hangup circle
+        val controlsWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
 
-        muteButton = makeBigCallControlButton("ปิดไมค์", COL_SURFACE_ALT, COL_TEXT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(58), 1f).apply { rightMargin = dp(6) }
+        val ctrlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(18) }
+        }
+
+        val (muteCol, muteBtn, muteLbl) = makeCircularCallAction("🎤", "ปิดไมค์")
+        muteButton = muteBtn
+        muteLabelText = muteLbl
+        muteButton.setOnClickListener {
+            val nextMuted = !TalkEngineManager.isMuted
+            TalkEngineManager.isMuted = nextMuted
+            syncCallControlsUi()
+            controlExecutor.execute {
+                TalkEngineManager.setMuted(nextMuted)
+            }
+        }
+
+        val (spkCol, spkBtn, spkLbl) = makeCircularCallAction("🔊", "ลำโพง")
+        speakerButton = spkBtn
+        speakerLabelText = spkLbl
+        speakerButton.setOnClickListener {
+            val nextSpeaker = !TalkEngineManager.isSpeakerphoneOn()
+            TalkEngineManager.setSpeakerphone(nextSpeaker)
+            syncCallControlsUi()
+        }
+
+        val (chatCol, chatBtn, chatLbl) = makeCircularCallAction("💬", "แชท")
+        chatToggleButton = chatBtn
+        chatLabelText = chatLbl
+        chatToggleButton.setOnClickListener {
+            setInCallChatExpanded(!isInCallChatOpen)
+        }
+
+        ctrlRow.addView(muteCol)
+        ctrlRow.addView(spkCol)
+        ctrlRow.addView(chatCol)
+        controlsWrapper.addView(ctrlRow)
+
+        val hangupCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        hangupButton = Button(this).apply {
+            text = "📞"
+            isAllCaps = false
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            background = circleDrawable(COL_DANGER)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(68), dp(68))
             setOnClickListener {
-                val nextMuted = !TalkEngineManager.isMuted
-                worker.execute {
-                    val res = TalkEngineManager.setMuted(nextMuted)
-                    runOnUiThread {
-                        when (res) {
-                            is NativeTalkBridge.JniResult.Ok -> syncCallControlsUi()
-                            is NativeTalkBridge.JniResult.Err -> {
-                                toast("ปรับไมค์ไม่สำเร็จ: ${res.error}")
-                            }
-                        }
+                hangupRequested = true
+                stopRingtoneAndRingback()
+                TalkEngineManager.stopCallMedia(applicationContext)
+                hideCallOverlay("วางสายแล้ว")
+                controlExecutor.execute {
+                    val handle = TalkEngineManager.engineHandle
+                    if (handle != 0L) {
+                        NativeTalkBridge.nativeHangup(handle)
                     }
                 }
             }
         }
-
-        speakerButton = makeBigCallControlButton("ลำโพง", COL_SURFACE_ALT, COL_TEXT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(58), 1f).apply { rightMargin = dp(6) }
-            setOnClickListener {
-                val nextSpeaker = !TalkEngineManager.isSpeakerphoneOn()
-                TalkEngineManager.setSpeakerphone(nextSpeaker)
-                syncCallControlsUi()
-            }
+        val hangupLbl = TextView(this).apply {
+            text = "วางสาย"
+            textSize = 12f
+            setTextColor(COL_SUBTEXT)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
         }
+        hangupCol.addView(hangupButton)
+        hangupCol.addView(hangupLbl)
+        controlsWrapper.addView(hangupCol)
 
-        chatToggleButton = makeBigCallControlButton("💬 แชท", COL_SURFACE_ALT, COL_TEXT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(58), 1f).apply { rightMargin = dp(6) }
-            setOnClickListener {
-                setInCallChatExpanded(!isInCallChatOpen)
-            }
-        }
-
-        hangupButton = makeBigCallControlButton("วางสาย", COL_DANGER, COL_TEXT).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(58), 1f)
-            setOnClickListener {
-                worker.execute {
-                    TalkEngineManager.hangupActiveCall(applicationContext)
-                    runOnUiThread {
-                        hideCallOverlay("วางสายแล้ว")
-                    }
-                }
-            }
-        }
-
-        ctrlRow.addView(muteButton)
-        ctrlRow.addView(speakerButton)
-        ctrlRow.addView(chatToggleButton)
-        ctrlRow.addView(hangupButton)
-        activeCallOverlayPane.addView(ctrlRow)
+        activeCallOverlayPane.addView(controlsWrapper)
 
         overlay.addView(activeCallOverlayPane)
         return overlay
     }
 
-    private fun makeBigCallControlButton(label: String, bgColor: Int, fgColor: Int): Button =
-        Button(this).apply {
-            text = label
+    private fun makeCircularCallAction(
+        icon: String,
+        label: String,
+    ): Triple<LinearLayout, Button, TextView> {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btn = Button(this).apply {
+            text = icon
             isAllCaps = false
-            textSize = 13f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(fgColor)
-            background = cardDrawable(bgColor, COL_BORDER, 14)
-            setPadding(dp(4), dp(8), dp(4), dp(8))
+            textSize = 22f
+            setTextColor(COL_TEXT)
+            background = circleButtonDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60))
+        }
+        val lbl = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(COL_SUBTEXT)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        }
+        col.addView(btn)
+        col.addView(lbl)
+        return Triple(col, btn, lbl)
+    }
+
+    private fun circleButtonDrawable(fillColor: Int, strokeColor: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fillColor)
+            setStroke(dp(1), strokeColor)
         }
 
     private fun setInCallChatExpanded(open: Boolean) {
         isInCallChatOpen = open
         inCallChatDrawer.visibility = if (open) View.VISIBLE else View.GONE
         callAvatarText.visibility = if (open) View.GONE else View.VISIBLE
+        callEpochSubText.visibility = if (open) View.GONE else View.VISIBLE
         val spacer = activeCallOverlayPane.findViewWithTag<View>("call_bottom_spacer")
         spacer?.visibility = if (open) View.GONE else View.VISIBLE
 
@@ -1736,17 +1839,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateChatToggleButton() {
         if (isInCallChatOpen) {
-            chatToggleButton.text = "💬 แชท"
-            chatToggleButton.background = cardDrawable(COL_ACCENT, COL_ACCENT, 14)
+            chatToggleButton.text = "💬"
+            chatToggleButton.background = circleButtonDrawable(COL_ACCENT, COL_ACCENT)
             chatToggleButton.setTextColor(COL_BG)
+            chatLabelText.text = "ซ่อนแชท"
+            chatLabelText.setTextColor(COL_ACCENT)
         } else if (unreadChatCount > 0) {
-            chatToggleButton.text = "💬 แชท ($unreadChatCount)"
-            chatToggleButton.background = cardDrawable(COL_EMERALD, COL_EMERALD, 14)
+            chatToggleButton.text = "$unreadChatCount"
+            chatToggleButton.background = circleButtonDrawable(COL_EMERALD, COL_EMERALD)
             chatToggleButton.setTextColor(COL_BG)
+            chatLabelText.text = "แชทใหม่"
+            chatLabelText.setTextColor(COL_EMERALD)
         } else {
-            chatToggleButton.text = "💬 แชท"
-            chatToggleButton.background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 14)
+            chatToggleButton.text = "💬"
+            chatToggleButton.background = circleButtonDrawable(COL_SURFACE_ALT, COL_BORDER)
             chatToggleButton.setTextColor(COL_TEXT)
+            chatLabelText.text = "แชท"
+            chatLabelText.setTextColor(COL_SUBTEXT)
         }
     }
 
@@ -1754,6 +1863,7 @@ class MainActivity : AppCompatActivity() {
         val displayName = resolveCallerDisplayName(callerName, fingerprint)
         pendingIncomingCaller = displayName
         pendingIncomingFingerprint = fingerprint
+        hangupRequested = false
 
         incomingAvatarText.text = extractInitial(displayName)
         incomingAvatarText.background = circleDrawable(avatarColorFor(fingerprint))
@@ -1769,6 +1879,7 @@ class MainActivity : AppCompatActivity() {
         incomingOverlayPane.visibility = View.VISIBLE
         activeCallOverlayPane.visibility = View.GONE
         callOverlay.visibility = View.VISIBLE
+        startIncomingRingtone()
     }
 
     private fun showActiveCallOverlay(peerName: String, isDialing: Boolean) {
@@ -1791,13 +1902,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hideCallOverlay(toastMessage: String?) {
+        stopRingtoneAndRingback()
         stopCallTimer()
         incomingOverlayPane.visibility = View.GONE
         activeCallOverlayPane.visibility = View.GONE
         callOverlay.visibility = View.GONE
         pendingIncomingCaller = null
         pendingIncomingFingerprint = null
-        currentEpoch = 1
+        currentEpoch = 0
         currentRoute = "IDLE"
         currentRttMs = null
         setInCallChatExpanded(false)
@@ -1807,6 +1919,70 @@ class MainActivity : AppCompatActivity() {
         if (!toastMessage.isNullOrBlank()) {
             toast(toastMessage)
         }
+    }
+
+    private fun startIncomingRingtone() {
+        stopRingtoneAndRingback()
+        try {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            if (uri != null) {
+                val rt = RingtoneManager.getRingtone(applicationContext, uri)
+                if (rt != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        rt.isLooping = true
+                    }
+                    rt.play()
+                    activeRingtone = rt
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            activeVibrator = vib
+            val pattern = longArrayOf(0, 500, 700)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(pattern, 0)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startOutgoingRingback() {
+        stopRingtoneAndRingback()
+        isDialingRingback = true
+        mainHandler.post(ringbackRunnable)
+    }
+
+    private fun stopRingtoneAndRingback() {
+        isDialingRingback = false
+        mainHandler.removeCallbacks(ringbackRunnable)
+        try {
+            activeRingtone?.stop()
+        } catch (_: Exception) {
+        }
+        activeRingtone = null
+        try {
+            activeVibrator?.cancel()
+        } catch (_: Exception) {
+        }
+        activeVibrator = null
+        try {
+            ringbackTone?.stopTone()
+            ringbackTone?.release()
+        } catch (_: Exception) {
+        }
+        ringbackTone = null
     }
 
     private fun startCallTimerIfNeeded() {
@@ -1850,13 +2026,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         val displayName = resolveContactDisplayName(contact)
+        hangupRequested = false
         showActiveCallOverlay(displayName, isDialing = true)
+        startOutgoingRingback()
 
         worker.execute {
             val res = NativeTalkBridge.parseObjectEnvelope(
                 NativeTalkBridge.nativeDialContact(handle, contact.name)
             )
             runOnUiThread {
+                stopRingtoneAndRingback()
+                if (hangupRequested) {
+                    controlExecutor.execute { NativeTalkBridge.nativeHangup(handle) }
+                    return@runOnUiThread
+                }
                 when (res) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         TalkEngineManager.startCallMedia(applicationContext, displayName)
@@ -1874,6 +2057,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun acceptIncomingCall() {
+        stopRingtoneAndRingback()
         if (!hasMicPermission()) {
             requestRequiredPermissions()
             toast("กรุณาอนุญาตไมโครโฟนก่อนรับสาย")
@@ -1882,6 +2066,7 @@ class MainActivity : AppCompatActivity() {
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
         val caller = pendingIncomingCaller ?: "คู่สาย"
+        hangupRequested = false
 
         worker.execute {
             val res = NativeTalkBridge.parseObjectEnvelope(
@@ -1908,10 +2093,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rejectIncomingCall() {
+        stopRingtoneAndRingback()
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
         hideCallOverlay("ปฏิเสธสายแล้ว")
-        worker.execute {
+        controlExecutor.execute {
             NativeTalkBridge.nativeRejectIncoming(handle, "declined")
         }
     }
@@ -1949,7 +2135,7 @@ class MainActivity : AppCompatActivity() {
         if (handle == 0L) return
 
         chatInput.setText("")
-        worker.execute {
+        controlExecutor.execute {
             val res = NativeTalkBridge.parseObjectEnvelope(
                 NativeTalkBridge.nativeSendChat(handle, msg)
             )
@@ -1987,6 +2173,8 @@ class MainActivity : AppCompatActivity() {
                     showIncomingOverlay(caller, fp)
                 }
                 "Connected" -> {
+                    stopRingtoneAndRingback()
+                    if (hangupRequested) continue
                     val rawPeerName = ev.optString("peerName", "คู่สาย")
                     val peerName = resolveCallerDisplayName(
                         rawPeerName,
@@ -2061,27 +2249,30 @@ class MainActivity : AppCompatActivity() {
     private fun updateCallStatusBadge() {
         val rttPart = currentRttMs?.let { "${it.roundToInt()}ms" } ?: "--ms"
         val routeLabel = if (currentRoute == "IDLE") "DIRECT" else currentRoute
-        callStatusBadge.text = "🔒 PQ · $routeLabel · $rttPart · E$currentEpoch"
+        callStatusBadge.text = "🔒 PQ · $routeLabel · $rttPart"
+        callEpochSubText.text = "Epoch $currentEpoch · X25519 + ML-KEM-768"
     }
 
     private fun syncCallControlsUi() {
         val muted = TalkEngineManager.isMuted
-        muteButton.text = if (muted) "เปิดไมค์" else "ปิดไมค์"
-        muteButton.background = cardDrawable(
+        muteButton.text = if (muted) "🔇" else "🎤"
+        muteButton.background = circleButtonDrawable(
             if (muted) COL_AMBER else COL_SURFACE_ALT,
             if (muted) COL_AMBER else COL_BORDER,
-            14,
         )
         muteButton.setTextColor(if (muted) COL_BG else COL_TEXT)
+        muteLabelText.text = if (muted) "ปิดไมค์อยู่" else "ปิดไมค์"
+        muteLabelText.setTextColor(if (muted) COL_AMBER else COL_SUBTEXT)
 
         val spk = TalkEngineManager.isSpeakerphoneOn()
-        speakerButton.text = if (spk) "ปิดลำโพง" else "ลำโพง"
-        speakerButton.background = cardDrawable(
+        speakerButton.text = "🔊"
+        speakerButton.background = circleButtonDrawable(
             if (spk) COL_ACCENT else COL_SURFACE_ALT,
             if (spk) COL_ACCENT else COL_BORDER,
-            14,
         )
         speakerButton.setTextColor(if (spk) COL_BG else COL_TEXT)
+        speakerLabelText.text = if (spk) "ลำโพงเปิด" else "ลำโพง"
+        speakerLabelText.setTextColor(if (spk) COL_ACCENT else COL_SUBTEXT)
 
         updateChatToggleButton()
     }

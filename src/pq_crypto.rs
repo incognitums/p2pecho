@@ -985,7 +985,8 @@ pub struct SessionCipher {
     tx_direction: u8,
     rx_direction: u8,
     epoch: u32,
-    tx_seq: u64,
+    tx_stream_seq: u64,
+    tx_datagram_seq: u64,
     rx_stream_seq: u64,
     replay_window: ReplayWindow,
 }
@@ -996,7 +997,8 @@ impl fmt::Debug for SessionCipher {
             .field("epoch", &self.epoch)
             .field("tx_direction", &self.tx_direction)
             .field("rx_direction", &self.rx_direction)
-            .field("tx_seq", &self.tx_seq)
+            .field("tx_stream_seq", &self.tx_stream_seq)
+            .field("tx_datagram_seq", &self.tx_datagram_seq)
             .field("rx_stream_seq", &self.rx_stream_seq)
             .field("keys", &"[REDACTED]")
             .finish()
@@ -1028,7 +1030,8 @@ impl SessionCipher {
             tx_direction,
             rx_direction,
             epoch,
-            tx_seq: 0,
+            tx_stream_seq: 0,
+            tx_datagram_seq: 0,
             rx_stream_seq: 0,
             replay_window: ReplayWindow::new(epoch),
         })
@@ -1039,9 +1042,14 @@ impl SessionCipher {
         self.epoch
     }
 
-    /// Returns the next outbound packet sequence number.
+    /// Returns the next outbound control-stream sequence number.
     pub fn tx_seq(&self) -> u64 {
-        self.tx_seq
+        self.tx_stream_seq
+    }
+
+    /// Returns the next outbound voice-datagram sequence number.
+    pub fn tx_datagram_seq(&self) -> u64 {
+        self.tx_datagram_seq
     }
 
     /// Builds a deterministic 96-bit (`12B`) nonce: `[direction: 1B][epoch_be: 3B][seq_be: 8B]`.
@@ -1058,14 +1066,26 @@ impl SessionCipher {
         Ok(nonce)
     }
 
-    fn next_tx_nonce(&mut self) -> Result<(u32, u64, [u8; 12]), CryptoError> {
-        if self.tx_seq == u64::MAX {
+    fn next_tx_stream_nonce(&mut self) -> Result<(u32, u64, [u8; 12]), CryptoError> {
+        if self.tx_stream_seq == u64::MAX {
             return Err(CryptoError::SequenceOverflow);
         }
-        let seq = self.tx_seq;
+        let seq = self.tx_stream_seq;
         let epoch = self.epoch;
         let nonce = Self::build_nonce(self.tx_direction, epoch, seq)?;
-        self.tx_seq += 1;
+        self.tx_stream_seq += 1;
+        Ok((epoch, seq, nonce))
+    }
+
+    fn next_tx_datagram_nonce(&mut self) -> Result<(u32, u64, [u8; 12]), CryptoError> {
+        if self.tx_datagram_seq == u64::MAX {
+            return Err(CryptoError::SequenceOverflow);
+        }
+        let seq = self.tx_datagram_seq;
+        let epoch = self.epoch;
+        // Separate domain bit (0x80) ensures datagram nonces never collide with stream nonces.
+        let nonce = Self::build_nonce(self.tx_direction | 0x80, epoch, seq)?;
+        self.tx_datagram_seq += 1;
         Ok((epoch, seq, nonce))
     }
 
@@ -1076,7 +1096,7 @@ impl SessionCipher {
         frame_type_byte: u8,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let (epoch, seq, nonce_bytes) = self.next_tx_nonce()?;
+        let (epoch, seq, nonce_bytes) = self.next_tx_stream_nonce()?;
         let ep = epoch.to_be_bytes();
         let sq = seq.to_be_bytes();
 
@@ -1162,7 +1182,7 @@ impl SessionCipher {
     /// `[magic: 1B = 0x54][epoch: 3B BE][seq: 8B BE][ciphertext + 16B tag]`
     /// with 12-byte header (`magic || epoch || seq`) as AEAD AAD.
     pub fn encrypt_voice_datagram(&mut self, opus_frame: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let (epoch, seq, nonce_bytes) = self.next_tx_nonce()?;
+        let (epoch, seq, nonce_bytes) = self.next_tx_datagram_nonce()?;
         let ep = epoch.to_be_bytes();
         let sq = seq.to_be_bytes();
 
@@ -1211,7 +1231,7 @@ impl SessionCipher {
         self.replay_window.check(epoch, seq)?;
 
         let header = &datagram[..VOICE_DATAGRAM_HEADER_LEN];
-        let nonce_bytes = Self::build_nonce(self.rx_direction, epoch, seq)?;
+        let nonce_bytes = Self::build_nonce(self.rx_direction | 0x80, epoch, seq)?;
         let nonce = Nonce::try_from(nonce_bytes.as_slice())
             .map_err(|_| CryptoError::DecryptionFailed)?;
 
@@ -1440,7 +1460,8 @@ impl SessionCipher {
         self.tx_cipher = Aes256Gcm::new(&tx_k);
         self.rx_cipher = Aes256Gcm::new(&rx_k);
         self.epoch = new_epoch;
-        self.tx_seq = 0;
+        self.tx_stream_seq = 0;
+        self.tx_datagram_seq = 0;
         self.rx_stream_seq = 0;
         self.replay_window.reset_epoch(new_epoch);
         Ok(())
