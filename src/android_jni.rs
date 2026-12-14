@@ -1,0 +1,454 @@
+//! Thin panic-safe Android JNI bridge for `com.incognitums.p2ptalk.NativeTalkBridge`.
+
+use crate::engine::TalkEngine;
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_TRUE};
+use jni::JNIEnv;
+use serde::Serialize;
+use serde_json::Value;
+use std::ffi::c_void;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+
+static ANDROID_APP_CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
+static ANDROID_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Serialize)]
+struct JniOkEnvelope<T: Serialize> {
+    ok: bool,
+    data: T,
+}
+
+#[derive(Serialize)]
+struct JniErrEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+fn json_ok<T: Serialize>(data: T) -> String {
+    serde_json::to_string(&JniOkEnvelope { ok: true, data })
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"json serialization failed"}"#.to_string())
+}
+
+fn json_ok_raw(raw_json: &str) -> String {
+    match serde_json::from_str::<Value>(raw_json) {
+        Ok(val) => json_ok(val),
+        Err(_) => json_ok(raw_json),
+    }
+}
+
+fn json_err(err: &str) -> String {
+    serde_json::to_string(&JniErrEnvelope {
+        ok: false,
+        error: err,
+    })
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"internal error"}"#.to_string())
+}
+
+fn make_jstring(env: &mut JNIEnv<'_>, text: &str) -> jstring {
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn read_jstring_opt(env: &mut JNIEnv<'_>, input: &JString<'_>) -> Result<Option<String>, String> {
+    if input.is_null() {
+        return Ok(None);
+    }
+    let java_str = env
+        .get_string(input)
+        .map_err(|e| format!("JNI get_string failed: {}", e))?;
+    let s: String = java_str.into();
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s))
+    }
+}
+
+fn read_jstring_req(
+    env: &mut JNIEnv<'_>,
+    input: &JString<'_>,
+    field: &str,
+) -> Result<String, String> {
+    if input.is_null() {
+        return Err(format!("{} must not be null", field));
+    }
+    let java_str = env
+        .get_string(input)
+        .map_err(|e| format!("JNI get_string({}) failed: {}", field, e))?;
+    Ok(java_str.into())
+}
+
+unsafe fn engine_ref<'a>(handle: jlong) -> Result<&'a TalkEngine, String> {
+    if handle == 0 {
+        return Err("null TalkEngine handle".to_string());
+    }
+    Ok(&*(handle as *const TalkEngine))
+}
+
+fn guard_string_call<F>(env: &mut JNIEnv<'_>, f: F) -> jstring
+where
+    F: FnOnce(&mut JNIEnv<'_>) -> Result<String, String>,
+{
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| match f(env) {
+        Ok(payload) => payload,
+        Err(err) => json_err(&err),
+    }));
+    match outcome {
+        Ok(text) => make_jstring(env, &text),
+        Err(_) => make_jstring(env, &json_err("rust panic caught at JNI boundary")),
+    }
+}
+
+/// Initializes `ndk-context` once with the Android `Application` context and retains a `GlobalRef`.
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeInitAndroidContext(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    app_context: JObject<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        if app_context.is_null() {
+            return Err("appContext must not be null".to_string());
+        }
+        let _init_guard = ANDROID_INIT_LOCK
+            .lock()
+            .map_err(|_| "android context init lock poisoned".to_string())?;
+
+        if ANDROID_APP_CONTEXT.get().is_none() {
+            let vm = env
+                .get_java_vm()
+                .map_err(|e| format!("get_java_vm failed: {}", e))?;
+            let global_ctx = env
+                .new_global_ref(&app_context)
+                .map_err(|e| format!("new_global_ref failed: {}", e))?;
+            let vm_ptr = vm.get_java_vm_pointer() as *mut c_void;
+            let ctx_ptr = global_ctx.as_obj().as_raw() as *mut c_void;
+            let _ = ANDROID_APP_CONTEXT.set(global_ctx);
+            unsafe {
+                ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
+            }
+        }
+
+        Ok(json_ok(serde_json::json!({ "initialized": true })))
+    })
+}
+
+/// Creates a native `TalkEngine` instance rooted at `stateDir` and returns an opaque `jlong` handle (`0` on error).
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeCreateEngine(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    state_dir: JString<'_>,
+) -> jlong {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let dir_str = match read_jstring_req(&mut env, &state_dir, "stateDir") {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        match TalkEngine::new(PathBuf::from(dir_str)) {
+            Ok(engine) => Box::into_raw(Box::new(engine)) as jlong,
+            Err(_) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Destroys a native `TalkEngine` instance created by `nativeCreateEngine`.
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeDestroyEngine(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if handle != 0 {
+            unsafe {
+                drop(Box::from_raw(handle as *mut TalkEngine));
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeInitIdentity(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    display_name: JString<'_>,
+    passphrase: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let name = read_jstring_req(env, &display_name, "displayName")?;
+        let pw = read_jstring_opt(env, &passphrase)?;
+        let raw = engine.init_identity(&name, pw.as_deref())?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeUnlockIdentity(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    passphrase: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let pw = read_jstring_opt(env, &passphrase)?;
+        let raw = engine.unlock_identity(pw.as_deref())?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeWhoamiJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let raw = engine.whoami_json()?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePairAdd(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    talk1_code: JString<'_>,
+    alias_override: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let code = read_jstring_req(env, &talk1_code, "talk1Code")?;
+        let alias = read_jstring_opt(env, &alias_override)?;
+        let raw = engine.pair_add(&code, alias.as_deref())?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeListContactsJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let raw = engine.list_contacts_json()?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeRemoveContact(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    name_or_fp: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let query = read_jstring_req(env, &name_or_fp, "nameOrFp")?;
+        let removed = engine.remove_contact(&query)?;
+        Ok(json_ok(serde_json::json!({ "removed": removed })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeStartListen(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        engine.start_listen()?;
+        Ok(json_ok(serde_json::json!({ "listening": true })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeStopListen(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        engine.stop_listen();
+        Ok(json_ok(serde_json::json!({ "listening": false })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeDialContact(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    contact_name: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let name = read_jstring_req(env, &contact_name, "contactName")?;
+        engine.dial_contact(&name)?;
+        Ok(json_ok(serde_json::json!({ "connected": true })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeAcceptIncoming(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        engine.accept_incoming()?;
+        Ok(json_ok(serde_json::json!({ "accepted": true })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeRejectIncoming(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    reason: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let why = read_jstring_opt(env, &reason)?.unwrap_or_else(|| "declined".to_string());
+        engine.reject_incoming(&why)?;
+        Ok(json_ok(serde_json::json!({ "rejected": true })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendChat(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    text: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let msg = read_jstring_req(env, &text, "text")?;
+        engine.send_chat(&msg)?;
+        Ok(json_ok(serde_json::json!({ "sent": true })))
+    })
+}
+
+/// Sends one encoded 20 ms voice frame. Returns `0` on success, `< 0` on error.
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendVoiceFrame(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    frame: JByteArray<'_>,
+) -> jint {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let engine = match unsafe { engine_ref(handle) } {
+            Ok(e) => e,
+            Err(_) => return -1,
+        };
+        if frame.is_null() {
+            return -2;
+        }
+        let bytes = match env.convert_byte_array(&frame) {
+            Ok(b) => b,
+            Err(_) => return -2,
+        };
+        match engine.send_voice_frame(&bytes) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+/// Pops the next sequence-ordered voice frame from `JitterBuffer`, or returns `null` if buffering.
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePopVoiceFrame(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jbyteArray {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let engine = match unsafe { engine_ref(handle) } {
+            Ok(e) => e,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Some(frame) = engine.pop_voice_frame() else {
+            return ptr::null_mut();
+        };
+        match env.byte_array_from_slice(&frame) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeTriggerRekey(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let epoch = engine.trigger_rekey()?;
+        Ok(json_ok(serde_json::json!({ "epoch": epoch })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSetMuted(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    muted: jboolean,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let is_muted = muted == JNI_TRUE;
+        engine.set_muted(is_muted)?;
+        Ok(json_ok(serde_json::json!({ "muted": is_muted })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeHangup(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        engine.hangup()?;
+        Ok(json_ok(serde_json::json!({ "hungUp": true })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePollEventsJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let raw = engine.poll_events_json();
+        Ok(json_ok_raw(&raw))
+    })
+}

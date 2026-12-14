@@ -121,6 +121,7 @@ impl AsyncWrite for QuicBiStream {
 }
 
 /// Local `iroh::Endpoint` wrapper configured for ALPN `p2ptalk/1` and QUIC datagrams.
+#[derive(Clone)]
 pub struct TalkEndpoint {
     endpoint: Endpoint,
 }

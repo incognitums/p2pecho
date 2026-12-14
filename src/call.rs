@@ -242,11 +242,152 @@ impl SessionInner {
 /// Active, post-handshake 1:1 encrypted call & chat session over `iroh` QUIC.
 pub struct CallSession {
     inner: Arc<SessionInner>,
-    events_rx: mpsc::UnboundedReceiver<CallEvent>,
+    events_rx: Mutex<mpsc::UnboundedReceiver<CallEvent>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// Authenticated incoming call awaiting local `accept` or `reject` decision.
+pub struct PreparedIncomingCall {
+    conn: TalkConnection,
+    ctrl: QuicBiStream,
+    cipher: SessionCipher,
+    our_identity: IdentityKeypair,
+    peer_pk: IdentityPublicKey,
+    peer_fingerprint: [u8; 32],
+    caller_name: String,
+}
+
+impl PreparedIncomingCall {
+    /// Returns the caller's display name / contact alias.
+    pub fn caller_name(&self) -> &str {
+        &self.caller_name
+    }
+
+    /// Returns the caller's 32-byte hybrid identity fingerprint.
+    pub fn peer_fingerprint(&self) -> [u8; 32] {
+        self.peer_fingerprint
+    }
+
+    /// Returns the caller's hex-encoded hybrid identity fingerprint.
+    pub fn peer_fingerprint_hex(&self) -> String {
+        hex::encode(self.peer_fingerprint)
+    }
+
+    /// Accepts the incoming call, transmits encrypted `CallControl::Accept`, and activates the session.
+    pub async fn accept(self, config: CallConfig) -> Result<CallSession, CallError> {
+        let Self {
+            conn,
+            mut ctrl,
+            mut cipher,
+            our_identity,
+            peer_pk,
+            caller_name,
+            ..
+        } = self;
+        let acc = CallControl::Accept.encode()?;
+        let acc_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &acc)?;
+        write_frame(&mut ctrl, FrameType::CallCtrl, &acc_ct).await?;
+
+        Ok(CallSession::spawn_active(
+            conn,
+            ctrl,
+            cipher,
+            our_identity,
+            peer_pk,
+            caller_name,
+            config,
+        ))
+    }
+
+    /// Rejects the incoming call and transmits encrypted `CallControl::Reject`.
+    pub async fn reject(self, reason: &str) -> Result<(), CallError> {
+        let Self {
+            mut ctrl,
+            mut cipher,
+            ..
+        } = self;
+        let rej = CallControl::Reject {
+            reason: reason.to_string(),
+        }
+        .encode()?;
+        let rej_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &rej)?;
+        let _ = write_frame(&mut ctrl, FrameType::CallCtrl, &rej_ct).await;
+        let _ = ctrl.send.finish();
+        Ok(())
+    }
+}
+
 impl CallSession {
+    /// Accepts one incoming QUIC connection, authenticates the caller via PQ-Hybrid handshake
+    /// against `contacts`, decrypts `CallControl::Ring`, and returns a [`PreparedIncomingCall`]
+    /// ready to be accepted or rejected asynchronously.
+    pub async fn prepare_incoming(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contacts: &ContactStore,
+    ) -> Result<PreparedIncomingCall, CallError> {
+        let conn = endpoint.accept().await?;
+        let mut ctrl = conn.accept_control_stream().await?;
+
+        let init_frame = read_frame(&mut ctrl).await?;
+        if init_frame.frame_type != FrameType::HsInit {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsInit,
+                got: init_frame.frame_type,
+            }));
+        }
+        let init_msg = HsInitMessage::decode(&init_frame.payload)?;
+        let peer_pk = init_msg.identity_pk.clone();
+        let peer_fp = peer_pk.fingerprint();
+
+        let contact = contacts
+            .get_by_fingerprint(&peer_fp)?
+            .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
+
+        let responder = PqHandshakeResponder::new(
+            local_identity.identity_keypair(),
+            peer_fp,
+            *local_identity.pairing_psk,
+        );
+        let (resp_msg, mut cipher) = responder.respond(&init_msg)?;
+        write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
+
+        let ring_frame = read_frame(&mut ctrl).await?;
+        if ring_frame.frame_type != FrameType::CallCtrl {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::CallCtrl,
+                got: ring_frame.frame_type,
+            }));
+        }
+        let ring_pt =
+            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_frame.payload)?;
+        let caller_name = match CallControl::decode(&ring_pt)? {
+            CallControl::Ring { caller_name } => caller_name,
+            other => {
+                return Err(CallError::Protocol(format!(
+                    "expected RING, got {:?}",
+                    other
+                )))
+            }
+        };
+
+        let display_peer = if caller_name.trim().is_empty() {
+            contact.name.clone()
+        } else {
+            caller_name
+        };
+
+        Ok(PreparedIncomingCall {
+            conn,
+            ctrl,
+            cipher,
+            our_identity: local_identity.identity_keypair(),
+            peer_pk,
+            peer_fingerprint: peer_fp,
+            caller_name: display_peer,
+        })
+    }
+
     /// Dials `contact` over `endpoint`, completes PQ-Hybrid handshake, sends `RING`,
     /// awaits `ACCEPT`, and starts the concurrent control + voice session tasks.
     pub async fn dial(
@@ -750,7 +891,7 @@ impl CallSession {
 
         Self {
             inner,
-            events_rx,
+            events_rx: Mutex::new(events_rx),
             tasks,
         }
     }
@@ -875,7 +1016,12 @@ impl CallSession {
 
     /// Awaits the next asynchronous [`CallEvent`] from the session.
     pub async fn next_event(&mut self) -> Option<CallEvent> {
-        self.events_rx.recv().await
+        self.recv_event().await
+    }
+
+    /// Awaits the next asynchronous [`CallEvent`] using shared `&self` access.
+    pub async fn recv_event(&self) -> Option<CallEvent> {
+        self.events_rx.lock().await.recv().await
     }
 }
 

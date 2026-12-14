@@ -11,10 +11,15 @@ categories = ["cryptography", "network-programming"]
 [lib]
 name = "p2ptalk"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "p2ptalk"
 path = "src/main.rs"
+
+[features]
+default = []
+android-jni = ["dep:jni", "dep:ndk-context"]
 
 [dependencies]
 aes-gcm = "0.11"
@@ -25,8 +30,10 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
 hkdf = "0.13"
 iroh = "1"
+jni = { version = "0.21", optional = true }
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+ndk-context = { version = "0.1", optional = true }
 qrcode = { version = "0.14", default-features = false }
 scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }

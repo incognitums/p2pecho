@@ -10,7 +10,10 @@
 //! - [`transport`]: Native `iroh` QUIC endpoint and connection wrapper supporting ALPN
 //!   `p2ptalk/1`, bidirectional control streams, and RFC 9221 unreliable voice datagrams.
 
+#[cfg(feature = "android-jni")]
+pub mod android_jni;
 pub mod call;
+pub mod engine;
 pub mod jitter;
 pub mod pairing;
 pub mod pq_crypto;
@@ -20,8 +23,9 @@ pub mod wire;
 
 pub use call::{
     run_interactive_cli_session, CallConfig, CallControl, CallError, CallEvent, CallSession,
-    ChatEnvelope, DEFAULT_REKEY_INTERVAL,
+    ChatEnvelope, PreparedIncomingCall, DEFAULT_REKEY_INTERVAL,
 };
+pub use engine::{EngineEvent, TalkEngine};
 pub use jitter::{
     CodecError, JitterBuffer, JitterPop, JitterStats, PassthroughCodec, VoiceCodec,
     DEFAULT_FRAME_SAMPLES, DEFAULT_MAX_CAPACITY, DEFAULT_SAMPLE_RATE_HZ,
