@@ -17,6 +17,12 @@ node_modules/
 *.p2ptalk-backup
 *.key
 *.pem
+*.jks
+*.keystore
+*.p12
+keystore.properties
+android/keystore.properties
+android/local.properties
 
 # Logs & OS metadata
 *.log

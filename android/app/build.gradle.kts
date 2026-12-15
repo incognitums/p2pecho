@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -36,6 +39,46 @@ android {
         }
     }
 
+    signingConfigs {
+        val keystoreProps = Properties()
+        val propsFile = rootProject.file("keystore.properties")
+        if (propsFile.isFile) {
+            propsFile.inputStream().use { keystoreProps.load(it) }
+        }
+
+        val rawStoreFile = System.getenv("P2PECHO_KEYSTORE_PATH")
+            ?.takeIf { it.isNotBlank() }
+            ?: keystoreProps.getProperty("storeFile")?.trim()?.takeIf { it.isNotBlank() }
+        val rawStorePassword = System.getenv("P2PECHO_KEYSTORE_PASSWORD")
+            ?.takeIf { it.isNotBlank() }
+            ?: keystoreProps.getProperty("storePassword")?.trim()?.takeIf { it.isNotBlank() }
+        val rawKeyAlias = System.getenv("P2PECHO_KEY_ALIAS")
+            ?.takeIf { it.isNotBlank() }
+            ?: keystoreProps.getProperty("keyAlias")?.trim()?.takeIf { it.isNotBlank() }
+        val rawKeyPassword = System.getenv("P2PECHO_KEY_PASSWORD")
+            ?.takeIf { it.isNotBlank() }
+            ?: keystoreProps.getProperty("keyPassword")?.trim()?.takeIf { it.isNotBlank() }
+
+        val resolvedKeystoreFile = rawStoreFile?.let { path ->
+            val candidate = File(path)
+            if (candidate.isAbsolute) candidate else rootProject.file(path)
+        }?.takeIf { it.isFile }
+
+        if (
+            resolvedKeystoreFile != null &&
+            rawStorePassword != null &&
+            rawKeyAlias != null &&
+            rawKeyPassword != null
+        ) {
+            create("release") {
+                storeFile = resolvedKeystoreFile
+                storePassword = rawStorePassword
+                keyAlias = rawKeyAlias
+                keyPassword = rawKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -44,7 +87,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
