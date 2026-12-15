@@ -779,6 +779,14 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(2), dp(4), dp(12))
         }
+        val brandLogoView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_brand_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "p2pecho logo"
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                rightMargin = dp(10)
+            }
+        }
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -806,6 +814,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(7), dp(12), dp(7))
             setOnClickListener { toggleListenState() }
         }
+        headerRow.addView(brandLogoView)
         headerRow.addView(titleCol)
         headerRow.addView(listenStatusBadge)
         mainHomeLayout.addView(headerRow)
@@ -3572,18 +3581,26 @@ class MainActivity : AppCompatActivity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     val hasText = !s.isNullOrBlank()
-                    isComposerToolsExpanded = !hasText
+                    if (hasText) {
+                        isComposerToolsExpanded = false
+                    } else if (!hasFocus()) {
+                        isComposerToolsExpanded = true
+                    }
                     updateDirectChatComposerState()
                 }
             })
             setOnClickListener {
                 if (isEmojiPickerOpen) setEmojiPickerVisible(false)
                 if (isAttachTrayOpen) setAttachTrayVisible(false)
+                isComposerToolsExpanded = false
+                updateDirectChatComposerState()
             }
             setOnFocusChangeListener { _, hasFocus ->
                 if (hasFocus) {
                     if (isEmojiPickerOpen) setEmojiPickerVisible(false)
                     if (isAttachTrayOpen) setAttachTrayVisible(false)
+                    isComposerToolsExpanded = false
+                    updateDirectChatComposerState()
                 }
             }
         }
@@ -3780,7 +3797,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
         directChatAttachTray.addView(
-            buildTrayActionTile("🎙️\nข้อความเสียง", isLast = true) {
+            buildTrayActionTile("🎙️\nอัดเสียง", isLast = true) {
                 setAttachTrayVisible(false)
                 startVoiceNoteRecording()
             }
@@ -3801,6 +3818,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
+            gravity = Gravity.CENTER
             background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 12)
             setPadding(dp(6), dp(12), dp(6), dp(12))
             minWidth = 0
@@ -3809,7 +3827,7 @@ class MainActivity : AppCompatActivity() {
             minimumHeight = 0
             layoutParams = LinearLayout.LayoutParams(
                 0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 1f,
             ).apply {
                 if (!isLast) rightMargin = dp(8)
