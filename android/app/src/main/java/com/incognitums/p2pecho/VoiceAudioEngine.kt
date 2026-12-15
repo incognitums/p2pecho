@@ -19,6 +19,15 @@ import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class AudioRouteOption(
+    val id: Int,
+    val type: Int,
+    val label: String,
+    val shortLabel: String,
+    val icon: String,
+    val isSelected: Boolean,
+)
+
 /**
  * Real-time 20 ms full-duplex voice pipeline (`16 kHz`, mono, `PCM16` = `320 samples` / `640 bytes`)
  * bridging Android `AudioRecord` / `AudioTrack` directly to `NativeTalkBridge`.
@@ -37,6 +46,34 @@ class VoiceAudioEngine(context: Context) {
                 type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+
+        private fun describeOutputDevice(device: AudioDeviceInfo): Triple<String, String, String> {
+            val rawName = device.productName?.toString()?.trim().orEmpty()
+            return when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && device.type == AudioDeviceInfo.TYPE_BLE_HEADSET -> {
+                    val base = rawName.ifBlank { "Bluetooth BLE" }
+                    Triple("🎧", "$base (BLE)", base.take(10))
+                }
+                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
+                    val base = rawName.ifBlank { "Bluetooth" }
+                    Triple("🎧", "$base (Bluetooth)", base.take(10))
+                }
+                device.type == AudioDeviceInfo.TYPE_USB_HEADSET -> {
+                    val base = rawName.ifBlank { "หูฟัง USB" }
+                    Triple("🎧", "$base (USB)", "หูฟัง USB")
+                }
+                device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> {
+                    Triple("🎧", "หูฟังมีสาย", "หูฟังสาย")
+                }
+                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> {
+                    Triple("🔊", "ลำโพงเครื่อง", "ลำโพงเปิด")
+                }
+                else -> {
+                    Triple("📱", "หูแนบโทรศัพท์", "หูแนบ")
+                }
+            }
         }
 
         /**
@@ -116,14 +153,33 @@ class VoiceAudioEngine(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var deviceCallback: AudioDeviceCallback? = null
 
+    @Volatile
+    private var selectedDeviceId: Int? = null
+
+    @Volatile
+    private var activeRouteType: Int = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+
+    @Volatile
+    private var activeRouteShortLabel: String = "ลำโพง"
+
+    @Volatile
+    private var activeRouteIcon: String = "🔊"
+
+    @Volatile
+    private var activeRecorder: AudioRecord? = null
+
+    @Volatile
+    var onAudioRouteChanged: (() -> Unit)? = null
+
     fun start(engineHandle: Long) {
         if (engineHandle == 0L) return
         if (!running.compareAndSet(false, true)) return
 
+        selectedDeviceId = null
         previousAudioMode = audioManager.mode
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            applySpeakerRoute(speakerOn.get())
+            applyCurrentRoute()
         } catch (_: Exception) {
         }
 
@@ -132,14 +188,21 @@ class VoiceAudioEngine(context: Context) {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
                     if (!running.get()) return
                     if (addedDevices.any { isHeadsetDeviceType(it.type) }) {
+                        selectedDeviceId = null
                         speakerOn.set(false)
-                        applySpeakerRoute(false)
+                        applyCurrentRoute()
+                        onAudioRouteChanged?.invoke()
                     }
                 }
 
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
                     if (!running.get()) return
-                    applySpeakerRoute(speakerOn.get())
+                    val selId = selectedDeviceId
+                    if (selId != null && removedDevices.any { it.id == selId }) {
+                        selectedDeviceId = null
+                    }
+                    applyCurrentRoute()
+                    onAudioRouteChanged?.invoke()
                 }
             }
             audioManager.registerAudioDeviceCallback(cb, mainHandler)
@@ -205,15 +268,217 @@ class VoiceAudioEngine(context: Context) {
 
     fun setSpeakerphone(enabled: Boolean) {
         speakerOn.set(enabled)
+        selectedDeviceId = null
         if (running.get()) {
-            applySpeakerRoute(enabled)
+            applyCurrentRoute()
         }
     }
 
     fun isSpeakerphoneOn(): Boolean = speakerOn.get()
 
-    private fun applySpeakerRoute(enabled: Boolean) {
-        applyPreferredCallRoute(audioManager, enabled)
+    fun getActiveRouteShortLabel(): String = activeRouteShortLabel
+
+    fun getActiveRouteIcon(): String = activeRouteIcon
+
+    fun listAvailableRoutes(): List<AudioRouteOption> {
+        val currentId = selectedDeviceId
+        val currentType = activeRouteType
+        val result = mutableListOf<AudioRouteOption>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val seenTypes = HashSet<Int>()
+            for (dev in audioManager.availableCommunicationDevices) {
+                if (dev.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
+                    dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                    isHeadsetDeviceType(dev.type)
+                ) {
+                    if (!isHeadsetDeviceType(dev.type) && !seenTypes.add(dev.type)) {
+                        continue
+                    }
+                    val (icon, label, shortLabel) = describeOutputDevice(dev)
+                    val selected = if (currentId != null) {
+                        dev.id == currentId
+                    } else {
+                        dev.type == currentType
+                    }
+                    result.add(
+                        AudioRouteOption(
+                            id = dev.id,
+                            type = dev.type,
+                            label = label,
+                            shortLabel = shortLabel,
+                            icon = icon,
+                            isSelected = selected,
+                        )
+                    )
+                }
+            }
+        }
+        if (result.isEmpty()) {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val bt = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            if (bt != null) {
+                val (icon, label, shortLabel) = describeOutputDevice(bt)
+                result.add(
+                    AudioRouteOption(
+                        id = bt.id,
+                        type = bt.type,
+                        label = label,
+                        shortLabel = shortLabel,
+                        icon = icon,
+                        isSelected = currentType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    )
+                )
+            }
+            val wired = outputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            }
+            if (wired != null) {
+                val (icon, label, shortLabel) = describeOutputDevice(wired)
+                result.add(
+                    AudioRouteOption(
+                        id = wired.id,
+                        type = wired.type,
+                        label = label,
+                        shortLabel = shortLabel,
+                        icon = icon,
+                        isSelected = currentType == wired.type,
+                    )
+                )
+            }
+            result.add(
+                AudioRouteOption(
+                    id = -1,
+                    type = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                    label = "หูแนบโทรศัพท์",
+                    shortLabel = "หูแนบ",
+                    icon = "📱",
+                    isSelected = !speakerOn.get() && bt == null && wired == null,
+                )
+            )
+            result.add(
+                AudioRouteOption(
+                    id = -2,
+                    type = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                    label = "ลำโพงเครื่อง",
+                    shortLabel = "ลำโพงเปิด",
+                    icon = "🔊",
+                    isSelected = speakerOn.get(),
+                )
+            )
+        }
+        return result
+    }
+
+    fun selectRoute(option: AudioRouteOption) {
+        selectedDeviceId = if (option.id > 0) option.id else null
+        speakerOn.set(option.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        activeRouteType = option.type
+        activeRouteLabelUpdate(option.icon, option.shortLabel)
+        if (running.get()) {
+            applyCurrentRoute()
+        }
+        onAudioRouteChanged?.invoke()
+    }
+
+    private fun activeRouteLabelUpdate(icon: String, shortLabel: String) {
+        activeRouteIcon = icon
+        activeRouteShortLabel = shortLabel
+    }
+
+    private fun findMatchingInputDevice(outputType: Int): AudioDeviceInfo? {
+        return try {
+            val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    outputType == AudioDeviceInfo.TYPE_BLE_HEADSET -> {
+                    inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                        ?: inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                }
+                outputType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
+                    inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                }
+                outputType == AudioDeviceInfo.TYPE_USB_HEADSET -> {
+                    inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                }
+                outputType == AudioDeviceInfo.TYPE_WIRED_HEADSET -> {
+                    inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                }
+                else -> {
+                    inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun applyPreferredInputDevice(recorder: AudioRecord?, outputType: Int) {
+        if (recorder == null) return
+        try {
+            val mic = findMatchingInputDevice(outputType)
+            val ok = recorder.setPreferredDevice(mic)
+            DebugLogStore.log(
+                "AUDIO",
+                "mic preferred -> ${mic?.type ?: -1} (${mic?.productName ?: "default"}) ok=$ok",
+            )
+        } catch (e: Exception) {
+            DebugLogStore.log("AUDIO", "mic preferred error: ${e.message}")
+        }
+    }
+
+    private fun applyCurrentRoute() {
+        val spk = speakerOn.get()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val available = audioManager.availableCommunicationDevices
+                val selId = selectedDeviceId
+                val chosen: AudioDeviceInfo? = if (selId != null) {
+                    available.firstOrNull { it.id == selId }
+                } else if (spk) {
+                    available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                } else {
+                    val priority = intArrayOf(
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                    )
+                    var picked: AudioDeviceInfo? = null
+                    for (t in priority) {
+                        picked = available.firstOrNull { it.type == t }
+                        if (picked != null) break
+                    }
+                    picked
+                }
+                if (chosen != null) {
+                    val ok = audioManager.setCommunicationDevice(chosen)
+                    activeRouteType = chosen.type
+                    val (icon, _, shortLbl) = describeOutputDevice(chosen)
+                    activeRouteLabelUpdate(icon, shortLbl)
+                    DebugLogStore.log("AUDIO", "route -> API31+ type=${chosen.type} name=${chosen.productName} ok=$ok")
+                    applyPreferredInputDevice(activeRecorder, chosen.type)
+                    return
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val legacyLabel = applyPreferredCallRoute(audioManager, spk)
+        val outType = when {
+            legacyLabel.contains("BT_SCO") -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            spk -> AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            else -> AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        }
+        activeRouteType = outType
+        when (outType) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> activeRouteLabelUpdate("🎧", "Bluetooth")
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> activeRouteLabelUpdate("🔊", "ลำโพงเปิด")
+            else -> activeRouteLabelUpdate("🔊", "ลำโพง")
+        }
+        applyPreferredInputDevice(activeRecorder, outType)
     }
 
     @SuppressLint("MissingPermission")
@@ -243,6 +508,9 @@ class VoiceAudioEngine(context: Context) {
                 return
             }
 
+            activeRecorder = recorder
+            applyPreferredInputDevice(recorder, activeRouteType)
+
             val sessionId = recorder.audioSessionId
             if (AcousticEchoCanceler.isAvailable()) {
                 aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
@@ -252,6 +520,10 @@ class VoiceAudioEngine(context: Context) {
             }
 
             recorder.startRecording()
+            DebugLogStore.log(
+                "AUDIO",
+                "capture started routedDevice=${recorder.routedDevice?.type ?: -1} (${recorder.routedDevice?.productName ?: "?"})",
+            )
             val frameBuf = ByteArray(FRAME_BYTES)
 
             while (running.get() && !Thread.currentThread().isInterrupted) {
@@ -266,6 +538,7 @@ class VoiceAudioEngine(context: Context) {
             }
         } catch (_: Exception) {
         } finally {
+            activeRecorder = null
             try {
                 aec?.release()
             } catch (_: Exception) {

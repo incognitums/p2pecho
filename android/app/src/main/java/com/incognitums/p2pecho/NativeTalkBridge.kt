@@ -632,6 +632,22 @@ object TalkEngineManager {
 
     fun isSpeakerphoneOn(): Boolean = audioEngine?.isSpeakerphoneOn() ?: false
 
+    fun listAudioRoutes(): List<AudioRouteOption> =
+        audioEngine?.listAvailableRoutes() ?: emptyList()
+
+    fun selectAudioRoute(option: AudioRouteOption) {
+        audioEngine?.selectRoute(option)
+    }
+
+    fun getActiveAudioRouteLabel(): Pair<String, String> {
+        val eng = audioEngine ?: return "🔊" to "ลำโพง"
+        return eng.getActiveRouteIcon() to eng.getActiveRouteShortLabel()
+    }
+
+    fun setOnAudioRouteChangedListener(cb: (() -> Unit)?) {
+        audioEngine?.onAudioRouteChanged = cb
+    }
+
     fun hangupActiveCall(context: Context) {
         val handle = engineHandle
         if (handle != 0L) {

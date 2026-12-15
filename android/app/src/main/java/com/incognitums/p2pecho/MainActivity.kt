@@ -551,6 +551,11 @@ class MainActivity : AppCompatActivity() {
                 hideCallOverlay("วางสายจากการแจ้งเตือนแล้ว")
             }
         }
+        TalkEngineManager.setOnAudioRouteChangedListener {
+            runOnUiThread {
+                syncCallControlsUi()
+            }
+        }
 
         initializeEngineAsync()
     }
@@ -615,6 +620,7 @@ class MainActivity : AppCompatActivity() {
         }
         callWaitingTone = null
         TalkEngineManager.onExternalHangupCallback = null
+        TalkEngineManager.setOnAudioRouteChangedListener(null)
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
         controlExecutor.shutdown()
@@ -2489,9 +2495,14 @@ class MainActivity : AppCompatActivity() {
         speakerButton = spkBtn
         speakerLabelText = spkLbl
         speakerButton.setOnClickListener {
-            val nextSpeaker = !TalkEngineManager.isSpeakerphoneOn()
-            TalkEngineManager.setSpeakerphone(nextSpeaker)
-            syncCallControlsUi()
+            val routes = TalkEngineManager.listAudioRoutes()
+            if (routes.size > 2) {
+                showAudioRoutePickerDialog(routes)
+            } else {
+                val nextSpeaker = !TalkEngineManager.isSpeakerphoneOn()
+                TalkEngineManager.setSpeakerphone(nextSpeaker)
+                syncCallControlsUi()
+            }
         }
 
         val (chatCol, chatBtn, chatLbl) = makeCircularCallAction("💬", "แชท")
@@ -3517,16 +3528,36 @@ class MainActivity : AppCompatActivity() {
         muteLabelText.setTextColor(if (muted) COL_AMBER else COL_SUBTEXT)
 
         val spk = TalkEngineManager.isSpeakerphoneOn()
-        speakerButton.text = "🔊"
+        val (routeIcon, routeLabel) = TalkEngineManager.getActiveAudioRouteLabel()
+        val isHeadsetActive = routeIcon == "🎧"
+        val highlight = spk || isHeadsetActive
+        speakerButton.text = routeIcon
         speakerButton.background = circleButtonDrawable(
-            if (spk) COL_ACCENT else COL_SURFACE_ALT,
-            if (spk) COL_ACCENT else COL_BORDER,
+            if (highlight) COL_ACCENT else COL_SURFACE_ALT,
+            if (highlight) COL_ACCENT else COL_BORDER,
         )
-        speakerButton.setTextColor(if (spk) COL_BG else COL_TEXT)
-        speakerLabelText.text = if (spk) "ลำโพงเปิด" else "ลำโพง"
-        speakerLabelText.setTextColor(if (spk) COL_ACCENT else COL_SUBTEXT)
+        speakerButton.setTextColor(if (highlight) COL_BG else COL_TEXT)
+        speakerLabelText.text = routeLabel
+        speakerLabelText.setTextColor(if (highlight) COL_ACCENT else COL_SUBTEXT)
 
         updateChatToggleButton()
+    }
+
+    private fun showAudioRoutePickerDialog(routes: List<AudioRouteOption>) {
+        val labels = routes.map { opt ->
+            val mark = if (opt.isSelected) " ✓" else ""
+            "${opt.icon} ${opt.label}$mark"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("เลือกอุปกรณ์เสียงและไมค์")
+            .setItems(labels) { _, which ->
+                val chosen = routes.getOrNull(which) ?: return@setItems
+                TalkEngineManager.selectAudioRoute(chosen)
+                syncCallControlsUi()
+                toast("สลับเสียง/ไมค์ไปที่ ${chosen.label}")
+            }
+            .setNegativeButton("ปิด", null)
+            .show()
     }
 
     private fun appendSystemMessage(text: String) {
