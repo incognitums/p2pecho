@@ -1,6 +1,6 @@
 # p2pecho — Specification (v1.0-beta)
 
-**Status:** Implemented & Released (`v0.1.0-beta`, baseline commit `f0c72d0`)  
+**Status:** Phase 2 Core Implemented on `main` (`v0.2.0-dev`; latest published release: `v0.1.0-beta`)  
 **Repository:** `https://github.com/incognitums/p2pecho`  
 **Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
 **License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
@@ -112,7 +112,7 @@ frame := [len: uint32 BE][type: uint8][payload]      MAX_FRAME_BYTES = 1 MiB
 |-----:|------|-----------|---------|
 | `0x01` | `HsInit` | I → R | `v`, ephemeral `X25519_pk`, `ML-KEM-768_ek`, `client_nonce`, hybrid identity cert + sig |
 | `0x02` | `HsResp` | R → I | `v`, ephemeral `X25519_pk`, `ML-KEM-768_ct`, `server_nonce`, hybrid identity cert + sig |
-| `0x03` | `CallCtrl` | I ↔ R | Encrypted `{kind: RING \| ACCEPT \| REJECT \| HANGUP \| MUTE}` |
+| `0x03` | `CallCtrl` | I ↔ R | Encrypted `{kind: RING \| ACCEPT \| REJECT \| HANGUP \| MUTE}` (with optional backward-compatible `codecs` / `codec` negotiation for `opus` and `pcm16`) |
 | `0x04` | `ChatMsg` | I ↔ R | Legacy in-call encrypted UTF-8 message/file_offer (retained for backward compatibility) |
 | `0x05` | `RekeyInit` | I ↔ R | Encrypted fresh ephemeral `X25519 + ML-KEM-768` rekey initiation |
 | `0x06` | `RekeyResp` | I ↔ R | Encrypted fresh ephemeral `X25519 + ML-KEM-768` rekey response |
@@ -135,7 +135,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 ## 5. Voice & Audio Pipeline
 
-- **Current Audio Frame Format (`v0.1.0-beta`):** `16 kHz` mono `PCM16` (`320 samples` = `640 bytes` per `20 ms` frame, raw passthrough over encrypted QUIC datagrams/stream). **Phase 2 target:** Opus `20 ms` codec compression (~`24–32 kbps`) to reduce cellular bandwidth ~10x.
+- **Current Audio Frame Format (`v0.2.0-dev`):** Pure-Rust **Opus `20 ms` VoIP** (`rusty-opus 1.2.1`, `16 kHz` mono, `24 kbps` target bitrate, in-band FEC + native Opus PLC, ARM NEON on `arm64-v8a`), reducing wire voice frames ~8–10x vs raw `640-byte` `PCM16`, with automatic backward-compatible `pcm16-passthrough` fallback for `v0.1.0-beta` peers.
 - **Jitter Buffer (`src/jitter.rs`):** Adaptive jitter buffer absorbing 4G/Wi-Fi packet jitter and out-of-order datagrams using `seq`.
 - **Android Audio Hardware (`VoiceAudioEngine.kt`):**
   - `AudioRecord` + `AudioTrack` in `AudioManager.MODE_IN_COMMUNICATION` with hardware `AcousticEchoCanceler` and `NoiseSuppressor` attached.
@@ -151,11 +151,13 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
   - `foregroundServiceType="dataSync|microphone"`, `stopWithTask="false"`, `START_STICKY`.
   - Runs in low-priority `dataSync` standby mode while listening (no mic active), upgrades to `microphone` mode during active calls, and downgrades back to standby on hangup.
   - Polls `TalkEngineManager.pollAndDispatchEvents()` every `200 ms`, monitors `ConnectivityManager.NetworkCallback` (triggering `nativeNetworkChange` + delayed outbox flush), and posts high-priority lock-screen incoming call notifications (`ACTION_SHOW_INCOMING` vs `ACTION_ACCEPT_INCOMING` separated to prevent stale auto-accept).
+  - **Boot & Package-Update Auto-Start (`BootReceiver.kt`, `ORDER-P`):** Listens for `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED`, guards cold-start standby via `hasExistingIdentity()`, `isAutoStartEnabled()`, and `isStandbyDesired()` (never creating a new identity unexpectedly), and exposes an Advanced settings toggle.
 - **UI & Media Features (`MainActivity.kt`, `ImageViewerActivity.kt`, `ScanQrActivity.kt`):**
   - **Unified 1:1 Direct Chat (`directChatOverlay`):** Single chat UI used both from contact cards and during active calls (with a live active-call return banner; legacy in-call `chatOverlayPane` was removed in `ORDER-O`). Includes LINE-style collapsible composer, emoji grid, inline image thumbnails (`LruCache` 8 MiB), inline audio/MP3 player, `.m4a` AAC voice notes, `FileProvider` sharing, and offline outbox retry.
   - **Full-Screen Image Viewer & Annotator (`ImageViewerActivity.kt`):** Pinch-zoom, draw/text annotation, save, and send-back directly in chat.
   - **Call Waiting (`ORDER-N`):** Detects concurrent incoming calls while in an active call (`CallWaiting` / `CallWaitingEnded` events), plays call-waiting tone, and displays Reject / Switch Call banner without dropping the active call.
-  - **Network Health & Debug Log:** 3-state live relay/network indicator (`🟢 พร้อมรับสาย` / `🟡 กำลังต่อ Relay...` / `🔴 ไม่มีเน็ต`) and opt-in privacy-safe 500-line `DebugLogStore` shareable as `.txt`.
+  - **Network Health, Codec Telemetry & Debug Log:** 3-state live relay/network indicator (`🟢 พร้อมรับสาย` / `🟡 กำลังต่อ Relay...` / `🔴 ไม่มีเน็ต`), live `OPUS` / `PCM16` codec display in the call status badge/notification telemetry, and opt-in privacy-safe 500-line `DebugLogStore` shareable as `.txt`.
+- **Release Signing & CI (`.github/workflows/ci-release.yml`, `ORDER-Q`):** `buildTypes.release` uses R8 minification/shrinking and reads `P2PECHO_KEYSTORE_*` env vars or gitignored `android/keystore.properties` (never falling back to debug signing). See `docs/RELEASE_SIGNING.md` and `scripts/gen-release-keystore.ps1`.
 
 ---
 
@@ -164,7 +166,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 ### Phase 0 — Rust PQ-Hybrid Crypto & QUIC Core — **DONE**
 - [x] `Cargo.toml` + `src/pq_crypto.rs`, `src/wire.rs`, `src/transport.rs`, `src/jitter.rs`, `src/pairing.rs`, `src/storage.rs`, `src/call.rs`, `src/engine.rs`, `src/chat_store.rs`, `src/android_jni.rs`.
 - [x] `X25519 + ML-KEM-768 + PSK`, `Ed25519 + ML-DSA-65`, `AES-256-GCM`, 128-packet anti-replay window, `zeroize`, `180s` auto-rekey + manual rekey.
-- [x] **29/29** Rust unit & integration tests passing (`call_session_test`, `direct_chat_test`, `engine_test`, `iroh_e2e_test`, `jitter_test`, `pairing_test`, `pq_crypto_test`).
+- [x] **32/32** Rust unit & integration tests passing (`call_session_test`, `direct_chat_test`, `engine_test`, `iroh_e2e_test`, `jitter_test`, `pairing_test`, `pq_crypto_test`).
 
 ### Phase 1 — Android `arm64-v8a` App (`v0.1.0-beta`) — **DONE**
 - [x] `ECHO1.` QR pairing (CameraX live scan + gallery decode) & local identity store.
@@ -173,10 +175,10 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] Dual-mode Foreground Service background standby + lock-screen wakeup + `NetworkCallback` recovery + live relay health badge.
 - [x] Public GPL-3.0-or-later repository & `v0.1.0-beta` GitHub Release.
 
-### Phase 2 — Hardening, Codec Optimization & Multi-Platform Roadmap — **NEXT**
-- [ ] **Release Keystore Signing & GitHub Actions CI:** Signed release APK builds (`SHA256SUMS.txt`) so updates preserve app data without debug-signature warnings.
-- [ ] **Opus 20 ms Voice Codec:** Replace raw `PCM16` passthrough with Opus (`24–32 kbps`) to cut bandwidth ~10x and improve stability on weak cellular links.
-- [ ] **Boot / Package-Update Auto-Start:** `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` broadcast receiver to resume standby listening automatically.
+### Phase 2 — Hardening, Codec Optimization & Multi-Platform Roadmap — **IN PROGRESS (Core Milestones Complete on `main`)**
+- [x] **Release Keystore Signing & GitHub Actions CI (`ORDER-Q`):** Env/properties release signing (unsigned fallback, zero debug-key fallback), R8 ProGuard rules, `scripts/gen-release-keystore.ps1`, `docs/RELEASE_SIGNING.md`, and `.github/workflows/ci-release.yml` (`SHA256SUMS.txt` + tagged releases).
+- [x] **Opus 20 ms Voice Codec (`ORDER-R`):** Pure-Rust `rusty-opus 1.2.1` (`24 kbps`, in-band FEC + native PLC) integrated into `CallSession`/`TalkEngine` with backward-compatible `RING`/`ACCEPT` negotiation for `v0.1.0-beta` peers.
+- [x] **Boot / Package-Update Auto-Start (`ORDER-P`):** `BootReceiver` (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`), cold-start identity/preference guards in `CallForegroundService`, and Advanced UI toggle.
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client, encrypted multi-party rooms, and `.p2pecho-backup` (`scrypt + AES-256-GCM`).
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 
