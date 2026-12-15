@@ -29,6 +29,8 @@ import android.media.MediaRecorder
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -181,6 +183,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pageContacts: ScrollView
     private lateinit var pageMe: ScrollView
     private lateinit var listenStatusBadge: TextView
+
+    // Live Network / Relay Health & Debug Log UI
+    private var netTransportLabel: String = "กำลังตรวจ..."
+    private var hasValidatedInternet: Boolean = true
+    private var relayConnected: Boolean = false
+    private var relayUrlText: String = ""
+    private var relayLastError: String = ""
+    private var lastLoggedNetSummary: String = ""
+    private lateinit var netHealthStatusText: TextView
+    private lateinit var debugLogToggleBtn: Button
+    private lateinit var debugLogShareBtn: Button
+    private lateinit var debugLogClearBtn: Button
 
     // Tab 0: รายชื่อ
     private lateinit var contactsCountLabel: TextView
@@ -458,6 +472,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val networkStatusPoller = object : Runnable {
+        override fun run() {
+            refreshNetworkHealthAsync(forceNotifyChange = false)
+            mainHandler.postDelayed(this, 4000L)
+        }
+    }
+
     private val callTimerRunnable = object : Runnable {
         override fun run() {
             if (!isCallTimerRunning) return
@@ -549,7 +570,10 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.notifyNetworkChangeAsync(worker)
         mainHandler.removeCallbacks(fallbackEventPoller)
         mainHandler.post(fallbackEventPoller)
+        mainHandler.removeCallbacks(networkStatusPoller)
+        mainHandler.post(networkStatusPoller)
         updateListenBadgeUi()
+        updateNetworkAndDebugUi()
         renderContactListFromCache()
         syncCallControlsUi()
 
@@ -570,6 +594,7 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.isActivityForeground = false
         TalkEngineManager.detachUiEventListener(uiEventListener)
         mainHandler.removeCallbacks(fallbackEventPoller)
+        mainHandler.removeCallbacks(networkStatusPoller)
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
         super.onPause()
@@ -682,7 +707,9 @@ class MainActivity : AppCompatActivity() {
                         currentIdentity = id
                         bindIdentityUi(id)
                         updateListenBadgeUi()
+                        updateNetworkAndDebugUi()
                         refreshContactsAsync()
+                        refreshNetworkHealthAsync(forceNotifyChange = false)
                         if (listenError != null) {
                             toast("เปิดรับสายอัตโนมัติไม่สำเร็จ: $listenError")
                         }
@@ -729,12 +756,14 @@ class MainActivity : AppCompatActivity() {
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         TalkEngineManager.isListening = nextEnable
+                        DebugLogStore.log("LISTEN", if (nextEnable) "started" else "stopped")
                         if (nextEnable) {
                             CallForegroundService.startStandby(applicationContext)
                         } else {
                             CallForegroundService.stopStandby(applicationContext)
                         }
                         updateListenBadgeUi()
+                        refreshNetworkHealthAsync(forceNotifyChange = nextEnable)
                         toast(if (nextEnable) "เปิดโหมดพร้อมรับสายแล้ว" else "ปิดรับสายชั่วคราว")
                     }
                     is NativeTalkBridge.JniResult.Err -> {
@@ -748,14 +777,160 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateListenBadgeUi() {
         if (TalkEngineManager.engineHandle == 0L) return
-        if (TalkEngineManager.isListening) {
-            listenStatusBadge.text = "● พร้อมรับสาย"
-            listenStatusBadge.setTextColor(COL_EMERALD)
-            listenStatusBadge.background = pillDrawable(COL_EMERALD_BG, COL_EMERALD)
-        } else {
+        if (!TalkEngineManager.isListening) {
             listenStatusBadge.text = "○ ปิดรับสาย"
             listenStatusBadge.setTextColor(COL_SUBTEXT)
             listenStatusBadge.background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            return
+        }
+        when {
+            !hasValidatedInternet -> {
+                listenStatusBadge.text = "○ ไม่มีเน็ต"
+                listenStatusBadge.setTextColor(COL_DANGER)
+                listenStatusBadge.background = pillDrawable(0xFF2D1219.toInt(), COL_DANGER)
+            }
+            relayConnected -> {
+                listenStatusBadge.text = "● พร้อมรับสาย"
+                listenStatusBadge.setTextColor(COL_EMERALD)
+                listenStatusBadge.background = pillDrawable(COL_EMERALD_BG, COL_EMERALD)
+            }
+            else -> {
+                listenStatusBadge.text = "● กำลังต่อ Relay..."
+                listenStatusBadge.setTextColor(COL_AMBER)
+                listenStatusBadge.background = pillDrawable(0xFF2B210B.toInt(), COL_AMBER)
+            }
+        }
+    }
+
+    private fun queryAndroidNetworkState(): Pair<Boolean, String> {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false to "ไม่พบตัวจัดการเน็ต"
+            val net = cm.activeNetwork ?: return false to "ไม่มีเน็ต"
+            val caps = cm.getNetworkCapabilities(net) ?: return false to "ไม่มีเน็ต"
+            val hasNet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "4G/5G"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "LAN"
+                else -> "อื่นๆ"
+            }
+            hasNet to (if (hasNet) transport else "ไม่มีเน็ต ($transport)")
+        } catch (_: Exception) {
+            true to "ไม่ทราบ"
+        }
+    }
+
+    private fun refreshNetworkHealthAsync(forceNotifyChange: Boolean = false) {
+        val (hasNet, transportLabel) = queryAndroidNetworkState()
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) {
+            hasValidatedInternet = hasNet
+            netTransportLabel = transportLabel
+            updateListenBadgeUi()
+            updateNetworkAndDebugUi()
+            return
+        }
+        controlExecutor.execute {
+            if (forceNotifyChange) {
+                try {
+                    NativeTalkBridge.nativeNetworkChange(handle)
+                    DebugLogStore.log("NET", "Manual network refresh triggered")
+                } catch (_: Exception) {
+                }
+            }
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeGetNetworkStatusJson(handle)
+            )
+            var rConnected = false
+            var rUrl = ""
+            var rErr = ""
+            if (parsed is NativeTalkBridge.JniResult.Ok) {
+                rConnected = parsed.data.optBoolean("relayConnected", false)
+                rUrl = parsed.data.optString("relayUrl", "")
+                rErr = parsed.data.optString("lastError", "")
+            }
+            runOnUiThread {
+                hasValidatedInternet = hasNet
+                netTransportLabel = transportLabel
+                relayConnected = rConnected
+                relayUrlText = rUrl
+                relayLastError = rErr
+
+                val summary = "net=$transportLabel valid=$hasNet relay=$rConnected url=$rUrl err=$rErr"
+                if (summary != lastLoggedNetSummary) {
+                    lastLoggedNetSummary = summary
+                    DebugLogStore.log("HEALTH", summary)
+                }
+                updateListenBadgeUi()
+                updateNetworkAndDebugUi()
+            }
+        }
+    }
+
+    private fun updateNetworkAndDebugUi() {
+        if (::netHealthStatusText.isInitialized) {
+            val relayLabel = when {
+                !hasValidatedInternet -> "ขาดการเชื่อมต่ออินเทอร์เน็ต"
+                relayConnected -> "เชื่อมต่อแล้ว (${relayUrlText.ifBlank { "Home Relay" }})"
+                relayLastError.isNotBlank() -> "ยังไม่ติด ($relayLastError)"
+                else -> "กำลังเชื่อมต่อ Relay..."
+            }
+            netHealthStatusText.text = "เครือข่าย: $netTransportLabel\nRelay: $relayLabel"
+            netHealthStatusText.setTextColor(
+                when {
+                    !hasValidatedInternet -> COL_DANGER
+                    relayConnected -> COL_EMERALD
+                    else -> COL_AMBER
+                }
+            )
+        }
+        if (::debugLogToggleBtn.isInitialized) {
+            val on = DebugLogStore.enabled
+            val count = DebugLogStore.lineCount()
+            debugLogToggleBtn.text = if (on) {
+                "🐞 Debug Log: เปิด ($count บรรทัด)"
+            } else {
+                "🐞 Debug Log: ปิด ($count บรรทัด)"
+            }
+            debugLogToggleBtn.setTextColor(if (on) COL_EMERALD else COL_SUBTEXT)
+            debugLogToggleBtn.background = if (on) {
+                pillDrawable(COL_EMERALD_BG, COL_EMERALD)
+            } else {
+                pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            }
+        }
+    }
+
+    private fun shareDebugLogFile() {
+        try {
+            val (hasNet, transportLabel) = queryAndroidNetworkState()
+            val header = buildString {
+                append("=== p2pecho Debug Report ===\n")
+                append("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})\n")
+                append("Listening: ${TalkEngineManager.isListening}, InCall: ${TalkEngineManager.inCall}\n")
+                append("Network: $transportLabel (validated=$hasNet)\n")
+                append("RelayConnected: $relayConnected, RelayUrl: $relayUrlText\n")
+                if (relayLastError.isNotBlank()) {
+                    append("RelayLastError: $relayLastError\n")
+                }
+                append("Identity: ${currentIdentity?.displayName ?: "-"} (${currentIdentity?.endpointId?.take(12) ?: "-"})\n")
+            }
+            val reportText = DebugLogStore.buildReport(header)
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val outFile = File(cacheDir, "p2pecho_debug_$stamp.txt")
+            outFile.writeText(reportText, Charsets.UTF_8)
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", outFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "p2pecho debug log ($stamp)")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "แชร์ Debug Log"))
+        } catch (e: Exception) {
+            toast("แชร์ Debug Log ไม่สำเร็จ: ${e.message}")
         }
     }
 
@@ -1832,6 +2007,113 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(clearReceivedFilesBtn)
 
+        // Network Health Status & Manual Refresh
+        advancedContentContainer.addView(
+            makeFieldLabel("สถานะเครือข่าย & Relay (Self-Check)").apply {
+                setPadding(0, dp(14), 0, dp(4))
+            }
+        )
+        netHealthStatusText = TextView(this).apply {
+            text = "เครือข่าย: กำลังตรวจ...\nRelay: กำลังตรวจ..."
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(COL_SUBTEXT)
+            background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 10)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+        advancedContentContainer.addView(netHealthStatusText)
+
+        val refreshNetBtn = makeActionButton(
+            "🔄 รีเฟรชเครือข่าย & ส่งคิว",
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                toast("กำลังรีเฟรชการเชื่อมต่อ...")
+                refreshNetworkHealthAsync(forceNotifyChange = true)
+            }
+        }
+        advancedContentContainer.addView(refreshNetBtn)
+
+        // Toggleable & Shareable Debug Log
+        advancedContentContainer.addView(
+            makeFieldLabel("บันทึกการเชื่อมต่อ (Debug Log)").apply {
+                setPadding(0, dp(14), 0, dp(4))
+            }
+        )
+        debugLogToggleBtn = makeActionButton(
+            "🐞 Debug Log: ปิด (0 บรรทัด)",
+            COL_SURFACE_ALT,
+            COL_SUBTEXT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+            setOnClickListener {
+                val nextOn = !DebugLogStore.enabled
+                DebugLogStore.setEnabled(applicationContext, nextOn)
+                updateNetworkAndDebugUi()
+                toast(if (nextOn) "เปิด Debug Log แล้ว" else "ปิด Debug Log แล้ว")
+            }
+        }
+        advancedContentContainer.addView(debugLogToggleBtn)
+
+        val debugActionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        debugLogShareBtn = makeActionButton(
+            "📤 แชร์ Log",
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            ).apply { rightMargin = dp(8) }
+            setOnClickListener { shareDebugLogFile() }
+        }
+        debugLogClearBtn = makeActionButton(
+            "🗑️ ล้าง Log",
+            COL_SURFACE_ALT,
+            COL_SUBTEXT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+            setOnClickListener {
+                DebugLogStore.clear()
+                updateNetworkAndDebugUi()
+                toast("ล้าง Debug Log แล้ว")
+            }
+        }
+        debugActionsRow.addView(debugLogShareBtn)
+        debugActionsRow.addView(debugLogClearBtn)
+        advancedContentContainer.addView(debugActionsRow)
+
         advHeaderRow.setOnClickListener {
             advancedExpanded = !advancedExpanded
             advancedContentContainer.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
@@ -2813,6 +3095,7 @@ class MainActivity : AppCompatActivity() {
         hangupRequested = false
         showActiveCallOverlay(displayName, isDialing = true)
         startOutgoingRingback()
+        DebugLogStore.log("CALL", "Dialing $displayName (net=$netTransportLabel relay=$relayConnected)")
 
         worker.execute {
             val res = NativeTalkBridge.parseObjectEnvelope(
@@ -2826,6 +3109,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 when (res) {
                     is NativeTalkBridge.JniResult.Ok -> {
+                        DebugLogStore.log("CALL", "Dial connected to $displayName")
                         TalkEngineManager.startCallMedia(applicationContext, displayName)
                         startCallTimerIfNeeded()
                         updateCallStatusBadge()
@@ -2833,6 +3117,7 @@ class MainActivity : AppCompatActivity() {
                         syncCallControlsUi()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
+                        DebugLogStore.log("CALL", "Dial failed to $displayName: ${res.error}")
                         hideCallOverlay("โทรไม่สำเร็จ: ${res.error}")
                     }
                 }
@@ -5260,6 +5545,7 @@ class MainActivity : AppCompatActivity() {
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         val rec = ChatRecordItem.fromJson(parsed.data)
+                        DebugLogStore.log("CHAT", "sendDirectText -> status=${rec.status} (net=$netTransportLabel relay=$relayConnected)")
                         if (activeDirectChatContact?.peerFingerprint?.equals(
                                 target.peerFingerprint,
                                 ignoreCase = true,
@@ -5273,6 +5559,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
+                        DebugLogStore.log("CHAT", "sendDirectText error: ${parsed.error}")
                         toast("ส่งข้อความไม่สำเร็จ: ${parsed.error}")
                     }
                 }
@@ -5354,6 +5641,7 @@ class MainActivity : AppCompatActivity() {
                 directChatAttachBtn.isEnabled = true
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
+                        DebugLogStore.log("FILE", "sendPickedDirectFile ok ($originalName)")
                         toast("ส่งไฟล์ \"$originalName\" สำเร็จ")
                         if (activeDirectChatContact?.peerFingerprint?.equals(
                                 contact.peerFingerprint,
@@ -5364,6 +5652,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
+                        DebugLogStore.log("FILE", "sendPickedDirectFile error: ${parsed.error}")
                         toast("ส่งไฟล์ไม่สำเร็จ: ${parsed.error}")
                     }
                 }

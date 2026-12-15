@@ -461,7 +461,7 @@ impl CallSession {
         local_identity: &StoredIdentity,
         contacts: &ContactStore,
     ) -> Result<IncomingSessionKind, CallError> {
-        let (mut ctrl, cipher, peer_pk, peer_fp, contact, first_frame) = tokio::time::timeout(
+        let (ctrl, cipher, peer_pk, peer_fp, contact, first_frame) = tokio::time::timeout(
             DEFAULT_INCOMING_HANDSHAKE_TIMEOUT,
             async {
                 let mut ctrl = conn.accept_control_stream().await?;

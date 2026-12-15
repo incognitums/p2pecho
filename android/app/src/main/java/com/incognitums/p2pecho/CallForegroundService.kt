@@ -525,10 +525,13 @@ class CallForegroundService : Service() {
             if (cm != null) {
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
+                        DebugLogStore.log("NET", "OS network available ($network)")
                         TalkEngineManager.notifyNetworkChangeAsync(pollScheduler)
+                        scheduleOutboxFlushAfterNetworkRecovery()
                     }
 
                     override fun onLost(network: Network) {
+                        DebugLogStore.log("NET", "OS network lost ($network)")
                         TalkEngineManager.notifyNetworkChangeAsync(pollScheduler)
                     }
                 }
@@ -702,6 +705,46 @@ class CallForegroundService : Service() {
                     }
                 }
             }
+        }
+    }
+
+    private fun scheduleOutboxFlushAfterNetworkRecovery() {
+        val scheduler = pollScheduler ?: return
+        try {
+            scheduler.schedule(
+                { flushAllOutboxesQuietly() },
+                1500L,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun flushAllOutboxesQuietly() {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        try {
+            val contactsRes = NativeTalkBridge.parseArrayEnvelope(
+                NativeTalkBridge.nativeListContactsJson(handle)
+            )
+            if (contactsRes !is NativeTalkBridge.JniResult.Ok) return
+            val arr = contactsRes.data
+            var totalSent = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "").trim()
+                if (name.isEmpty()) continue
+                val flushRes = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeFlushOutbox(handle, name)
+                )
+                if (flushRes is NativeTalkBridge.JniResult.Ok) {
+                    totalSent += flushRes.data.optInt("sent", 0)
+                }
+            }
+            if (totalSent > 0) {
+                DebugLogStore.log("OUTBOX", "Auto-flushed $totalSent queued message(s)")
+            }
+        } catch (_: Exception) {
         }
     }
 

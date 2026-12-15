@@ -11,7 +11,7 @@ use crate::pq_crypto::{
 use crate::wire::{read_frame, write_frame, FrameType, WireError};
 use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -201,6 +201,45 @@ impl TalkEndpoint {
     pub async fn network_change(&self) {
         self.endpoint.network_change().await;
     }
+
+    /// Returns a snapshot of the endpoint's home relay connection status and bound UDP sockets.
+    pub fn relay_health(&self) -> RelayHealthSnapshot {
+        let statuses = self.endpoint.home_relay_status().get();
+        let connected = statuses.iter().any(|s| s.is_connected());
+        let relay_url = statuses
+            .iter()
+            .find(|s| s.is_connected())
+            .or_else(|| statuses.first())
+            .map(|s| s.url().to_string());
+        let last_error = if connected {
+            None
+        } else {
+            statuses
+                .iter()
+                .find_map(|s| s.last_error().map(|e| e.to_string()))
+        };
+        let bound_addrs = self
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect();
+        RelayHealthSnapshot {
+            connected,
+            relay_url,
+            last_error,
+            bound_addrs,
+        }
+    }
+}
+
+/// Live snapshot of `iroh` home-relay connectivity and bound local sockets.
+#[derive(Clone, Debug)]
+pub struct RelayHealthSnapshot {
+    pub connected: bool,
+    pub relay_url: Option<String>,
+    pub last_error: Option<String>,
+    pub bound_addrs: Vec<String>,
 }
 
 /// Active `iroh` QUIC connection supporting control bi-streams and unreliable voice datagrams.

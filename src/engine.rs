@@ -941,6 +941,32 @@ impl TalkEngine {
         Ok(())
     }
 
+    /// Returns JSON `{ "endpointBound", "relayConnected", "relayUrl", "lastError", "boundAddrs" }`.
+    pub fn network_status_json(&self) -> String {
+        let ep = self.endpoint.lock().ok().and_then(|g| g.clone());
+        match ep {
+            Some(ep) => {
+                let snap = ep.relay_health();
+                serde_json::json!({
+                    "endpointBound": true,
+                    "relayConnected": snap.connected,
+                    "relayUrl": snap.relay_url,
+                    "lastError": snap.last_error,
+                    "boundAddrs": snap.bound_addrs,
+                })
+                .to_string()
+            }
+            None => serde_json::json!({
+                "endpointBound": false,
+                "relayConnected": false,
+                "relayUrl": null,
+                "lastError": null,
+                "boundAddrs": [],
+            })
+            .to_string(),
+        }
+    }
+
     fn reset_endpoint(&self) {
         self.stop_listen();
         let old_ep = self.endpoint.lock().ok().and_then(|mut g| g.take());

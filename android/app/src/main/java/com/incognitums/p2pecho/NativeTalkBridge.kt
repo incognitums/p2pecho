@@ -66,6 +66,9 @@ object NativeTalkBridge {
     external fun nativeNetworkChange(handle: Long): String
 
     @JvmStatic
+    external fun nativeGetNetworkStatusJson(handle: Long): String
+
+    @JvmStatic
     external fun nativeDialContact(handle: Long, contactName: String): String
 
     @JvmStatic
@@ -385,6 +388,7 @@ object TalkEngineManager {
 
             for (i in 0 until events.length()) {
                 val ev = events.optJSONObject(i) ?: continue
+                logEngineEventMetadata(ev)
                 if (foregroundUnlocked && activeListener != null) {
                     mainHandler.post {
                         val currentListener = onUiEventListener
@@ -398,6 +402,26 @@ object TalkEngineManager {
                     handleBackgroundOrLockedEvent(appCtx, ev)
                 }
             }
+        }
+    }
+
+    private fun logEngineEventMetadata(ev: JSONObject) {
+        if (!DebugLogStore.enabled) return
+        when (ev.optString("type", "")) {
+            "IncomingCall" -> DebugLogStore.log("EVT", "IncomingCall from ${ev.optString("callerName", "?")}")
+            "CallWaiting" -> DebugLogStore.log("EVT", "CallWaiting from ${ev.optString("callerName", "?")}")
+            "CallWaitingEnded" -> DebugLogStore.log("EVT", "CallWaitingEnded (${ev.optString("reason", "")})")
+            "Connected" -> DebugLogStore.log(
+                "EVT",
+                "Connected route=${ev.optString("route", "")} rtt=${ev.optInt("rttMs", -1)}ms",
+            )
+            "Hangup" -> DebugLogStore.log("EVT", "Hangup (${ev.optString("reason", "")})")
+            "DirectMessage" -> DebugLogStore.log("EVT", "DirectMessage received (${ev.optString("id", "")})")
+            "DirectFileReceived" -> DebugLogStore.log(
+                "EVT",
+                "DirectFileReceived size=${ev.optLong("fileSize", 0L)}B",
+            )
+            "Error" -> DebugLogStore.log("ERR", ev.optString("message", "unknown error"))
         }
     }
 
@@ -505,6 +529,7 @@ object TalkEngineManager {
 
     fun ensureInitialized(context: Context): Result<IdentitySummary> {
         val appCtx = context.applicationContext
+        DebugLogStore.init(appCtx)
         synchronized(lock) {
             // Mandatory: initialize ndk-context BEFORE creating TalkEngine / iroh endpoint.
             val ctxRes = NativeTalkBridge.parseObjectEnvelope(
@@ -628,11 +653,86 @@ object TalkEngineManager {
                 if (h != 0L) {
                     try {
                         NativeTalkBridge.nativeNetworkChange(h)
-                    } catch (_: Exception) {
+                        DebugLogStore.log("NET", "nativeNetworkChange() notified iroh")
+                    } catch (e: Exception) {
+                        DebugLogStore.log("NET", "nativeNetworkChange() failed: ${e.message}")
                     }
                 }
             }
         } catch (_: Exception) {
+        }
+    }
+}
+
+/**
+ * Privacy-safe in-memory ring buffer (max 500 lines) for network/relay/call diagnostics.
+ * Disabled by default; never logs message plaintext, private keys, or PSKs.
+ */
+object DebugLogStore {
+    private const val PREFS_NAME = "p2pecho_prefs"
+    private const val KEY_ENABLED = "debug_log_enabled"
+    private const val MAX_LINES = 500
+
+    private val lock = Any()
+    private val lines = ArrayDeque<String>()
+    private val timeFmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    @Volatile
+    var enabled: Boolean = false
+        private set
+
+    fun init(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        enabled = prefs.getBoolean(KEY_ENABLED, false)
+    }
+
+    fun setEnabled(context: Context, on: Boolean) {
+        enabled = on
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ENABLED, on)
+            .apply()
+        if (on) {
+            log("DBG", "Debug logging enabled")
+        }
+    }
+
+    fun log(tag: String, msg: String) {
+        if (!enabled) return
+        val line = synchronized(lock) {
+            val stamp = timeFmt.format(java.util.Date())
+            "$stamp [$tag] $msg"
+        }
+        synchronized(lock) {
+            if (lines.size >= MAX_LINES) {
+                lines.removeFirst()
+            }
+            lines.addLast(line)
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            lines.clear()
+        }
+    }
+
+    fun lineCount(): Int = synchronized(lock) { lines.size }
+
+    fun buildReport(header: String): String {
+        val snapshot = synchronized(lock) { lines.toList() }
+        return buildString {
+            append(header)
+            if (!header.endsWith('\n')) append('\n')
+            append("--- Log Lines (${snapshot.size}) ---\n")
+            if (snapshot.isEmpty()) {
+                append("(ยังไม่มี log ในรอบนี้)\n")
+            } else {
+                for (l in snapshot) {
+                    append(l).append('\n')
+                }
+            }
         }
     }
 }
