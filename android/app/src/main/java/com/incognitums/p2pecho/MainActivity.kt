@@ -2993,21 +2993,7 @@ class MainActivity : AppCompatActivity() {
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.mode = AudioManager.MODE_IN_COMMUNICATION
-            val wantSpeaker = TalkEngineManager.isSpeakerphoneOn()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val targetType = if (wantSpeaker) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                } else {
-                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
-                val device = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
-                if (device != null) {
-                    am.setCommunicationDevice(device)
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = wantSpeaker
-            }
+            VoiceAudioEngine.applyPreferredCallRoute(am, TalkEngineManager.isSpeakerphoneOn())
         } catch (_: Exception) {
         }
         isDialingRingback = true

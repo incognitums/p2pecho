@@ -3,6 +3,7 @@ package com.incognitums.p2pecho
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -12,6 +13,8 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
@@ -27,6 +30,78 @@ class VoiceAudioEngine(context: Context) {
         const val FRAME_SAMPLES = 320
         const val FRAME_BYTES = 640 // 320 samples * 2 bytes (20 ms @ 16 kHz)
         const val FRAME_INTERVAL_MS = 20L
+
+        private fun isHeadsetDeviceType(type: Int): Boolean {
+            return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+
+        /**
+         * Routes call audio + microphone to the user's connected headset (Bluetooth BLE/SCO,
+         * USB-C, or wired) by default, or to the speakerphone when [speakerEnabled] is true.
+         */
+        fun applyPreferredCallRoute(audioManager: AudioManager, speakerEnabled: Boolean): String {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val available = audioManager.availableCommunicationDevices
+                    val chosen: AudioDeviceInfo? = if (speakerEnabled) {
+                        available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    } else {
+                        val priority = intArrayOf(
+                            AudioDeviceInfo.TYPE_BLE_HEADSET,
+                            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                            AudioDeviceInfo.TYPE_USB_HEADSET,
+                            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                        )
+                        var picked: AudioDeviceInfo? = null
+                        for (t in priority) {
+                            picked = available.firstOrNull { it.type == t }
+                            if (picked != null) break
+                        }
+                        picked
+                    }
+                    if (chosen != null) {
+                        val ok = audioManager.setCommunicationDevice(chosen)
+                        val label = "API31+ type=${chosen.type} name=${chosen.productName} ok=$ok"
+                        DebugLogStore.log("AUDIO", "route -> $label")
+                        return label
+                    }
+                }
+
+                @Suppress("DEPRECATION")
+                val hasBtSco = !speakerEnabled && audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                if (hasBtSco) {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = true
+                    DebugLogStore.log("AUDIO", "route -> legacy BT_SCO")
+                    return "legacy BT_SCO"
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (audioManager.isBluetoothScoOn) {
+                        audioManager.isBluetoothScoOn = false
+                        audioManager.stopBluetoothSco()
+                    }
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = speakerEnabled
+                    val label = if (speakerEnabled) "legacy SPEAKER" else "legacy EARPIECE_OR_WIRED"
+                    DebugLogStore.log("AUDIO", "route -> $label")
+                    return label
+                }
+            } catch (e: Exception) {
+                DebugLogStore.log("AUDIO", "route error: ${e.message}")
+                return "error: ${e.message}"
+            }
+        }
     }
 
     private val appContext = context.applicationContext
@@ -38,6 +113,8 @@ class VoiceAudioEngine(context: Context) {
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var deviceCallback: AudioDeviceCallback? = null
 
     fun start(engineHandle: Long) {
         if (engineHandle == 0L) return
@@ -47,6 +124,26 @@ class VoiceAudioEngine(context: Context) {
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             applySpeakerRoute(speakerOn.get())
+        } catch (_: Exception) {
+        }
+
+        try {
+            val cb = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                    if (!running.get()) return
+                    if (addedDevices.any { isHeadsetDeviceType(it.type) }) {
+                        speakerOn.set(false)
+                        applySpeakerRoute(false)
+                    }
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                    if (!running.get()) return
+                    applySpeakerRoute(speakerOn.get())
+                }
+            }
+            audioManager.registerAudioDeviceCallback(cb, mainHandler)
+            deviceCallback = cb
         } catch (_: Exception) {
         }
 
@@ -77,6 +174,20 @@ class VoiceAudioEngine(context: Context) {
         playbackThread = null
 
         try {
+            val cb = deviceCallback
+            if (cb != null) {
+                audioManager.unregisterAudioDeviceCallback(cb)
+            }
+        } catch (_: Exception) {
+        }
+        deviceCallback = null
+
+        try {
+            @Suppress("DEPRECATION")
+            if (audioManager.isBluetoothScoOn) {
+                audioManager.isBluetoothScoOn = false
+                audioManager.stopBluetoothSco()
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
             } else {
@@ -102,25 +213,7 @@ class VoiceAudioEngine(context: Context) {
     fun isSpeakerphoneOn(): Boolean = speakerOn.get()
 
     private fun applySpeakerRoute(enabled: Boolean) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val targetType = if (enabled) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                } else {
-                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
-                val device = audioManager.availableCommunicationDevices.firstOrNull {
-                    it.type == targetType
-                }
-                if (device != null) {
-                    audioManager.setCommunicationDevice(device)
-                    return
-                }
-            }
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = enabled
-        } catch (_: Exception) {
-        }
+        applyPreferredCallRoute(audioManager, enabled)
     }
 
     @SuppressLint("MissingPermission")
