@@ -343,6 +343,7 @@ class CallForegroundService : Service() {
             fingerprint: String,
         ): Intent {
             return Intent(context.applicationContext, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_SHOW_INCOMING
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -380,6 +381,7 @@ class CallForegroundService : Service() {
                 )
 
                 val acceptIntent = buildIncomingCallIntent(appCtx, callerName, fingerprint).apply {
+                    action = MainActivity.ACTION_ACCEPT_INCOMING
                     putExtra(MainActivity.EXTRA_AUTO_ACCEPT, true)
                 }
                 val acceptPending = PendingIntent.getActivity(

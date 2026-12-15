@@ -104,6 +104,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_INCOMING_CALLER = "incoming_caller"
         const val EXTRA_INCOMING_FP = "incoming_fp"
         const val EXTRA_AUTO_ACCEPT = "auto_accept_incoming"
+        const val ACTION_SHOW_INCOMING = "com.incognitums.p2pecho.ACTION_SHOW_INCOMING"
+        const val ACTION_ACCEPT_INCOMING = "com.incognitums.p2pecho.ACTION_ACCEPT_INCOMING"
 
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif")
         private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "wav", "opus")
@@ -721,7 +723,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (pendingAutoAcceptIncoming && !TalkEngineManager.inCall) {
                             pendingAutoAcceptIncoming = false
-                            acceptIncomingCall()
+                            acceptIncomingCall(source = "pending_auto_accept")
                         } else if (!TalkEngineManager.inCall && TalkEngineManager.pendingIncomingCaller.isNullOrBlank()) {
                             maybePromptBatteryOptimizationOnce()
                         }
@@ -3122,7 +3124,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun acceptIncomingCall(isCallWaitingSwitch: Boolean = false) {
+    private fun acceptIncomingCall(
+        isCallWaitingSwitch: Boolean = false,
+        source: String = "button",
+    ) {
+        DebugLogStore.log("CALL", "acceptIncomingCall source=$source cw=$isCallWaitingSwitch")
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
         stopRingtoneAndRingback()
@@ -3148,6 +3154,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 when (res) {
                     is NativeTalkBridge.JniResult.Ok -> {
+                        DebugLogStore.log("CALL", "nativeAcceptIncoming ok (source=$source caller=$caller)")
                         pendingIncomingCaller = null
                         pendingIncomingFingerprint = null
                         TalkEngineManager.pendingIncomingCaller = null
@@ -3174,6 +3181,7 @@ class MainActivity : AppCompatActivity() {
                         syncCallControlsUi()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
+                        DebugLogStore.log("CALL", "nativeAcceptIncoming err (source=$source): ${res.error}")
                         pendingIncomingCaller = null
                         pendingIncomingFingerprint = null
                         if (isCallWaitingSwitch && TalkEngineManager.inCall) {
@@ -3270,23 +3278,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun captureIncomingCallIntentExtras(intent: Intent?) {
         if (intent == null) return
-        if (intent.getBooleanExtra(EXTRA_INCOMING_CALL, false)) {
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val action = intent.action
+        val hasIncomingFlag = intent.getBooleanExtra(EXTRA_INCOMING_CALL, false) ||
+            action == ACTION_SHOW_INCOMING ||
+            action == ACTION_ACCEPT_INCOMING
+        if (hasIncomingFlag) {
             val caller = intent.getStringExtra(EXTRA_INCOMING_CALLER).orEmpty()
                 .ifBlank { TalkEngineManager.pendingIncomingCaller ?: "Unknown" }
             val fp = intent.getStringExtra(EXTRA_INCOMING_FP).orEmpty()
                 .ifBlank { TalkEngineManager.pendingIncomingFingerprint.orEmpty() }
-            val autoAccept = intent.getBooleanExtra(EXTRA_AUTO_ACCEPT, false)
+            val autoAccept = action == ACTION_ACCEPT_INCOMING &&
+                intent.getBooleanExtra(EXTRA_AUTO_ACCEPT, false)
+            intent.action = null
             intent.removeExtra(EXTRA_INCOMING_CALL)
             intent.removeExtra(EXTRA_INCOMING_CALLER)
             intent.removeExtra(EXTRA_INCOMING_FP)
             intent.removeExtra(EXTRA_AUTO_ACCEPT)
+            DebugLogStore.log("UI", "incomingIntent action=$action autoAccept=$autoAccept caller=$caller")
 
             applyLockScreenWakeupFlags()
             if (::callOverlay.isInitialized && !TalkEngineManager.inCall) {
                 showIncomingOverlay(caller, fp)
                 if (autoAccept) {
                     if (TalkEngineManager.engineHandle != 0L) {
-                        acceptIncomingCall()
+                        acceptIncomingCall(source = "notif_action")
                     } else {
                         pendingAutoAcceptIncoming = true
                     }
