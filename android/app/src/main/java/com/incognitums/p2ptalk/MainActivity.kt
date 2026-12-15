@@ -1851,10 +1851,20 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("สร้าง ID ใหม่") { _, _ ->
                 val handle = TalkEngineManager.engineHandle
                 if (handle == 0L) return@setPositiveButton
+                val shouldRestartListen = TalkEngineManager.isListening
                 worker.execute {
                     val res = NativeTalkBridge.parseObjectEnvelope(
                         NativeTalkBridge.nativeInitIdentity(handle, newName, null)
                     )
+                    var listenRestartErr: String? = null
+                    if (res is NativeTalkBridge.JniResult.Ok && shouldRestartListen) {
+                        val listenRes = NativeTalkBridge.parseObjectEnvelope(
+                            NativeTalkBridge.nativeStartListen(handle)
+                        )
+                        if (listenRes is NativeTalkBridge.JniResult.Err) {
+                            listenRestartErr = listenRes.error
+                        }
+                    }
                     runOnUiThread {
                         when (res) {
                             is NativeTalkBridge.JniResult.Ok -> {
@@ -1862,7 +1872,23 @@ class MainActivity : AppCompatActivity() {
                                 currentIdentity = summary
                                 bindIdentityUi(summary)
                                 renameInput.setText("")
-                                toast("สร้าง PQ-Hybrid ID ใหม่เรียบร้อย")
+                                if (shouldRestartListen) {
+                                    if (listenRestartErr == null) {
+                                        TalkEngineManager.isListening = true
+                                        CallForegroundService.startStandby(applicationContext)
+                                        updateListenBadgeUi()
+                                        toast("สร้าง PQ-Hybrid ID ใหม่และเริ่มรับสายแล้ว")
+                                    } else {
+                                        TalkEngineManager.isListening = false
+                                        CallForegroundService.stopStandby(applicationContext)
+                                        updateListenBadgeUi()
+                                        toast("สร้าง ID ใหม่แล้ว แต่เปิดรับสายไม่สำเร็จ: $listenRestartErr")
+                                    }
+                                } else {
+                                    TalkEngineManager.isListening = false
+                                    updateListenBadgeUi()
+                                    toast("สร้าง PQ-Hybrid ID ใหม่เรียบร้อย")
+                                }
                             }
                             is NativeTalkBridge.JniResult.Err -> {
                                 toast("สร้าง ID ไม่สำเร็จ: ${res.error}")
