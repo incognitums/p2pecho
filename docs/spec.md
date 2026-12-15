@@ -1,77 +1,83 @@
-# p2pecho — Specification (draft v0.3)
+# p2pecho — Specification (v1.0-beta)
 
-**Status:** design draft (Rust-first pivot). No runnable code yet.
-**Transport Baseline:** `iroh` QUIC (reusing patterns from [`p2pgate-rs`](../p2pgate-rs)) + optional `p2pgate` fallback.
-**License (planned):** Apache-2.0, same as `p2pgate`, `p2pgate-rs`, and `p2pbeam`.
-**Owner:** incognitums
+**Status:** Implemented & Released (`v0.1.0-beta`, baseline commit `f0c72d0`)  
+**Repository:** `https://github.com/incognitums/p2pecho`  
+**Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
+**License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
+**Owner:** `incognitums`
 
 Keywords **MUST / SHOULD / MAY** are used as in RFC 2119.
-Items tagged `[OPEN]` are unresolved design questions (see §11).
-Numeric limits tagged `[PROPOSED]` are initial engineering estimates subject to prototype measurement.
 
 ---
 
 ## 1. Purpose & Positioning
 
-A small, auditable, serverless **Post-Quantum Hybrid 1:1 Private Voice Call & Chat** application across **phones (Android `arm64-v8a`), PCs, and Linux/NAS**.
+A small, auditable, serverless **Post-Quantum Hybrid 1:1 Private Voice Call, Direct Chat & File Transfer** application for **Android (`arm64-v8a`)** with a shared **Rust core** (`p2pecho`) portable to PCs and Linux/NAS.
 
-No cloud account, no central relay operated by us, and no push notification provider.
+No cloud account, no central server operated by us, and no push notification provider.
 
-### Why Rust-First (Pivot from v0.2)
-1. **Real-time Voice over Internet (20 ms Opus frames):** Classical TCP/HyperDHT reliable streams suffer from head-of-line blocking under packet loss. `iroh` QUIC natively supports **QUIC Unreliable Datagrams (RFC 9221)** alongside reliable bi-streams, allowing dropped voice packets to be skipped without stalling playback.
-2. **True Post-Quantum Hybrid E2EE Everywhere (including Android):** While Node 24 (`OpenSSL 3.5+`) supports ML-KEM/ML-DSA on desktop, `nodejs-mobile` on Android lags behind and introduces GC pauses on 20 ms audio loops. A **Rust-first core** runs identical NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) + `X25519`/`Ed25519` + AEAD cryptography on Windows, Linux, and Android (`arm64-v8a`), eliminates `libnode.so` from the APK, and keeps APK size small.
-3. **Why a separate app (not a tab in `p2pbeam`):** `p2pbeam` stays focused on files / Air-Drive with a stable surface; `p2pecho` owns real-time audio pipelines, PQ-hybrid session ratcheting/rekeying, and room/call state.
+### Why Rust-First
+1. **Real-Time Voice over Internet (20 ms frames):** Classical TCP/HyperDHT reliable streams suffer from head-of-line blocking under packet loss. `iroh` QUIC natively supports **QUIC Unreliable Datagrams (RFC 9221)** alongside reliable bi-streams, allowing dropped voice packets to be skipped without stalling playback.
+2. **True Post-Quantum Hybrid E2EE Everywhere (including Android):** A pure-Rust core runs identical NIST FIPS 203 (`ML-KEM-768`), FIPS 204 (`ML-DSA-65`), `X25519`/`Ed25519`, and `AES-256-GCM` cryptography on Windows, Linux, and Android (`arm64-v8a`), eliminating `libnode.so` and GC pauses on 20 ms audio loops.
+3. **Why a separate app (not a tab in `p2pbeam`):** `p2pbeam` stays focused on files / Air-Drive; `p2pecho` owns real-time audio pipelines, PQ-hybrid session ratcheting/rekeying, call signaling, and unified 1:1 direct messaging.
 
 ---
 
 ## 2. Goals / Non-goals
 
 ### Goals
-1. **Post-Quantum Hybrid E2EE from Day 1:** Every call and session uses **Hybrid Key Exchange (`X25519 + ML-KEM-768 + 256-bit PSK`)** and **Hybrid Signatures (`Ed25519 + ML-DSA-65`)** using standard NIST FIPS 203/204 + standard 256-bit AEAD primitives (never custom/rolled cryptography).
-2. **Low-latency Private Voice Calls:** 20 ms Opus frames over QUIC Unreliable Datagrams (with reliable stream / Push-to-Talk fallback when UDP datagrams are blocked).
-3. **Zero Cloud Dependency:** Direct P2P / LAN connections via `iroh` QUIC (self-hosted or standard public `iroh` discovery/relay only for NAT traversal; zero plaintext or room keys ever leave member devices).
-4. **Transparent & Auditable:** Every layer (PQ handshake, framing, audio pipeline, storage) is code we own and can inspect.
-5. **Familiar Pairing UX:** Compact `ECHO1.` code / QR onboarding matching `p2pbeam`'s `B2.` ergonomics.
-6. **Minimal Dependencies & Loopback-Only Local APIs:** Local web/control UIs MUST bind only to `127.0.0.1`.
+1. **Post-Quantum Hybrid E2EE from Day 1:** Every call and direct message/file session uses **Hybrid Key Exchange (`X25519 + ML-KEM-768 + 256-bit PSK`)** and **Hybrid Signatures (`Ed25519 + ML-DSA-65`)** using standard RustCrypto crates (`ml-kem 0.3`, `ml-dsa 0.1`, `x25519-dalek 3.0`, `ed25519-dalek 3.0`, `aes-gcm`).
+2. **Low-Latency Private Voice Calls:** 20 ms voice frames over QUIC Unreliable Datagrams (with `VOICE_STREAM` reliable stream fallback when datagrams are unavailable).
+3. **Zero Cloud Dependency:** Direct P2P / LAN connections via `iroh` QUIC (`presets::N0` public discovery/relay only for NAT traversal; zero plaintext, identity keys, or PSKs ever leave member devices).
+4. **Transparent & Auditable:** Every layer (PQ handshake, framing, audio pipeline, storage, Android JNI) is source-available under `GPL-3.0-or-later`.
+5. **Familiar Pairing UX:** Compact `ECHO1.` pairing code / QR onboarding (CameraX live scanner + gallery image decode).
+6. **Direct Chat & Media Without Ringing:** Silent PQ-Hybrid 1:1 text, emoji, voice notes, images, and arbitrary files with local persistence, offline outbox queuing, and `SHA-256` verification.
 
 ### Non-goals (v0.x)
 - Wallets, payments, identity attestations (Nostr/PGP/DID), mini-app stores, bots/AI agents.
 - Video calls, iOS, or public discovery directories / open federation.
-- Third-party cloud OAuth / login flows inside the app (e.g., no embedded Google Sign-In).
-- Custom cryptographic primitives (all crypto MUST use audited standard crates).
-- Onion routing / network-layer anonymity (explicitly non-claimed in §9).
+- Third-party cloud OAuth / login flows inside the app.
+- Custom cryptographic primitives.
+- Onion routing / network-layer anonymity (explicitly non-claimed in §8).
 
 ---
 
 ## 3. Architecture (Two-Layer Defense-in-Depth)
 
 ```
-  Peer A (Android / PC)                               Peer B (Android / PC)
+  Peer A (Android / Rust)                            Peer B (Android / Rust)
  ┌──────────────────────────┐                       ┌──────────────────────────┐
- │ UI / Audio (Opus 20ms)   │                       │ UI / Audio (Opus 20ms)   │
+ │ UI / Audio (20 ms PCM16) │                       │ UI / Audio (20 ms PCM16) │
  │ Layer 2: PQ-Hybrid E2EE  │                       │ Layer 2: PQ-Hybrid E2EE  │
  │  - X25519 + ML-KEM-768   │                       │  - X25519 + ML-KEM-768   │
  │  - Ed25519 + ML-DSA-65   │                       │  - Ed25519 + ML-DSA-65   │
  │  - AES-256-GCM / Rekey   │                       │  - AES-256-GCM / Rekey   │
- │ Layer 1: iroh QUIC       │                       │ Layer 1: iroh QUIC       │
+ │ Layer 1: iroh 1.7.0 QUIC │                       │ Layer 1: iroh 1.7.0 QUIC │
  │  - Datagrams (Voice)     │◄══ Direct P2P / LAN ═►│  - Datagrams (Voice)     │
- │  - Bi-Stream (Control)   │   (or iroh Relay)     │  - Bi-Stream (Control)   │
+ │  - Bi-Stream (Ctrl/Chat) │   (or iroh Relay)     │  - Bi-Stream (Ctrl/Chat) │
  └──────────────────────────┘                       └──────────────────────────┘
 ```
 
 ### 3.1 Layer 1 — Transport (`iroh` QUIC)
-- **QUIC Reliable Bi-Stream (ALPN `p2pecho/1`):** Carries the PQ-Hybrid Handshake, call signaling (`RING`, `ACCEPT`, `HANGUP`, `REKEY`), in-call encrypted text messages, and **stream/PTT voice fallback** when QUIC datagrams are unavailable.
-- **QUIC Unreliable Datagrams (RFC 9221):** Carries encrypted 20 ms Opus voice frames (no TCP head-of-line blocking).
-- **Loopback-Only Control:** Any local Web UI or IPC bridge MUST bind exclusively to `127.0.0.1`.
+- **QUIC Reliable Bi-Stream (ALPN `b"p2pecho/1"`):** Carries the PQ-Hybrid Handshake, call signaling (`RING`, `ACCEPT`, `REJECT`, `HANGUP`, `MUTE`), direct messaging/file transfer (`DirectText`, `FileStart`/`FileChunk`/`FileEnd`/`DirectAck`), and `VOICE_STREAM` fallback.
+- **QUIC Unreliable Datagrams (RFC 9221):** Carries encrypted 20 ms voice frames (no TCP head-of-line blocking).
+- **Non-blocking Incoming Accept Loop:** `TalkEngine::start_listen` spawns each accepted QUIC connection via `tokio::spawn` with `DEFAULT_INCOMING_HANDSHAKE_TIMEOUT = 10s` so stalled/half-open peers cannot block subsequent calls or messages.
+- **Network Recovery & Health:** `TalkEndpoint::network_change()` notifies `iroh::Endpoint::network_change()` on Android `ConnectivityManager.NetworkCallback` transitions and `onResume()`, while `TalkEndpoint::relay_health()` watches `home_relay_status()`.
+- **Implemented Timeouts (`src/call.rs` & `src/engine.rs`):**
+  - `DEFAULT_DIAL_CONNECT_TIMEOUT = 20s`
+  - `DEFAULT_DIAL_RING_TIMEOUT = 40s`
+  - `DEFAULT_DIRECT_CONNECT_TIMEOUT = 10s`
+  - `DEFAULT_INCOMING_HANDSHAKE_TIMEOUT = 10s`
+  - Direct text / outbox flush timeout = `8s`
 
 ### 3.2 Layer 2 — Post-Quantum Hybrid E2EE
 Even if a future quantum adversary breaks the underlying QUIC/TLS 1.3 transport (`X25519`), all application payloads remain protected by Layer 2:
 
 1. **Out-of-Band Pairing (`ECHO1.` / QR):**
-   - Contains: `v` (protocol version), `psk` (256-bit random pre-shared key), `peerFingerprint` (SHA-256 of `Ed25519Pub || MlDsa65Pub`), `irohEndpointId`, and optional `directAddr` (LAN hint) + display `name`.
+   - Encodes `v` (`1`), `psk` (256-bit random pre-shared key), `peerFingerprint` (SHA-256 of `Ed25519Pub || MlDsa65Pub`), `irohEndpointId`, optional `directAddr` (LAN hint), and UTF-8 `name`.
    - `psk` never traverses the network in plaintext.
 2. **Per-Call / Per-Session Hybrid Key Exchange:**
-   - Initiator generates fresh ephemeral **`X25519`** keypair + fresh ephemeral **`ML-KEM-768`** (FIPS 203; optional `ML-KEM-1024` profile) encapsulation keypair.
+   - Initiator generates fresh ephemeral **`X25519`** keypair + fresh ephemeral **`ML-KEM-768`** (FIPS 203) encapsulation keypair.
    - Responder encapsulates against Initiator's `ML-KEM-768` public key + computes `X25519` ECDH.
    - Both sides derive directional 256-bit traffic keys:
      ```
@@ -84,79 +90,95 @@ Even if a future quantum adversary breaks the underlying QUIC/TLS 1.3 transport 
      ```
 3. **Hybrid Identity Authentication (Anti-MITM):**
    - Both peers sign `transcript_hash` using **both `Ed25519` and `ML-DSA-65` (FIPS 204)**.
-   - Handshake MUST fail immediately if either signature fails verification or does not match the pinned `peerFingerprint`.
+   - Handshake fails immediately if either signature fails verification or does not match the pinned `peerFingerprint`.
 4. **AEAD Media & Message Encryption + Anti-Replay:**
-   - Cipher: **`AES-256-GCM`** (or `ChaCha20-Poly1305` — 256-bit key, quantum-resistant against Grover's algorithm).
-   - **Deterministic 96-bit (`12B`) Nonce:** `[4B: direction (1B) || rekey_epoch (3B)][8B: monotonic packet_seq]`. Nonce reuse MUST be impossible by construction; reaching `u64::MAX` or epoch overflow forces rekey/close.
+   - Cipher: **`AES-256-GCM`**.
+   - **Deterministic 96-bit (`12B`) Nonce:** `[4B: direction (1B) || rekey_epoch (3B)][8B: monotonic packet_seq]`. Nonce reuse is impossible by construction; reaching `u64::MAX` or epoch overflow forces rekey/close.
    - **Sliding Anti-Replay Window (Datagrams):** Voice datagrams carry unencrypted `epoch (3B) + seq (8B)` as AAD alongside `ciphertext + 16B tag`, checked against a **128-packet sliding replay window** before decryption/playback.
 5. **Forward Secrecy & In-Call Rekey:**
-   - Ephemeral `X25519` and `ML-KEM` secret keys MUST be **zeroized from RAM** (`zeroize` crate) immediately after deriving `tx_key`/`rx_key`.
-   - Automatic in-call **Rekey every 2–5 minutes** `[PROPOSED]` (fresh ephemeral `X25519 + ML-KEM-768` exchange over the control stream), zeroizing previous traffic keys after grace window.
+   - Ephemeral `X25519` and `ML-KEM` secret keys are zeroized from RAM (`zeroize` crate) immediately after deriving `tx_key`/`rx_key`.
+   - Automatic in-call **Rekey every `180s`** (`DEFAULT_REKEY_INTERVAL`) plus manual trigger (`nativeTriggerRekey`), exchanging fresh ephemeral `X25519 + ML-KEM-768` keys over the control stream.
 
 ---
 
 ## 4. Wire Framing (Control Stream & Voice Datagrams)
 
-### 4.1 Control Bi-Stream Framing
+### 4.1 Control Bi-Stream Framing (`src/wire.rs`)
 ```
-frame := [len: uint32 BE][type: uint8][payload]      max frame size = 1 MiB [PROPOSED]
+frame := [len: uint32 BE][type: uint8][payload]      MAX_FRAME_BYTES = 1 MiB
 ```
 
 | type | name | direction | payload |
 |-----:|------|-----------|---------|
-| 0x01 | `HS_INIT` | I → R | `v`, ephemeral `X25519_pk`, `ML-KEM-768_ek`, `client_nonce`, hybrid identity cert + sig |
-| 0x02 | `HS_RESP` | R → I | `v`, ephemeral `X25519_pk`, `ML-KEM-768_ct`, `server_nonce`, hybrid identity cert + sig |
-| 0x03 | `CALL_CTRL` | I ↔ R | Encrypted `{kind: RING | ACCEPT | REJECT | HANGUP | MUTE}` |
-| 0x04 | `CHAT_MSG` | I ↔ R | Encrypted UTF-8 `{id, ts, kind: text | file_offer, body}` |
-| 0x05 | `REKEY_INIT` / `RESP` | I ↔ R | Encrypted fresh ephemeral `X25519 + ML-KEM-768` exchange |
-| 0x06 | `VOICE_STREAM` | I ↔ R | Encrypted Opus frame (fallback when QUIC datagrams unavailable) |
-| 0x20 | `PING` / `PONG` | I ↔ R | Keep-alive / RTT probe |
+| `0x01` | `HsInit` | I → R | `v`, ephemeral `X25519_pk`, `ML-KEM-768_ek`, `client_nonce`, hybrid identity cert + sig |
+| `0x02` | `HsResp` | R → I | `v`, ephemeral `X25519_pk`, `ML-KEM-768_ct`, `server_nonce`, hybrid identity cert + sig |
+| `0x03` | `CallCtrl` | I ↔ R | Encrypted `{kind: RING \| ACCEPT \| REJECT \| HANGUP \| MUTE}` |
+| `0x04` | `ChatMsg` | I ↔ R | Legacy in-call encrypted UTF-8 message/file_offer (retained for backward compatibility) |
+| `0x05` | `RekeyInit` | I ↔ R | Encrypted fresh ephemeral `X25519 + ML-KEM-768` rekey initiation |
+| `0x06` | `RekeyResp` | I ↔ R | Encrypted fresh ephemeral `X25519 + ML-KEM-768` rekey response |
+| `0x07` | `VoiceStream` | I ↔ R | Encrypted voice frame fallback when QUIC datagrams are unavailable |
+| `0x08` | `DirectText` | I ↔ R | Encrypted direct UTF-8 text/emoji message (silent, no call ringing) |
+| `0x09` | `FileStart` | I ↔ R | Encrypted file transfer metadata (`id`, `name`, `size`, `sha256`, `mime`) |
+| `0x0A` | `FileChunk` | I ↔ R | Encrypted file data chunk (`<= 64 KiB` plaintext, `FILE_CHUNK_SIZE = 65536`) |
+| `0x0B` | `FileEnd` | I ↔ R | Encrypted completion frame & `SHA-256` verification |
+| `0x0C` | `DirectAck` | I ↔ R | Encrypted delivery / transfer acknowledgement |
+| `0x20` | `Ping` | I ↔ R | Keep-alive / RTT probe request |
+| `0x21` | `Pong` | I ↔ R | Keep-alive / RTT probe response |
 
 ### 4.2 Voice Datagram Format (QUIC Unreliable Datagram)
 ```
-[magic/ver: 1B (0x54)][epoch: 3B BE][seq: 8B BE][ciphertext + 16B AEAD tag]
+[magic/ver: 1B][epoch: 3B BE][seq: 8B BE][ciphertext + 16B AEAD tag]
 AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 ```
 
 ---
 
-## 5. Voice Pipeline (Phase 1)
+## 5. Voice & Audio Pipeline
 
-- **Codec:** **Opus**, `20 ms` frame duration (`48 kHz` or `16 kHz` wideband `[PROPOSED]`), CBR/VBR ~`24–32 kbps`.
-- **Jitter Buffer:** Adaptive jitter buffer (`40–120 ms` target `[PROPOSED]`) absorbing 4G/Wi-Fi packet jitter and out-of-order datagrams using `seq`.
-- **Audio Hardware:**
-  - Desktop (Windows/Linux): OS audio backend (e.g., `cpal`) + optional AEC/NS.
-  - Android (`arm64-v8a`): `Oboe` / `AudioRecord` + `AudioTrack` with hardware `AcousticEchoCanceler` & `NoiseSuppressor` enabled.
-- **Degraded Network Fallback:** If QUIC datagrams are dropped/blocked or RTT spikes severely, client MAY switch seamlessly to `VOICE_STREAM` (reliable stream) or **Push-to-Talk (PTT)** mode.
-
----
-
-## 6. Direct File Offers & Future Blind Room Hub (Phase 2)
-
-1. **In-Call `file_offer` (Phase 1–2):** Reuses `p2pbeam` direct transfer pattern (encrypted pointer `{fileId, name, size, sha256, routeInfo, expiresAt}` sent over `CHAT_MSG`, direct P2P download with `SHA-256` verification).
-2. **Blind Room Hub `talkd` & Group Chat (Phase 2 — preserved from v0.2):**
-   - For asynchronous group chat / offline buffering, `talkd` stores **only encrypted envelopes** in append-only JSONL (`room-<roomId>.jsonl`) + in-memory `hubSeq -> byteOffset` index, upgraded to use the Rust PQ-Hybrid core.
-   - Single-file encrypted snapshot backups (`.p2pecho-backup` via `scrypt + AES-256-GCM`, Android SAF `ACTION_CREATE_DOCUMENT`, device private keys excluded from backups).
+- **Current Audio Frame Format (`v0.1.0-beta`):** `16 kHz` mono `PCM16` (`320 samples` = `640 bytes` per `20 ms` frame, raw passthrough over encrypted QUIC datagrams/stream). **Phase 2 target:** Opus `20 ms` codec compression (~`24–32 kbps`) to reduce cellular bandwidth ~10x.
+- **Jitter Buffer (`src/jitter.rs`):** Adaptive jitter buffer absorbing 4G/Wi-Fi packet jitter and out-of-order datagrams using `seq`.
+- **Android Audio Hardware (`VoiceAudioEngine.kt`):**
+  - `AudioRecord` + `AudioTrack` in `AudioManager.MODE_IN_COMMUNICATION` with hardware `AcousticEchoCanceler` and `NoiseSuppressor` attached.
+  - **Explicit Mic + Output Routing (`AudioRouteOption`):** Supports Earpiece, Speakerphone, Bluetooth SCO/LE (e.g., AirPods), USB Audio, and Wired Headset. Calls both `AudioManager.setCommunicationDevice(...)` (API 31+) / legacy SCO and **`AudioRecord.setPreferredDevice(matchingInput)`** so connected headsets use the headset mic rather than staying on the phone mic, with `AudioDeviceCallback` hot-plug auto-switching and an in-call route picker dialog.
 
 ---
 
-## 7. Phases & Acceptance Criteria
+## 6. Android Client & JNI Architecture (`com.incognitums.p2pecho`)
 
-### Phase 0 — Rust PQ-Hybrid Crypto & QUIC Prototype (Current Target)
-- [ ] Initialize Rust crate (`Cargo.toml` + `src/pq_crypto.rs`, `src/wire.rs`, `src/transport.rs`).
-- [ ] Implement `X25519 + ML-KEM-768 + PSK` hybrid KEX, `Ed25519 + ML-DSA-65` hybrid signatures, `AES-256-GCM` deterministic nonce + 128-packet anti-replay window, `zeroize`, and in-call `REKEY`.
-- [ ] E2E test over real `iroh` QUIC (bi-stream + unreliable datagrams) exchanging handshake, encrypted Thai UTF-8 `CHAT_MSG`, dummy 20 ms voice datagrams, and mid-call `REKEY`.
-- [ ] Mandatory negative security tests: wrong `PSK`, tampered handshake transcript, forged `Ed25519` or `ML-DSA-65` signature, replayed voice datagram, out-of-window datagram, and nonce-epoch monotonic enforcement.
+- **Native Bridge (`NativeTalkBridge.kt` & `src/android_jni.rs`):**
+  - Packages `libp2pecho.so` (`arm64-v8a`) and exposes **27 `external fun` JNI methods** (`nativeInitAndroidContext`, `nativeCreateEngine`, `nativeDestroyEngine`, `nativeInitIdentity`, `nativeUnlockIdentity`, `nativeWhoamiJson`, `nativePairAdd`, `nativeListContactsJson`, `nativeRemoveContact`, `nativeStartListen`, `nativeStopListen`, `nativeNetworkChange`, `nativeGetNetworkStatusJson`, `nativeDialContact`, `nativeAcceptIncoming`, `nativeRejectIncoming`, `nativeSendChat`, `nativeSendDirectText`, `nativeSendDirectFile`, `nativeGetChatHistoryJson`, `nativeFlushOutbox`, `nativeSendVoiceFrame`, `nativePopVoiceFrame`, `nativeTriggerRekey`, `nativeSetMuted`, `nativeHangup`, `nativePollEventsJson`).
+- **Dual-Mode Background Service (`CallForegroundService.kt`):**
+  - `foregroundServiceType="dataSync|microphone"`, `stopWithTask="false"`, `START_STICKY`.
+  - Runs in low-priority `dataSync` standby mode while listening (no mic active), upgrades to `microphone` mode during active calls, and downgrades back to standby on hangup.
+  - Polls `TalkEngineManager.pollAndDispatchEvents()` every `200 ms`, monitors `ConnectivityManager.NetworkCallback` (triggering `nativeNetworkChange` + delayed outbox flush), and posts high-priority lock-screen incoming call notifications (`ACTION_SHOW_INCOMING` vs `ACTION_ACCEPT_INCOMING` separated to prevent stale auto-accept).
+- **UI & Media Features (`MainActivity.kt`, `ImageViewerActivity.kt`, `ScanQrActivity.kt`):**
+  - **Unified 1:1 Direct Chat (`directChatOverlay`):** Single chat UI used both from contact cards and during active calls (with a live active-call return banner; legacy in-call `chatOverlayPane` was removed in `ORDER-O`). Includes LINE-style collapsible composer, emoji grid, inline image thumbnails (`LruCache` 8 MiB), inline audio/MP3 player, `.m4a` AAC voice notes, `FileProvider` sharing, and offline outbox retry.
+  - **Full-Screen Image Viewer & Annotator (`ImageViewerActivity.kt`):** Pinch-zoom, draw/text annotation, save, and send-back directly in chat.
+  - **Call Waiting (`ORDER-N`):** Detects concurrent incoming calls while in an active call (`CallWaiting` / `CallWaitingEnded` events), plays call-waiting tone, and displays Reject / Switch Call banner without dropping the active call.
+  - **Network Health & Debug Log:** 3-state live relay/network indicator (`🟢 พร้อมรับสาย` / `🟡 กำลังต่อ Relay...` / `🔴 ไม่มีเน็ต`) and opt-in privacy-safe 500-line `DebugLogStore` shareable as `.txt`.
 
-### Phase 1 — 1:1 Private Voice Call MVP (PC + Android `arm64-v8a`)
-- [ ] `ECHO1.` QR pairing & local identity store (encrypted at rest).
-- [ ] Live 20 ms Opus voice call pipeline (Desktop `cpal` + Android `AudioRecord`/`AudioTrack` + jitter buffer + PTT/stream fallback).
-- [ ] In-call encrypted text chat + call route badge (`DIRECT` / `RELAY` + RTT) + Foreground Service keep-alive on Android.
-- [ ] Cross-compile `aarch64-linux-android` / `arm64-v8a` native `.so` with clean FFI boundary (no `libnode.so`).
+---
 
-### Phase 2 — Blind Room Hub (`talkd`), Group Chat & Backup
-- [ ] `talkd` blind hub (permanent + temporary TTL rooms, JSONL + offset index, `sinceSeq` catch-up).
-- [ ] Group room `roomKey` + Epoch rotation, embedded voice notes, direct `file_offer`, and `.p2pecho-backup` (Android SAF).
+## 7. Phases & Implementation Status
+
+### Phase 0 — Rust PQ-Hybrid Crypto & QUIC Core — **DONE**
+- [x] `Cargo.toml` + `src/pq_crypto.rs`, `src/wire.rs`, `src/transport.rs`, `src/jitter.rs`, `src/pairing.rs`, `src/storage.rs`, `src/call.rs`, `src/engine.rs`, `src/chat_store.rs`, `src/android_jni.rs`.
+- [x] `X25519 + ML-KEM-768 + PSK`, `Ed25519 + ML-DSA-65`, `AES-256-GCM`, 128-packet anti-replay window, `zeroize`, `180s` auto-rekey + manual rekey.
+- [x] **29/29** Rust unit & integration tests passing (`call_session_test`, `direct_chat_test`, `engine_test`, `iroh_e2e_test`, `jitter_test`, `pairing_test`, `pq_crypto_test`).
+
+### Phase 1 — Android `arm64-v8a` App (`v0.1.0-beta`) — **DONE**
+- [x] `ECHO1.` QR pairing (CameraX live scan + gallery decode) & local identity store.
+- [x] Real-time 20 ms voice calls + `VOICE_STREAM` fallback + Call Waiting + Bluetooth/USB/Wired audio & mic routing.
+- [x] Unified 1:1 Direct Chat, offline outbox, streaming encrypted file transfer (`SHA-256`), inline image/audio preview, voice notes, and image viewer/annotator.
+- [x] Dual-mode Foreground Service background standby + lock-screen wakeup + `NetworkCallback` recovery + live relay health badge.
+- [x] Public GPL-3.0-or-later repository & `v0.1.0-beta` GitHub Release.
+
+### Phase 2 — Hardening, Codec Optimization & Multi-Platform Roadmap — **NEXT**
+- [ ] **Release Keystore Signing & GitHub Actions CI:** Signed release APK builds (`SHA256SUMS.txt`) so updates preserve app data without debug-signature warnings.
+- [ ] **Opus 20 ms Voice Codec:** Replace raw `PCM16` passthrough with Opus (`24–32 kbps`) to cut bandwidth ~10x and improve stability on weak cellular links.
+- [ ] **Boot / Package-Update Auto-Start:** `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` broadcast receiver to resume standby listening automatically.
+- [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client, encrypted multi-party rooms, and `.p2pecho-backup` (`scrypt + AES-256-GCM`).
+- [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 
 ---
 
@@ -164,11 +186,11 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 | Asset | Threat | Mitigation |
 |---|---|---|
-| Voice & chat plaintext | Quantum "Harvest Now, Decrypt Later" (HNDL) | Per-call `X25519 + ML-KEM-768 + PSK` hybrid KEX + `AES-256-GCM` (256-bit) + 2–5 min in-call rekey + `zeroize` |
-| Caller identity | Classical or quantum key-forgery / MITM | Dual signature `Ed25519 + ML-DSA-65` over full handshake transcript pinned to out-of-band `ECHO1.` fingerprint |
+| Voice, chat & files | Quantum "Harvest Now, Decrypt Later" (HNDL) | Per-session `X25519 + ML-KEM-768 + PSK` hybrid KEX + `AES-256-GCM` + `180s` in-call rekey + `zeroize` |
+| Peer identity | Classical or quantum key-forgery / MITM | Dual signature `Ed25519 + ML-DSA-65` over full handshake transcript pinned to out-of-band `ECHO1.` fingerprint |
 | Voice datagrams | Replay / packet injection / bit-flipping | `AEAD` (`16B` tag) + authenticated AAD `(epoch, seq)` + 128-packet sliding anti-replay window |
-| Stolen device | Local key/history extraction | Android Keystore / `scrypt + AES-256-GCM` at-rest encryption + BiometricPrompt app lock |
-| Supply chain | Tampered release | `SHA256SUMS.txt`, signed Git tags, minimal audited Rust dependencies |
+| File integrity | Corrupted or tampered file transfer | `SHA-256` digest verified in `FileEnd` before committing received file |
+| Local keys & state | Device extraction | Private state dir + `scrypt + AES-256-GCM` key storage; `DebugLogStore` redacts sensitive material |
 
 **Explicit Non-Claims (MUST NOT be claimed in docs or marketing):**
 - **No anonymity:** No onion routing; peer IP or `iroh` relay sees connection metadata.
@@ -179,9 +201,9 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 ## 9. Local Storage & Key Hygiene
 
-- Identity keys (`Ed25519` + `ML-DSA-65` secret keys) and paired contacts (`ECHO1.` `psk` + `peerFingerprint`) MUST be stored with `0600` permissions on Unix and Android Keystore-wrapped on Android.
-- Ephemeral handshake secrets MUST use `zeroize::Zeroizing` and never be written to disk or logs.
-- All text is UTF-8; Thai text MUST be included in baseline `CHAT_MSG` and pairing-name tests.
+- Identity keys (`Ed25519` + `ML-DSA-65` secret keys) and paired contacts (`ECHO1.` `psk` + `peerFingerprint`) are stored locally in `p2pecho-state` (with `0600` permissions on Unix and app-private storage on Android).
+- Ephemeral handshake secrets use `zeroize::Zeroizing` and are never written to disk or logs.
+- All text is UTF-8; Thai text and emoji are covered in baseline `direct_chat_test` and `iroh_e2e_test`.
 
 ---
 
@@ -189,14 +211,6 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 | Project | Role | Relation |
 |---|---|---|
-| `p2pgate-rs` | Rust `iroh` QUIC + Mux + Crypto patterns | Reference & sibling crate (`Apache-2.0`); `p2pecho` reuses its `iroh` QUIC & `release-android` patterns |
-| `p2pgate` | Node.js HyperDHT tunnel (`v1.16.0`) | Optional fallback only; unmodified |
-| `p2pbeam` | File sharing + Air-Drive | Separate app; `B2.`/`ECHO1.` QR UX and direct `file_offer` patterns reused |
-
----
-
-## 11. Open Questions
-
-1. `[OPEN-1]` Rust PQ crate selection for `ML-KEM-768` & `ML-DSA-65`: evaluate `ml-kem` + `ml-dsa` (RustCrypto, pure Rust, cross-compiles cleanly to `aarch64-linux-android` / `musl`) vs `aws-lc-rs` (requires CMake/NASM on Windows CI). **Pure-Rust RustCrypto is strongly preferred** for zero-friction cross-compilation.
-2. `[OPEN-2]` Opus library on Android & Windows: `audiopus` / `opus` (C `libopus` via `cc` + NDK) vs Android `MediaCodec` (`audio/opus` built-in since API 29, or pure-Rust/static `libopus` for uniform `minSdk 26` support).
-3. `[OPEN-3]` Android FFI boundary: hand-written thin `jni` crate interface (zero extra build complexity, matches `p2pbeam` native style) vs `uniffi`.
+| `p2pgate-rs` | Rust `iroh` QUIC + Mux + Crypto patterns | Reference & sibling crate; `p2pecho` reuses its `iroh` QUIC & `release-android` patterns |
+| `p2pgate` | Node.js HyperDHT tunnel | Separate project; unmodified |
+| `p2pbeam` | File sharing + Air-Drive | Separate app; `B2.`/`ECHO1.` QR UX and direct transfer patterns inspired `p2pecho` |
