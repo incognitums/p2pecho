@@ -26,13 +26,16 @@ use tokio::task::JoinHandle;
 pub const DEFAULT_REKEY_INTERVAL: Duration = Duration::from_secs(180);
 
 /// Default timeout for establishing QUIC + PQ-Hybrid handshake + `RING` when dialing.
-pub const DEFAULT_DIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_DIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default timeout for waiting for peer `ACCEPT` / `REJECT` after `RING` is sent.
 pub const DEFAULT_DIAL_RING_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Default timeout for connecting a direct silent stream before sending a file.
 pub const DEFAULT_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for completing an incoming QUIC control stream + PQ-Hybrid handshake.
+pub const DEFAULT_INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Encrypted call control messages carried over `FrameType::CallCtrl` (`0x03`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,32 +451,51 @@ impl CallSession {
         contacts: &ContactStore,
     ) -> Result<IncomingSessionKind, CallError> {
         let conn = endpoint.accept().await?;
-        let mut ctrl = conn.accept_control_stream().await?;
+        Self::prepare_incoming_from_conn(conn, local_identity, contacts).await
+    }
 
-        let init_frame = read_frame(&mut ctrl).await?;
-        if init_frame.frame_type != FrameType::HsInit {
-            return Err(CallError::Transport(TransportError::UnexpectedFrame {
-                expected: FrameType::HsInit,
-                got: init_frame.frame_type,
-            }));
-        }
-        let init_msg = HsInitMessage::decode(&init_frame.payload)?;
-        let peer_pk = init_msg.identity_pk.clone();
-        let peer_fp = peer_pk.fingerprint();
+    /// Completes the PQ-Hybrid handshake and first-frame dispatch on an already accepted
+    /// [`TalkConnection`], bounded by [`DEFAULT_INCOMING_HANDSHAKE_TIMEOUT`].
+    pub async fn prepare_incoming_from_conn(
+        conn: TalkConnection,
+        local_identity: &StoredIdentity,
+        contacts: &ContactStore,
+    ) -> Result<IncomingSessionKind, CallError> {
+        let (mut ctrl, cipher, peer_pk, peer_fp, contact, first_frame) = tokio::time::timeout(
+            DEFAULT_INCOMING_HANDSHAKE_TIMEOUT,
+            async {
+                let mut ctrl = conn.accept_control_stream().await?;
 
-        let contact = contacts
-            .get_by_fingerprint(&peer_fp)?
-            .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
+                let init_frame = read_frame(&mut ctrl).await?;
+                if init_frame.frame_type != FrameType::HsInit {
+                    return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                        expected: FrameType::HsInit,
+                        got: init_frame.frame_type,
+                    }));
+                }
+                let init_msg = HsInitMessage::decode(&init_frame.payload)?;
+                let peer_pk = init_msg.identity_pk.clone();
+                let peer_fp = peer_pk.fingerprint();
 
-        let responder = PqHandshakeResponder::new(
-            local_identity.identity_keypair(),
-            peer_fp,
-            *local_identity.pairing_psk,
-        );
-        let (resp_msg, mut cipher) = responder.respond(&init_msg)?;
-        write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
+                let contact = contacts
+                    .get_by_fingerprint(&peer_fp)?
+                    .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
 
-        let first_frame = read_frame(&mut ctrl).await?;
+                let responder = PqHandshakeResponder::new(
+                    local_identity.identity_keypair(),
+                    peer_fp,
+                    *local_identity.pairing_psk,
+                );
+                let (resp_msg, cipher) = responder.respond(&init_msg)?;
+                write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
+
+                let first_frame = read_frame(&mut ctrl).await?;
+                Ok::<_, CallError>((ctrl, cipher, peer_pk, peer_fp, contact, first_frame))
+            },
+        )
+        .await
+        .map_err(|_| CallError::Protocol("incoming handshake timeout after 10s".to_string()))??;
+        let mut cipher = cipher;
         match first_frame.frame_type {
             FrameType::CallCtrl => {
                 let ring_pt = cipher
@@ -626,7 +648,7 @@ impl CallSession {
             },
         )
         .await
-        .map_err(|_| CallError::Protocol("peer unreachable (connect timeout after 15s)".to_string()))??;
+        .map_err(|_| CallError::Protocol("peer unreachable (connect timeout after 20s)".to_string()))??;
 
         // Wait for encrypted CallControl::Accept or Reject
         let answer_frame = tokio::time::timeout(DEFAULT_DIAL_RING_TIMEOUT, read_frame(&mut ctrl))

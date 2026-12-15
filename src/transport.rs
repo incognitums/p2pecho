@@ -196,6 +196,11 @@ impl TalkEndpoint {
     pub async fn close(&self) {
         self.endpoint.close().await;
     }
+
+    /// Notifies `iroh` that the host network may have changed (e.g. Android Wi-Fi/cellular switch).
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
+    }
 }
 
 /// Active `iroh` QUIC connection supporting control bi-streams and unreliable voice datagrams.

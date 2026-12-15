@@ -15,6 +15,8 @@ import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -487,6 +489,8 @@ class CallForegroundService : Service() {
 
     private var callWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private var pollScheduler: ScheduledExecutorService? = null
     private var pollTask: ScheduledFuture<*>? = null
@@ -514,6 +518,25 @@ class CallForegroundService : Service() {
 
         pollScheduler = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "p2pecho-event-poller").apply { isDaemon = true }
+        }
+
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        TalkEngineManager.notifyNetworkChangeAsync(pollScheduler)
+                    }
+
+                    override fun onLost(network: Network) {
+                        TalkEngineManager.notifyNetworkChangeAsync(pollScheduler)
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                connectivityManager = cm
+                networkCallback = cb
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -599,6 +622,15 @@ class CallForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        try {
+            val cb = networkCallback
+            if (cb != null) {
+                connectivityManager?.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Exception) {
+        }
+        networkCallback = null
+        connectivityManager = null
         stopEventPoller()
         dismissIncomingCallAlert(applicationContext)
         releaseCallWakeLock()

@@ -518,3 +518,16 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePollE
         Ok(json_ok_raw(&raw))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeNetworkChange(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        engine.notify_network_change()?;
+        Ok(json_ok(serde_json::json!({ "refreshed": true })))
+    })
+}

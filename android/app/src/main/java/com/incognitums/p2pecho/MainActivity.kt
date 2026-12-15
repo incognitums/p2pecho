@@ -545,6 +545,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         TalkEngineManager.isActivityForeground = true
         TalkEngineManager.attachUiEventListener(uiEventListener)
+        TalkEngineManager.notifyNetworkChangeAsync(worker)
         mainHandler.removeCallbacks(fallbackEventPoller)
         mainHandler.post(fallbackEventPoller)
         updateListenBadgeUi()

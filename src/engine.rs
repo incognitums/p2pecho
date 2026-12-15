@@ -290,131 +290,152 @@ impl TalkEngine {
 
         let handle = self.rt.spawn(async move {
             loop {
-                let incoming_kind =
-                    match CallSession::prepare_incoming_connection(&ep, &id, &contacts).await {
-                        Ok(k) => k,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if msg.contains("endpoint closed") {
-                                break;
-                            }
-                            push_event(&events, EngineEvent::Error { message: msg });
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            continue;
+                let conn = match ep.accept().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("endpoint closed") {
+                            break;
                         }
-                    };
-
-                let prepared = match incoming_kind {
-                    IncomingSessionKind::Direct(direct) => {
-                        let sd = state_dir.clone();
-                        let ev_q = Arc::clone(&events);
-                        tokio::spawn(async move {
-                            handle_incoming_direct_session(sd, ev_q, direct).await;
-                        });
+                        push_event(&events, EngineEvent::Error { message: msg });
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         continue;
                     }
-                    IncomingSessionKind::Call(call) => call,
                 };
 
-                let caller_name = prepared.caller_name().to_string();
-                let fingerprint = prepared.peer_fingerprint_hex();
-                let is_call_waiting = active_session
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(false)
-                    || dial_cancel
+                let id_c = id.clone();
+                let contacts_c = contacts.clone();
+                let state_dir_c = state_dir.clone();
+                let events_c = Arc::clone(&events);
+                let pending_incoming_c = Arc::clone(&pending_incoming);
+                let active_session_c = Arc::clone(&active_session);
+                let dial_cancel_c = Arc::clone(&dial_cancel);
+                let event_pump_task_c = Arc::clone(&event_pump_task);
+                let call_config_c = call_config.clone();
+
+                tokio::spawn(async move {
+                    let incoming_kind =
+                        match CallSession::prepare_incoming_from_conn(conn, &id_c, &contacts_c)
+                            .await
+                        {
+                            Ok(k) => k,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if !msg.contains("endpoint closed") {
+                                    push_event(&events_c, EngineEvent::Error { message: msg });
+                                }
+                                return;
+                            }
+                        };
+
+                    let prepared = match incoming_kind {
+                        IncomingSessionKind::Direct(direct) => {
+                            handle_incoming_direct_session(state_dir_c, events_c, direct).await;
+                            return;
+                        }
+                        IncomingSessionKind::Call(call) => call,
+                    };
+
+                    let caller_name = prepared.caller_name().to_string();
+                    let fingerprint = prepared.peer_fingerprint_hex();
+                    let is_call_waiting = active_session_c
                         .lock()
                         .map(|g| g.is_some())
-                        .unwrap_or(false);
-                let (decision_tx, decision_rx) = oneshot::channel::<IncomingDecision>();
+                        .unwrap_or(false)
+                        || dial_cancel_c
+                            .lock()
+                            .map(|g| g.is_some())
+                            .unwrap_or(false);
+                    let (decision_tx, decision_rx) = oneshot::channel::<IncomingDecision>();
 
-                {
-                    if let Ok(mut slot) = pending_incoming.lock() {
-                        *slot = Some(PendingIncomingSlot { decision_tx });
-                    }
-                }
-
-                if is_call_waiting {
-                    push_event(
-                        &events,
-                        EngineEvent::CallWaiting {
-                            caller_name,
-                            fingerprint,
-                        },
-                    );
-                } else {
-                    push_event(
-                        &events,
-                        EngineEvent::IncomingCall {
-                            caller_name,
-                            fingerprint,
-                        },
-                    );
-                }
-
-                enum RingOutcome {
-                    Decision(Result<IncomingDecision, oneshot::error::RecvError>),
-                    CallerClosed,
-                }
-
-                let outcome = tokio::select! {
-                    dec = decision_rx => RingOutcome::Decision(dec),
-                    _ = prepared.wait_closed() => RingOutcome::CallerClosed,
-                };
-
-                match outcome {
-                    RingOutcome::CallerClosed => {
-                        if let Ok(mut slot) = pending_incoming.lock() {
-                            *slot = None;
-                        }
-                        if is_call_waiting {
-                            push_event(
-                                &events,
-                                EngineEvent::CallWaitingEnded {
-                                    reason: "caller cancelled".to_string(),
-                                },
-                            );
-                        } else {
-                            push_event(
-                                &events,
-                                EngineEvent::Hangup {
-                                    reason: "caller cancelled".to_string(),
-                                },
-                            );
+                    {
+                        if let Ok(mut slot) = pending_incoming_c.lock() {
+                            *slot = Some(PendingIncomingSlot { decision_tx });
                         }
                     }
-                    RingOutcome::Decision(Ok(IncomingDecision::Accept(ack_tx))) => {
-                        match prepared.accept(call_config.clone()).await {
-                            Ok(session) => {
-                                let session = Arc::new(session);
-                                install_active_session(
-                                    &active_session,
-                                    &event_pump_task,
-                                    &events,
-                                    Arc::clone(&session),
-                                )
-                                .await;
-                                let _ = ack_tx.send(Ok(()));
+
+                    if is_call_waiting {
+                        push_event(
+                            &events_c,
+                            EngineEvent::CallWaiting {
+                                caller_name,
+                                fingerprint,
+                            },
+                        );
+                    } else {
+                        push_event(
+                            &events_c,
+                            EngineEvent::IncomingCall {
+                                caller_name,
+                                fingerprint,
+                            },
+                        );
+                    }
+
+                    enum RingOutcome {
+                        Decision(Result<IncomingDecision, oneshot::error::RecvError>),
+                        CallerClosed,
+                    }
+
+                    let outcome = tokio::select! {
+                        dec = decision_rx => RingOutcome::Decision(dec),
+                        _ = prepared.wait_closed() => RingOutcome::CallerClosed,
+                    };
+
+                    match outcome {
+                        RingOutcome::CallerClosed => {
+                            if let Ok(mut slot) = pending_incoming_c.lock() {
+                                *slot = None;
                             }
-                            Err(e) => {
-                                let err_str = e.to_string();
+                            if is_call_waiting {
                                 push_event(
-                                    &events,
-                                    EngineEvent::Error {
-                                        message: err_str.clone(),
+                                    &events_c,
+                                    EngineEvent::CallWaitingEnded {
+                                        reason: "caller cancelled".to_string(),
                                     },
                                 );
-                                let _ = ack_tx.send(Err(err_str));
+                            } else {
+                                push_event(
+                                    &events_c,
+                                    EngineEvent::Hangup {
+                                        reason: "caller cancelled".to_string(),
+                                    },
+                                );
                             }
                         }
+                        RingOutcome::Decision(Ok(IncomingDecision::Accept(ack_tx))) => {
+                            match prepared.accept(call_config_c).await {
+                                Ok(session) => {
+                                    let session = Arc::new(session);
+                                    install_active_session(
+                                        &active_session_c,
+                                        &event_pump_task_c,
+                                        &events_c,
+                                        Arc::clone(&session),
+                                    )
+                                    .await;
+                                    let _ = ack_tx.send(Ok(()));
+                                }
+                                Err(e) => {
+                                    let err_str = e.to_string();
+                                    push_event(
+                                        &events_c,
+                                        EngineEvent::Error {
+                                            message: err_str.clone(),
+                                        },
+                                    );
+                                    let _ = ack_tx.send(Err(err_str));
+                                }
+                            }
+                        }
+                        RingOutcome::Decision(Ok(IncomingDecision::Reject(reason))) => {
+                            let _ = prepared.reject(&reason).await;
+                        }
+                        RingOutcome::Decision(Err(_)) => {
+                            let _ = prepared.reject("listener stopped").await;
+                        }
                     }
-                    RingOutcome::Decision(Ok(IncomingDecision::Reject(reason))) => {
-                        let _ = prepared.reject(&reason).await;
-                    }
-                    RingOutcome::Decision(Err(_)) => {
-                        let _ = prepared.reject("listener stopped").await;
-                    }
-                }
+                });
             }
         });
 
@@ -566,7 +587,7 @@ impl TalkEngine {
         };
 
         let delivery_ok = self.rt.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
                 let mut stream =
                     match CallSession::connect_direct_stream(&ep, &id, &contact).await {
                         Ok(s) => s,
@@ -762,7 +783,7 @@ impl TalkEngine {
             };
 
             let delivered = self.rt.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), async {
                     let mut stream =
                         match CallSession::connect_direct_stream(&ep, &id, &contact).await {
                             Ok(s) => s,
@@ -909,6 +930,15 @@ impl TalkEngine {
             return Ok(c);
         }
         Err(format!("contact '{}' not found", query))
+    }
+
+    /// Notifies the active `iroh` endpoint that the host network may have changed.
+    pub fn notify_network_change(&self) -> Result<(), String> {
+        let ep = self.endpoint.lock().ok().and_then(|g| g.clone());
+        if let Some(ep) = ep {
+            self.rt.block_on(ep.network_change());
+        }
+        Ok(())
     }
 
     fn reset_endpoint(&self) {

@@ -63,6 +63,9 @@ object NativeTalkBridge {
     external fun nativeStopListen(handle: Long): String
 
     @JvmStatic
+    external fun nativeNetworkChange(handle: Long): String
+
+    @JvmStatic
     external fun nativeDialContact(handle: Long, contactName: String): String
 
     @JvmStatic
@@ -614,5 +617,22 @@ object TalkEngineManager {
         }
         stopCallMedia(context)
         onExternalHangupCallback?.invoke()
+    }
+
+    fun notifyNetworkChangeAsync(executor: java.util.concurrent.Executor?) {
+        val handle = engineHandle
+        if (handle == 0L || executor == null) return
+        try {
+            executor.execute {
+                val h = engineHandle
+                if (h != 0L) {
+                    try {
+                        NativeTalkBridge.nativeNetworkChange(h)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 }
