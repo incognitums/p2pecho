@@ -15,6 +15,9 @@ pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 16_000;
 /// Default samples per 20 ms frame at 16 kHz (`320` samples = `640` bytes PCM16 LE).
 pub const DEFAULT_FRAME_SAMPLES: usize = 320;
 
+/// Default Opus target voice bitrate in bits per second (`24 kbps`).
+pub const DEFAULT_OPUS_BITRATE_BPS: i32 = 24_000;
+
 /// Result of attempting to pop the next 20 ms playout frame from [`JitterBuffer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JitterPop {
@@ -228,6 +231,9 @@ pub trait VoiceCodec: Send {
     fn frame_samples(&self) -> usize;
     fn encode_frame(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError>;
     fn decode_frame(&mut self, encoded: &[u8]) -> Result<Vec<i16>, CodecError>;
+    fn decode_plc(&mut self) -> Result<Vec<i16>, CodecError> {
+        Ok(vec![0i16; self.frame_samples()])
+    }
 }
 
 /// Uncompressed little-endian PCM16 codec used in Phase 1a before native Opus integration.
@@ -283,5 +289,132 @@ impl VoiceCodec for PassthroughCodec {
             out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(out)
+    }
+}
+
+/// Pure-Rust 16 kHz mono 20 ms VoIP Opus codec backed by `rusty-opus`.
+pub struct OpusVoiceCodec {
+    encoder: Box<rusty_opus::OpusEncoder>,
+    decoder: Box<rusty_opus::OpusDecoder>,
+}
+
+impl Default for OpusVoiceCodec {
+    fn default() -> Self {
+        Self::new().expect("failed to initialize OpusVoiceCodec")
+    }
+}
+
+impl OpusVoiceCodec {
+    /// Creates a new `OpusVoiceCodec` configured for 16 kHz mono 20 ms VoIP with in-band FEC.
+    pub fn new() -> Result<Self, CodecError> {
+        let mut encoder = Box::new(
+            rusty_opus::OpusEncoder::new(
+                DEFAULT_SAMPLE_RATE_HZ as i32,
+                1,
+                rusty_opus::Application::Voip,
+            )
+            .map_err(|e| CodecError::EncodeFailed(e.to_string()))?,
+        );
+        encoder.bitrate_bps = DEFAULT_OPUS_BITRATE_BPS;
+        encoder.use_inband_fec = true;
+        encoder.packet_loss_perc = 10;
+        encoder.complexity = 5;
+
+        let decoder = Box::new(
+            rusty_opus::OpusDecoder::new(DEFAULT_SAMPLE_RATE_HZ as i32, 1)
+                .map_err(|e| CodecError::DecodeFailed(e.to_string()))?,
+        );
+
+        Ok(Self { encoder, decoder })
+    }
+}
+
+impl VoiceCodec for OpusVoiceCodec {
+    fn name(&self) -> &'static str {
+        "opus-16k-20ms"
+    }
+
+    fn sample_rate(&self) -> u32 {
+        DEFAULT_SAMPLE_RATE_HZ
+    }
+
+    fn frame_samples(&self) -> usize {
+        DEFAULT_FRAME_SAMPLES
+    }
+
+    fn encode_frame(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
+        if pcm.len() != DEFAULT_FRAME_SAMPLES {
+            return Err(CodecError::EncodeFailed(format!(
+                "expected {} PCM samples, got {}",
+                DEFAULT_FRAME_SAMPLES,
+                pcm.len()
+            )));
+        }
+        let mut pcm_f32 = [0.0f32; DEFAULT_FRAME_SAMPLES];
+        for (dst, &sample) in pcm_f32.iter_mut().zip(pcm.iter()) {
+            *dst = sample as f32 / 32768.0;
+        }
+        let mut out_buf = [0u8; 1500];
+        let len = self
+            .encoder
+            .encode(&pcm_f32, DEFAULT_FRAME_SAMPLES, &mut out_buf)
+            .map_err(|e| CodecError::EncodeFailed(e.to_string()))?;
+        Ok(out_buf[..len].to_vec())
+    }
+
+    fn decode_frame(&mut self, encoded: &[u8]) -> Result<Vec<i16>, CodecError> {
+        if encoded.is_empty() {
+            return Err(CodecError::DecodeFailed(
+                "cannot decode empty Opus packet".to_string(),
+            ));
+        }
+        let mut out_f32 = [0.0f32; DEFAULT_FRAME_SAMPLES];
+        let decoded = self
+            .decoder
+            .decode(encoded, DEFAULT_FRAME_SAMPLES, &mut out_f32)
+            .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+        let mut out_pcm = Vec::with_capacity(decoded);
+        for &s in &out_f32[..decoded] {
+            out_pcm.push((s * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
+        }
+        Ok(out_pcm)
+    }
+
+    fn decode_plc(&mut self) -> Result<Vec<i16>, CodecError> {
+        let mut out_f32 = [0.0f32; DEFAULT_FRAME_SAMPLES];
+        let decoded = self
+            .decoder
+            .decode(&[], DEFAULT_FRAME_SAMPLES, &mut out_f32)
+            .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+        let mut out_pcm = Vec::with_capacity(decoded);
+        for &s in &out_f32[..decoded] {
+            out_pcm.push((s * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
+        }
+        Ok(out_pcm)
+    }
+}
+
+/// Active voice codec selected during call setup (`RING` / `ACCEPT` negotiation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NegotiatedCodec {
+    Opus,
+    Pcm16,
+}
+
+impl NegotiatedCodec {
+    /// Returns the wire identifier advertised in `CallControl::Ring` / `Accept`.
+    pub fn as_wire_name(&self) -> &'static str {
+        match self {
+            Self::Opus => "opus",
+            Self::Pcm16 => "pcm16",
+        }
+    }
+
+    /// Instantiates the negotiated [`VoiceCodec`] implementation.
+    pub fn build_codec(&self) -> Result<Box<dyn VoiceCodec>, CodecError> {
+        match self {
+            Self::Opus => Ok(Box::new(OpusVoiceCodec::new()?)),
+            Self::Pcm16 => Ok(Box::new(PassthroughCodec::default())),
+        }
     }
 }

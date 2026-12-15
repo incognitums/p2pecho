@@ -1,7 +1,7 @@
 //! Unit tests for adaptive `JitterBuffer` and `VoiceCodec` / `PassthroughCodec`.
 
 use p2pecho::{
-    CodecError, JitterBuffer, JitterPop, PassthroughCodec, VoiceCodec,
+    CodecError, JitterBuffer, JitterPop, OpusVoiceCodec, PassthroughCodec, VoiceCodec,
 };
 
 #[test]
@@ -121,5 +121,86 @@ fn test_passthrough_codec_pcm16_roundtrip() {
     assert_eq!(
         codec.decode_frame(&[0x01, 0x02, 0x03]),
         Err(CodecError::InvalidByteLength(3))
+    );
+}
+
+#[test]
+fn test_opus_codec_20ms_roundtrip_and_compression_ratio() {
+    let mut codec = OpusVoiceCodec::new().expect("create OpusVoiceCodec");
+    assert_eq!(codec.name(), "opus-16k-20ms");
+    assert_eq!(codec.sample_rate(), 16_000);
+    assert_eq!(codec.frame_samples(), 320);
+
+    let mut total_encoded_bytes = 0usize;
+    let mut post_warmup_rms = Vec::new();
+
+    for frame_idx in 0..20usize {
+        let pcm_in: Vec<i16> = (0..320)
+            .map(|i| {
+                let sample_index = (frame_idx * 320 + i) as f32;
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * sample_index / 16_000.0;
+                (phase.sin() * 14_000.0).round() as i16
+            })
+            .collect();
+
+        let encoded = codec.encode_frame(&pcm_in).expect("encode opus 20ms frame");
+        assert!(
+            encoded.len() < 160,
+            "encoded Opus frame {} must be < 160 bytes (got {})",
+            frame_idx,
+            encoded.len()
+        );
+        total_encoded_bytes += encoded.len();
+
+        let pcm_out = codec.decode_frame(&encoded).expect("decode opus 20ms frame");
+        assert_eq!(pcm_out.len(), 320);
+
+        if frame_idx >= 3 {
+            let sum_sq: f64 = pcm_out.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            let rms = (sum_sq / pcm_out.len() as f64).sqrt();
+            post_warmup_rms.push(rms);
+        }
+    }
+
+    let avg_bytes = total_encoded_bytes as f64 / 20.0;
+    assert!(
+        avg_bytes <= 100.0,
+        "average Opus packet size must be <= 100 bytes/frame (got {:.1})",
+        avg_bytes
+    );
+    for (idx, rms) in post_warmup_rms.iter().enumerate() {
+        assert!(
+            *rms > 1000.0,
+            "post-warmup decoded Opus frame {} RMS too low: {:.1}",
+            idx + 3,
+            rms
+        );
+    }
+}
+
+#[test]
+fn test_opus_codec_plc_and_malformed_packet_no_panic() {
+    let mut codec = OpusVoiceCodec::new().expect("create OpusVoiceCodec");
+
+    for frame_idx in 0..4usize {
+        let pcm_in: Vec<i16> = (0..320)
+            .map(|i| {
+                let sample_index = (frame_idx * 320 + i) as f32;
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * sample_index / 16_000.0;
+                (phase.sin() * 12_000.0).round() as i16
+            })
+            .collect();
+        let encoded = codec.encode_frame(&pcm_in).expect("encode warmup frame");
+        let decoded = codec.decode_frame(&encoded).expect("decode warmup frame");
+        assert_eq!(decoded.len(), 320);
+    }
+
+    let plc = codec.decode_plc().expect("decode PLC frame");
+    assert_eq!(plc.len(), 320);
+
+    assert!(codec.decode_frame(&[]).is_err(), "empty packet must fail");
+    assert!(
+        codec.decode_frame(&[0xFF, 0x03]).is_err(),
+        "malformed packet must return Err without panic"
     );
 }

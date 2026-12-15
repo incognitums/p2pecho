@@ -4,7 +4,6 @@ use crate::call::{
     CallConfig, CallEvent, CallSession, IncomingSessionKind, PreparedDirectSession,
 };
 use crate::chat_store::{self, sanitize_filename, ChatRecord};
-use crate::jitter::JitterPop;
 use crate::pairing::PairingBundle;
 use crate::storage::{ensure_state_dir, ContactRecord, ContactStore, StoredIdentity};
 use crate::transport::TalkEndpoint;
@@ -50,6 +49,8 @@ pub enum EngineEvent {
         rtt_ms: Option<f64>,
         mode: String,
         epoch: u32,
+        #[serde(default)]
+        codec: String,
     },
     #[serde(rename_all = "camelCase")]
     Chat {
@@ -826,21 +827,18 @@ impl TalkEngine {
         Ok(sent_count)
     }
 
-    /// Encrypts and transmits one 20 ms encoded voice frame over the active call session.
+    /// Encodes and transmits one 20 ms PCM16 LE voice frame (`640` bytes) over the active call session.
     pub fn send_voice_frame(&self, frame: &[u8]) -> Result<(), String> {
         let session = self.require_active_session()?;
         self.rt
-            .block_on(session.send_voice_encoded(frame))
+            .block_on(session.send_voice_pcm_le(frame))
             .map_err(|e| e.to_string())
     }
 
-    /// Pops the next sequence-ordered voice frame from the active session's `JitterBuffer`.
+    /// Pops and decodes the next sequence-ordered voice frame (with PLC on loss) as PCM16 LE bytes.
     pub fn pop_voice_frame(&self) -> Option<Vec<u8>> {
         let session = self.require_active_session().ok()?;
-        match self.rt.block_on(session.pop_voice_frame()) {
-            JitterPop::Frame(bytes) => Some(bytes),
-            JitterPop::Buffering | JitterPop::Missing => None,
-        }
+        self.rt.block_on(session.pop_voice_pcm_le())
     }
 
     /// Triggers an on-demand mid-call PQ-Hybrid key rotation (`epoch -> epoch + 1`).
@@ -1062,6 +1060,7 @@ async fn install_active_session(
             rtt_ms: route_info.rtt_ms,
             mode: session.transport_mode().to_string(),
             epoch,
+            codec: session.codec_name().to_string(),
         },
     );
 

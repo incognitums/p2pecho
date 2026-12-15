@@ -1,7 +1,7 @@
 //! Encrypted 1:1 call signaling (`CALL_CTRL`), live session multiplexing, and mid-call rekeying.
 
 use crate::jitter::{
-    CodecError, JitterBuffer, JitterPop, JitterStats, PassthroughCodec, VoiceCodec,
+    CodecError, JitterBuffer, JitterPop, JitterStats, NegotiatedCodec, PassthroughCodec, VoiceCodec,
     DEFAULT_MAX_CAPACITY, DEFAULT_TARGET_DELAY_FRAMES,
 };
 use crate::pq_crypto::{
@@ -41,8 +41,15 @@ pub const DEFAULT_INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CallControl {
-    Ring { caller_name: String },
-    Accept,
+    Ring {
+        caller_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codecs: Option<Vec<String>>,
+    },
+    Accept {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
+    },
     Reject { reason: String },
     Hangup,
     Mute { muted: bool },
@@ -158,6 +165,8 @@ pub struct CallConfig {
     pub jitter_target_frames: usize,
     /// Maximum jitter buffer capacity in frames (default `64`).
     pub jitter_max_capacity: usize,
+    /// Prefer Opus 20 ms VoIP compression when supported by both peers (default `true`).
+    pub prefer_opus: bool,
 }
 
 impl Default for CallConfig {
@@ -166,6 +175,39 @@ impl Default for CallConfig {
             rekey_interval: Some(DEFAULT_REKEY_INTERVAL),
             jitter_target_frames: DEFAULT_TARGET_DELAY_FRAMES,
             jitter_max_capacity: DEFAULT_MAX_CAPACITY,
+            prefer_opus: true,
+        }
+    }
+}
+
+impl CallConfig {
+    fn offered_codecs(&self) -> Option<Vec<String>> {
+        if self.prefer_opus {
+            Some(vec!["opus".to_string(), "pcm16".to_string()])
+        } else {
+            None
+        }
+    }
+
+    fn negotiate_incoming(&self, offered_codecs: Option<&[String]>) -> (NegotiatedCodec, Option<String>) {
+        let peer_supports_opus = offered_codecs
+            .map(|list| list.iter().any(|c| c.eq_ignore_ascii_case("opus")))
+            .unwrap_or(false);
+        if self.prefer_opus && peer_supports_opus {
+            (NegotiatedCodec::Opus, Some("opus".to_string()))
+        } else {
+            (NegotiatedCodec::Pcm16, None)
+        }
+    }
+
+    fn negotiate_dial_accept(&self, accept_codec: Option<&str>) -> NegotiatedCodec {
+        let accepted_opus = accept_codec
+            .map(|c| c.eq_ignore_ascii_case("opus"))
+            .unwrap_or(false);
+        if self.prefer_opus && accepted_opus {
+            NegotiatedCodec::Opus
+        } else {
+            NegotiatedCodec::Pcm16
         }
     }
 }
@@ -202,6 +244,7 @@ struct SessionInner {
     peer_name: String,
     jitter: Mutex<JitterBuffer>,
     codec: Mutex<Box<dyn VoiceCodec>>,
+    codec_name: &'static str,
     pending_rekey: Mutex<Option<(RekeyInitiatorState, oneshot::Sender<Result<u32, CallError>>)>>,
     stream_voice_tx_seq: Mutex<u64>,
     muted: Mutex<bool>,
@@ -267,6 +310,7 @@ pub struct PreparedIncomingCall {
     peer_pk: IdentityPublicKey,
     peer_fingerprint: [u8; 32],
     caller_name: String,
+    offered_codecs: Option<Vec<String>>,
 }
 
 impl PreparedIncomingCall {
@@ -299,9 +343,14 @@ impl PreparedIncomingCall {
             our_identity,
             peer_pk,
             caller_name,
+            offered_codecs,
             ..
         } = self;
-        let acc = CallControl::Accept.encode()?;
+        let (negotiated, accept_codec) = config.negotiate_incoming(offered_codecs.as_deref());
+        let acc = CallControl::Accept {
+            codec: accept_codec,
+        }
+        .encode()?;
         let acc_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &acc)?;
         write_frame(&mut ctrl, FrameType::CallCtrl, &acc_ct).await?;
 
@@ -313,6 +362,7 @@ impl PreparedIncomingCall {
             peer_pk,
             caller_name,
             config,
+            negotiated,
         ))
     }
 
@@ -500,8 +550,11 @@ impl CallSession {
             FrameType::CallCtrl => {
                 let ring_pt = cipher
                     .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &first_frame.payload)?;
-                let caller_name = match CallControl::decode(&ring_pt)? {
-                    CallControl::Ring { caller_name } => caller_name,
+                let (caller_name, offered_codecs) = match CallControl::decode(&ring_pt)? {
+                    CallControl::Ring {
+                        caller_name,
+                        codecs,
+                    } => (caller_name, codecs),
                     other => {
                         return Err(CallError::Protocol(format!(
                             "expected RING, got {:?}",
@@ -524,6 +577,7 @@ impl CallSession {
                     peer_pk,
                     peer_fingerprint: peer_fp,
                     caller_name: display_peer,
+                    offered_codecs,
                 }))
             }
             FrameType::DirectText | FrameType::FileStart => {
@@ -638,6 +692,7 @@ impl CallSession {
                 // Send encrypted CallControl::Ring
                 let ring_bytes = CallControl::Ring {
                     caller_name: local_identity.display_name.clone(),
+                    codecs: config.offered_codecs(),
                 }
                 .encode()?;
                 let ring_ct =
@@ -662,8 +717,8 @@ impl CallSession {
         }
         let answer_pt =
             cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &answer_frame.payload)?;
-        match CallControl::decode(&answer_pt)? {
-            CallControl::Accept => {}
+        let negotiated = match CallControl::decode(&answer_pt)? {
+            CallControl::Accept { codec } => config.negotiate_dial_accept(codec.as_deref()),
             CallControl::Reject { reason } => return Err(CallError::CallRejected(reason)),
             other => {
                 return Err(CallError::Protocol(format!(
@@ -671,7 +726,7 @@ impl CallSession {
                     other
                 )))
             }
-        }
+        };
 
         Ok(Self::spawn_active(
             conn,
@@ -681,6 +736,7 @@ impl CallSession {
             peer_pk,
             contact.name.clone(),
             config,
+            negotiated,
         ))
     }
 
@@ -733,8 +789,11 @@ impl CallSession {
         }
         let ring_pt =
             cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_frame.payload)?;
-        let caller_name = match CallControl::decode(&ring_pt)? {
-            CallControl::Ring { caller_name } => caller_name,
+        let (caller_name, offered_codecs) = match CallControl::decode(&ring_pt)? {
+            CallControl::Ring {
+                caller_name,
+                codecs,
+            } => (caller_name, codecs),
             other => {
                 return Err(CallError::Protocol(format!(
                     "expected RING, got {:?}",
@@ -760,7 +819,11 @@ impl CallSession {
             return Err(CallError::CallRejected("declined locally".to_string()));
         }
 
-        let acc = CallControl::Accept.encode()?;
+        let (negotiated, accept_codec) = config.negotiate_incoming(offered_codecs.as_deref());
+        let acc = CallControl::Accept {
+            codec: accept_codec,
+        }
+        .encode()?;
         let acc_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &acc)?;
         write_frame(&mut ctrl, FrameType::CallCtrl, &acc_ct).await?;
 
@@ -772,6 +835,7 @@ impl CallSession {
             peer_pk,
             display_peer,
             config,
+            negotiated,
         ))
     }
 
@@ -814,8 +878,11 @@ impl CallSession {
         }
         let ring_pt =
             cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_frame.payload)?;
-        let caller_name = match CallControl::decode(&ring_pt)? {
-            CallControl::Ring { caller_name } => caller_name,
+        let (caller_name, offered_codecs) = match CallControl::decode(&ring_pt)? {
+            CallControl::Ring {
+                caller_name,
+                codecs,
+            } => (caller_name, codecs),
             other => {
                 return Err(CallError::Protocol(format!(
                     "expected RING, got {:?}",
@@ -841,7 +908,11 @@ impl CallSession {
             return Err(CallError::CallRejected("declined locally".to_string()));
         }
 
-        let acc = CallControl::Accept.encode()?;
+        let (negotiated, accept_codec) = config.negotiate_incoming(offered_codecs.as_deref());
+        let acc = CallControl::Accept {
+            codec: accept_codec,
+        }
+        .encode()?;
         let acc_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &acc)?;
         write_frame(&mut ctrl, FrameType::CallCtrl, &acc_ct).await?;
 
@@ -853,6 +924,7 @@ impl CallSession {
             peer_pk,
             display_peer,
             config,
+            negotiated,
         ))
     }
 
@@ -864,10 +936,15 @@ impl CallSession {
         peer_pk: IdentityPublicKey,
         peer_name: String,
         config: CallConfig,
+        negotiated_codec: NegotiatedCodec,
     ) -> Self {
         let QuicBiStream { send, mut recv } = ctrl;
         let jitter = JitterBuffer::new(config.jitter_target_frames, config.jitter_max_capacity);
-        let codec: Box<dyn VoiceCodec> = Box::new(PassthroughCodec::default());
+        let codec: Box<dyn VoiceCodec> = match negotiated_codec.build_codec() {
+            Ok(c) => c,
+            Err(_) => Box::new(PassthroughCodec::default()),
+        };
+        let codec_name = codec.name();
 
         let inner = Arc::new(SessionInner {
             conn: conn.clone(),
@@ -878,6 +955,7 @@ impl CallSession {
             peer_name,
             jitter: Mutex::new(jitter),
             codec: Mutex::new(codec),
+            codec_name,
             pending_rekey: Mutex::new(None),
             stream_voice_tx_seq: Mutex::new(0),
             muted: Mutex::new(false),
@@ -1131,6 +1209,11 @@ impl CallSession {
         &self.inner.peer_name
     }
 
+    /// Returns the negotiated active [`VoiceCodec`] identifier (e.g. `"opus-16k-20ms"` or `"pcm16-passthrough"`).
+    pub fn codec_name(&self) -> &'static str {
+        self.inner.codec_name
+    }
+
     /// Inspects the active `iroh` QUIC route (`DIRECT` vs `RELAY` + RTT).
     pub fn route_status(&self) -> RouteStatus {
         self.inner.conn.route_status()
@@ -1158,6 +1241,21 @@ impl CallSession {
         self.inner
             .send_encrypted_frame(FrameType::ChatMsg, &json)
             .await
+    }
+
+    /// Encodes a 20 ms little-endian PCM16 byte slice (`640` bytes) via the active `VoiceCodec`
+    /// and transmits it encrypted over the active voice transport.
+    pub async fn send_voice_pcm_le(&self, pcm_le: &[u8]) -> Result<(), CallError> {
+        if pcm_le.len() % 2 != 0 {
+            return Err(CallError::Codec(CodecError::InvalidByteLength(
+                pcm_le.len(),
+            )));
+        }
+        let mut pcm = Vec::with_capacity(pcm_le.len() / 2);
+        for chunk in pcm_le.chunks_exact(2) {
+            pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        self.send_voice_pcm(&pcm).await
     }
 
     /// Encodes a 20 ms PCM16 frame via the configured `VoiceCodec` and transmits it encrypted
@@ -1210,6 +1308,31 @@ impl CallSession {
     /// Pops the next sequence-ordered voice frame from the inbound [`JitterBuffer`].
     pub async fn pop_voice_frame(&self) -> JitterPop {
         self.inner.jitter.lock().await.pop_next()
+    }
+
+    /// Pops the next sequence-ordered voice frame from the inbound [`JitterBuffer`], decodes it
+    /// (or invokes Opus/codec PLC on packet loss/corruption), and returns little-endian PCM16 bytes.
+    pub async fn pop_voice_pcm_le(&self) -> Option<Vec<u8>> {
+        let popped = self.inner.jitter.lock().await.pop_next();
+        let samples = match popped {
+            JitterPop::Frame(encoded) => {
+                let mut codec = self.inner.codec.lock().await;
+                match codec.decode_frame(&encoded) {
+                    Ok(pcm) => pcm,
+                    Err(_) => codec.decode_plc().ok()?,
+                }
+            }
+            JitterPop::Missing => {
+                let mut codec = self.inner.codec.lock().await;
+                codec.decode_plc().ok()?
+            }
+            JitterPop::Buffering => return None,
+        };
+        let mut out = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        Some(out)
     }
 
     /// Returns a snapshot of inbound [`JitterStats`].

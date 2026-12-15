@@ -33,9 +33,9 @@ pub use chat_store::{
 };
 pub use engine::{EngineEvent, TalkEngine};
 pub use jitter::{
-    CodecError, JitterBuffer, JitterPop, JitterStats, PassthroughCodec, VoiceCodec,
-    DEFAULT_FRAME_SAMPLES, DEFAULT_MAX_CAPACITY, DEFAULT_SAMPLE_RATE_HZ,
-    DEFAULT_TARGET_DELAY_FRAMES,
+    CodecError, JitterBuffer, JitterPop, JitterStats, NegotiatedCodec, OpusVoiceCodec,
+    PassthroughCodec, VoiceCodec, DEFAULT_FRAME_SAMPLES, DEFAULT_MAX_CAPACITY,
+    DEFAULT_OPUS_BITRATE_BPS, DEFAULT_SAMPLE_RATE_HZ, DEFAULT_TARGET_DELAY_FRAMES,
 };
 pub use pairing::{
     render_terminal_qr, PairingBundle, PairingError, PAIRING_PREFIX, PAIRING_VERSION,

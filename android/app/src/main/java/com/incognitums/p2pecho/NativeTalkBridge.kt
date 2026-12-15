@@ -413,7 +413,7 @@ object TalkEngineManager {
             "CallWaitingEnded" -> DebugLogStore.log("EVT", "CallWaitingEnded (${ev.optString("reason", "")})")
             "Connected" -> DebugLogStore.log(
                 "EVT",
-                "Connected route=${ev.optString("route", "")} rtt=${ev.optInt("rttMs", -1)}ms",
+                "Connected codec=${ev.optString("codec", "")} route=${ev.optString("route", "")} rtt=${ev.optInt("rttMs", -1)}ms",
             )
             "Hangup" -> DebugLogStore.log("EVT", "Hangup (${ev.optString("reason", "")})")
             "DirectMessage" -> DebugLogStore.log("EVT", "DirectMessage received (${ev.optString("id", "")})")

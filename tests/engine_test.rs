@@ -10,6 +10,32 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+fn sine_pcm16_le_frame(frame_idx: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(640);
+    for i in 0..320usize {
+        let sample_index = (frame_idx * 320 + i) as f32;
+        let phase = 2.0 * std::f32::consts::PI * 440.0 * sample_index / 16_000.0;
+        let sample = (phase.sin() * 14_000.0).round() as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn pcm16_le_rms(pcm_le: &[u8]) -> f64 {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for chunk in pcm_le.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
+        sum_sq += s * s;
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt()
+    }
+}
+
 fn temp_engine_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).expect("rng");
@@ -120,14 +146,20 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     let alice_conn = poll_until_event(&alice, Duration::from_secs(10), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
-    assert!(matches!(
-        bob_conn,
-        EngineEvent::Connected { epoch: 0, .. }
-    ));
-    assert!(matches!(
-        alice_conn,
-        EngineEvent::Connected { epoch: 0, .. }
-    ));
+    match bob_conn {
+        EngineEvent::Connected { epoch, codec, .. } => {
+            assert_eq!(epoch, 0);
+            assert_eq!(codec, "opus-16k-20ms");
+        }
+        other => panic!("expected Connected on Bob, got {:?}", other),
+    }
+    match alice_conn {
+        EngineEvent::Connected { epoch, codec, .. } => {
+            assert_eq!(epoch, 0);
+            assert_eq!(codec, "opus-16k-20ms");
+        }
+        other => panic!("expected Connected on Alice, got {:?}", other),
+    }
 
     // 6. Alice sends Thai UTF-8 chat -> Bob receives exact text
     alice
@@ -143,11 +175,9 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
         other => panic!("expected Chat event, got {:?}", other),
     }
 
-    // 7. Alice sends 20 encrypted voice frames -> Bob pops all 20 frames in order
-    for seq in 0u8..20 {
-        let mut pcm_bytes = vec![0u8; 640];
-        pcm_bytes[0] = seq;
-        pcm_bytes[639] = 255 - seq;
+    // 7. Alice sends 20 encrypted Opus voice frames -> Bob pops all 20 decoded 640B frames in order
+    for seq in 0usize..20 {
+        let pcm_bytes = sine_pcm16_le_frame(seq);
         alice
             .send_voice_frame(&pcm_bytes)
             .expect("Alice send_voice_frame");
@@ -166,8 +196,14 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     assert_eq!(popped.len(), 20, "Bob must pop all 20 voice frames");
     for (idx, frame) in popped.iter().enumerate() {
         assert_eq!(frame.len(), 640);
-        assert_eq!(frame[0], idx as u8);
-        assert_eq!(frame[639], 255 - (idx as u8));
+        if idx >= 3 {
+            assert!(
+                pcm16_le_rms(frame) > 1000.0,
+                "decoded Opus frame {} RMS too low: {}",
+                idx,
+                pcm16_le_rms(frame)
+            );
+        }
     }
 
     // 8. Alice triggers mid-call REKEY -> both observe Rekeyed { epoch: 1 }
@@ -340,9 +376,8 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
         other => panic!("expected Chat from Alice, got {:?}", other),
     }
 
-    for seq in 0u8..10 {
-        let mut frame = vec![0u8; 640];
-        frame[0] = 100 + seq;
+    for seq in 0usize..10 {
+        let frame = sine_pcm16_le_frame(seq);
         bob.send_voice_frame(&frame)
             .expect("bob send voice to alice during call waiting");
         std::thread::sleep(Duration::from_millis(5));
@@ -429,10 +464,8 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
         other => panic!("expected Chat from Charlie, got {:?}", other),
     }
 
-    for seq in 0u8..5 {
-        let mut test_frame = vec![0u8; 640];
-        test_frame[0] = 0x50 + seq;
-        test_frame[639] = 0xA0 + seq;
+    for seq in 0usize..5 {
+        let test_frame = sine_pcm16_le_frame(seq);
         charlie
             .send_voice_frame(&test_frame)
             .expect("charlie send voice frame to bob");
@@ -454,8 +487,14 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     );
     for (idx, frame) in bob_popped2.iter().enumerate() {
         assert_eq!(frame.len(), 640);
-        assert_eq!(frame[0], 0x50 + (idx as u8));
-        assert_eq!(frame[639], 0xA0 + (idx as u8));
+        if idx >= 3 {
+            assert!(
+                pcm16_le_rms(frame) > 1000.0,
+                "decoded Charlie Opus frame {} RMS too low: {}",
+                idx,
+                pcm16_le_rms(frame)
+            );
+        }
     }
 
     bob.hangup().expect("bob hangup charlie");

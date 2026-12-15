@@ -282,6 +282,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentEpoch: Int = 1
     private var currentRoute: String = "IDLE"
+    private var currentCodec: String = ""
     private var currentRttMs: Double? = null
     private var pendingIncomingCaller: String? = null
     private var pendingIncomingFingerprint: String? = null
@@ -2879,6 +2880,7 @@ class MainActivity : AppCompatActivity() {
         hideCallWaitingBanner()
         currentEpoch = 0
         currentRoute = "IDLE"
+        currentCodec = ""
         currentRttMs = null
         unreadChatCount = 0
         updateChatToggleButton()
@@ -3334,6 +3336,13 @@ class MainActivity : AppCompatActivity() {
                     activeCallPeerFingerprint = resolvedFp
                 }
                 currentRoute = ev.optString("route", "DIRECT").uppercase(Locale.US)
+                val rawCodec = ev.optString("codec", "").lowercase(Locale.US)
+                currentCodec = when {
+                    rawCodec.contains("opus") -> "OPUS"
+                    rawCodec.contains("pcm16") -> "PCM16"
+                    rawCodec.isNotBlank() -> rawCodec.uppercase(Locale.US)
+                    else -> ""
+                }
                 currentRttMs = if (ev.isNull("rttMs")) null else ev.optDouble("rttMs")
                 currentEpoch = ev.optInt("epoch", 1)
 
@@ -3453,13 +3462,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildTelemetrySummary(): String {
         val rttPart = currentRttMs?.let { "${it.roundToInt()}ms" } ?: "--ms"
-        return "PQ · $currentRoute · $rttPart · E$currentEpoch"
+        val codecPart = if (currentCodec.isNotBlank()) " · $currentCodec" else ""
+        return "PQ$codecPart · $currentRoute · $rttPart · E$currentEpoch"
     }
 
     private fun updateCallStatusBadge() {
         val rttPart = currentRttMs?.let { "${it.roundToInt()}ms" } ?: "--ms"
         val routeLabel = if (currentRoute == "IDLE") "DIRECT" else currentRoute
-        callStatusBadge.text = "🔒 PQ · $routeLabel · $rttPart"
+        val codecPart = if (currentCodec.isNotBlank()) " · $currentCodec" else ""
+        callStatusBadge.text = "🔒 PQ$codecPart · $routeLabel · $rttPart"
         callEpochSubText.text = "Epoch $currentEpoch · X25519 + ML-KEM-768"
     }
 
