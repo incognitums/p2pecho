@@ -253,8 +253,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var receivedStorageStatsText: TextView
     private lateinit var clearReceivedFilesBtn: Button
     private lateinit var renameInput: EditText
+    private lateinit var bootStatusText: TextView
+    private lateinit var backgroundSetupBanner: LinearLayout
+    private lateinit var backgroundSetupBannerTitle: TextView
+    private lateinit var backgroundSetupBannerDesc: TextView
     private var advancedExpanded = false
     private var currentIdentity: IdentitySummary? = null
+    private var detectedMissedBootThisLaunch: Boolean = false
+    private var bannerDismissedForSession: Boolean = false
 
     // Full-Screen Call Overlay
     private lateinit var callOverlay: FrameLayout
@@ -536,6 +542,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        detectedMissedBootThisLaunch = CallForegroundService.wasBootAutoStartMissed(applicationContext)
+        CallForegroundService.recordUiSessionBootCount(applicationContext)
         applyLockScreenWakeupFlags()
         createMessageNotificationChannel()
         buildDarkNavyUi()
@@ -568,6 +576,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        CallForegroundService.recordUiSessionBootCount(applicationContext)
         TalkEngineManager.isActivityForeground = true
         TalkEngineManager.attachUiEventListener(uiEventListener)
         TalkEngineManager.notifyNetworkChangeAsync(worker)
@@ -577,6 +586,11 @@ class MainActivity : AppCompatActivity() {
         mainHandler.post(networkStatusPoller)
         updateListenBadgeUi()
         updateNetworkAndDebugUi()
+        refreshBackgroundSetupBanner()
+        if (::bootStatusText.isInitialized) {
+            bootStatusText.text =
+                "สถานะบูตล่าสุด: ${CallForegroundService.getLastBootStatus(applicationContext)}"
+        }
         renderContactListFromCache()
         syncCallControlsUi()
 
@@ -1072,6 +1086,69 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, dp(24))
         }
+
+        // Background / Auto-Launch Warning Banner (shown when battery/notif/OEM autostart needs setup)
+        backgroundSetupBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(0xFF2B2110.toInt(), COL_AMBER, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+            visibility = View.GONE
+        }
+        backgroundSetupBannerTitle = TextView(this).apply {
+            text = "⚠️ ตั้งค่าการทำงานพื้นหลังเพื่อให้รับสายได้ตลอด (แม้ปิดจอ/รีบูต)"
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_AMBER)
+        }
+        backgroundSetupBannerDesc = TextView(this).apply {
+            text = "แตะ \"ตั้งค่า\" เพื่อตรวจสิทธิ์แบตเตอรี่ การแจ้งเตือน และเปิดใช้งานอัตโนมัติ (Auto-launch)"
+            textSize = 12f
+            setTextColor(COL_TEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) }
+        }
+        val bannerBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+        val bannerLaterBtn = makeActionButton("ไว้ทีหลัง", COL_SURFACE_ALT, COL_SUBTEXT).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(8) }
+            setOnClickListener {
+                bannerDismissedForSession = true
+                backgroundSetupBanner.visibility = View.GONE
+            }
+        }
+        val bannerSetupBtn = makeActionButton("ตั้งค่า", COL_AMBER, COL_BG).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { showBackgroundSetupGuideDialog() }
+        }
+        bannerBtnRow.addView(bannerLaterBtn)
+        bannerBtnRow.addView(bannerSetupBtn)
+        backgroundSetupBanner.addView(backgroundSetupBannerTitle)
+        backgroundSetupBanner.addView(backgroundSetupBannerDesc)
+        backgroundSetupBanner.addView(bannerBtnRow)
+        col.addView(backgroundSetupBanner)
 
         // Prominent "+ เพิ่มเพื่อน" CTA Button
         val addFriendBtn = Button(this).apply {
@@ -1976,7 +2053,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(12) }
-            setOnClickListener { openBatteryOptimizationSettings() }
+            setOnClickListener { showBackgroundSetupGuideDialog() }
         }
         advancedContentContainer.addView(batteryOptBtn)
 
@@ -2005,6 +2082,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
         advancedContentContainer.addView(autoStartToggleBtn)
+
+        bootStatusText = TextView(this).apply {
+            text = "สถานะบูตล่าสุด: ${CallForegroundService.getLastBootStatus(applicationContext)}"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(COL_SUBTEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        advancedContentContainer.addView(bootStatusText)
 
         // L4: Storage usage & cleanup for received_files
         advancedContentContainer.addView(
@@ -3240,22 +3329,285 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isRestrictiveOemManufacturer(): Boolean {
+        val mfr = Build.MANUFACTURER.orEmpty().lowercase(Locale.US)
+        val brand = Build.BRAND.orEmpty().lowercase(Locale.US)
+        val restrictive = setOf(
+            "realme",
+            "oppo",
+            "oneplus",
+            "xiaomi",
+            "redmi",
+            "poco",
+            "vivo",
+            "iqoo",
+            "huawei",
+            "honor",
+            "samsung",
+            "asus",
+        )
+        return restrictive.any { key -> mfr.contains(key) || brand.contains(key) }
+    }
+
+    private fun refreshBackgroundSetupBanner() {
+        if (!::backgroundSetupBanner.isInitialized) return
+        val batteryMissing = !isIgnoringBatteryOptimizations()
+        val notifMissing = !NotificationManagerCompat.from(this).areNotificationsEnabled()
+        val oemPending =
+            isRestrictiveOemManufacturer() && !CallForegroundService.isOemAutostartConfirmed(applicationContext)
+        val shouldShow =
+            (batteryMissing || notifMissing || detectedMissedBootThisLaunch || oemPending) &&
+                !bannerDismissedForSession
+
+        if (!shouldShow) {
+            backgroundSetupBanner.visibility = View.GONE
+            return
+        }
+
+        backgroundSetupBanner.visibility = View.VISIBLE
+        backgroundSetupBannerTitle.text = if (detectedMissedBootThisLaunch) {
+            "⚠️ รีบูตล่าสุด p2pecho ไม่เปิดอัตโนมัติ — แตะเพื่อตั้งค่า Auto-launch"
+        } else {
+            "⚠️ ตั้งค่าการทำงานพื้นหลังเพื่อให้รับสายได้ตลอด (แม้ปิดจอ/รีบูต)"
+        }
+
+        val missingParts = mutableListOf<String>()
+        if (batteryMissing) missingParts.add("ไม่จำกัดแบตเตอรี่")
+        if (notifMissing) missingParts.add("สิทธิ์แจ้งเตือน")
+        if (oemPending || detectedMissedBootThisLaunch) {
+            val mfrLabel = Build.MANUFACTURER?.takeIf { it.isNotBlank() } ?: "รุ่นมือถือ"
+            missingParts.add("Auto-launch ($mfrLabel)")
+        }
+        backgroundSetupBannerDesc.text =
+            "รายการที่ควรเปิด: ${missingParts.joinToString(" · ")}"
+    }
+
+    private fun getOemAutostartGuidePair(): Pair<String, String> {
+        val mfr = Build.MANUFACTURER.orEmpty().lowercase(Locale.US)
+        val brand = Build.BRAND.orEmpty().lowercase(Locale.US)
+        val model = Build.MODEL.orEmpty().ifBlank { Build.MANUFACTURER.orEmpty() }
+        return when {
+            mfr.contains("realme") || brand.contains("realme") ||
+                mfr.contains("oppo") || brand.contains("oppo") ||
+                mfr.contains("oneplus") || brand.contains("oneplus") -> {
+                "Realme / OPPO / OnePlus (ColorOS · $model)" to
+                    "ข้อมูลแอป → การใช้แบตเตอรี่ (Battery usage) → เปิด \"Allow background activity\" และ \"Allow auto launch\""
+            }
+            mfr.contains("xiaomi") || brand.contains("xiaomi") ||
+                mfr.contains("redmi") || brand.contains("redmi") ||
+                mfr.contains("poco") || brand.contains("poco") -> {
+                "Xiaomi / Redmi / Poco (MIUI / HyperOS · $model)" to
+                    "ข้อมูลแอป → เปิดใช้งานอัตโนมัติ (Autostart) และ ประหยัดแบตเตอรี่ → ไม่มีข้อจำกัด"
+            }
+            mfr.contains("vivo") || brand.contains("vivo") ||
+                mfr.contains("iqoo") || brand.contains("iqoo") -> {
+                "Vivo / iQOO ($model)" to
+                    "ข้อมูลแอป → แบตเตอรี่ → อนุญาตการใช้พลังงานพื้นหลังสูง และเปิด Autostart"
+            }
+            mfr.contains("samsung") || brand.contains("samsung") -> {
+                "Samsung (One UI · $model)" to
+                    "ข้อมูลแอป → แบตเตอรี่ → ไม่จำกัด (Unrestricted) และนำออกจาก Deep sleeping apps"
+            }
+            else -> {
+                "รุ่นอื่นๆ ($model)" to
+                    "ข้อมูลแอป → แบตเตอรี่ → ไม่จำกัด (Unrestricted)"
+            }
+        }
+    }
+
+    private fun showBackgroundSetupGuideDialog() {
+        val batteryOk = isIgnoringBatteryOptimizations()
+        val notifOk = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        val oemConfirmed = CallForegroundService.isOemAutostartConfirmed(applicationContext)
+        val oemOk = !isRestrictiveOemManufacturer() || (oemConfirmed && !detectedMissedBootThisLaunch)
+        val (oemHeading, oemSteps) = getOemAutostartGuidePair()
+
+        val scroll = ScrollView(this)
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(12))
+        }
+
+        fun makeChecklistCard(statusEmoji: String, title: String, detail: String, ok: Boolean): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardDrawable(COL_SURFACE_ALT, if (ok) COL_EMERALD else COL_AMBER, 10)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(10) }
+
+                addView(
+                    TextView(this@MainActivity).apply {
+                        text = "$statusEmoji $title"
+                        textSize = 13f
+                        setTypeface(Typeface.DEFAULT_BOLD)
+                        setTextColor(if (ok) COL_EMERALD else COL_AMBER)
+                    }
+                )
+                addView(
+                    TextView(this@MainActivity).apply {
+                        text = detail
+                        textSize = 12f
+                        setTextColor(COL_TEXT)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(4) }
+                    }
+                )
+            }
+        }
+
+        body.addView(
+            makeChecklistCard(
+                if (batteryOk) "✅" else "⚠️",
+                "1. ไม่จำกัดแบตเตอรี่ (Battery Optimization)",
+                if (batteryOk) {
+                    "อนุญาตให้ทำงานพื้นหลังแบบไม่จำกัดแบตเตอรี่แล้ว"
+                } else {
+                    "ยังถูกจำกัดแบตเตอรี่ — ระบบอาจหยุดการทำงานเมื่อล็อกหน้าจอ"
+                },
+                batteryOk,
+            )
+        )
+        body.addView(
+            makeChecklistCard(
+                if (notifOk) "✅" else "⚠️",
+                "2. สิทธิ์การแจ้งเตือนสายเข้า (Notifications)",
+                if (notifOk) {
+                    "เปิดสิทธิ์การแจ้งเตือนสายเรียกเข้าและข้อความแล้ว"
+                } else {
+                    "ปิดการแจ้งเตือนอยู่ — จะไม่เห็นสายเรียกเข้าและแถบสถานะ Standby"
+                },
+                notifOk,
+            )
+        )
+        body.addView(
+            makeChecklistCard(
+                if (oemOk) "✅" else "⚠️",
+                "3. เปิดใช้งานอัตโนมัติเฉพาะรุ่น · $oemHeading",
+                oemSteps,
+                oemOk,
+            )
+        )
+
+        var dialogRef: AlertDialog? = null
+
+        val batteryBtn = makeActionButton(
+            "🔋 ตั้งค่าไม่จำกัดแบตเตอรี่",
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) }
+            setOnClickListener { openBatteryOptimizationSettings() }
+        }
+        body.addView(batteryBtn)
+
+        if (!notifOk) {
+            val notifBtn = makeActionButton(
+                "🔔 เปิดตั้งค่าการแจ้งเตือน",
+                COL_SURFACE_ALT,
+                COL_AMBER,
+            ).apply {
+                textSize = 13f
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(8) }
+                setOnClickListener {
+                    try {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        }
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", packageName, null),
+                                )
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+            body.addView(notifBtn)
+        }
+
+        val appInfoBtn = makeActionButton(
+            "⚙️ เปิดหน้าข้อมูลแอป (App Info)",
+            COL_SURFACE_ALT,
+            COL_TEXT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener {
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", packageName, null),
+                        )
+                    )
+                } catch (_: Exception) {
+                    toast("ไม่สามารถเปิดหน้าข้อมูลแอปได้")
+                }
+            }
+        }
+        body.addView(appInfoBtn)
+
+        val confirmBtn = makeActionButton(
+            "✅ ตั้งค่าเรียบร้อยแล้ว",
+            COL_EMERALD,
+            COL_BG,
+        ).apply {
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+            setOnClickListener {
+                CallForegroundService.setOemAutostartConfirmed(applicationContext, true)
+                detectedMissedBootThisLaunch = false
+                dialogRef?.dismiss()
+                refreshBackgroundSetupBanner()
+                toast("บันทึกสถานะการตั้งค่าพื้นหลังแล้ว")
+            }
+        }
+        body.addView(confirmBtn)
+
+        scroll.addView(body)
+        dialogRef = AlertDialog.Builder(this)
+            .setTitle("ตั้งค่ารับสายพื้นหลัง & Auto-launch")
+            .setView(scroll)
+            .setNegativeButton("ปิด", null)
+            .create()
+        dialogRef.show()
+    }
+
     private fun maybePromptBatteryOptimizationOnce() {
         if (isIgnoringBatteryOptimizations()) return
         val prefs = getSharedPreferences("p2pecho_prefs", Context.MODE_PRIVATE)
         if (prefs.getBoolean("battery_opt_prompted_v1", false)) return
         prefs.edit().putBoolean("battery_opt_prompted_v1", true).apply()
 
-        AlertDialog.Builder(this)
-            .setTitle("อนุญาตทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)")
-            .setMessage(
-                "เพื่อให้ p2pecho รับสายโทรเข้าและข้อความได้ทันทีแม้พับแอปหรือล็อกหน้าจอ กรุณาอนุญาตให้แอปทำงานพื้นหลังโดยไม่จำกัดแบตเตอรี่"
-            )
-            .setPositiveButton("อนุญาตทันที") { _, _ ->
-                openBatteryOptimizationSettings()
-            }
-            .setNegativeButton("ไว้ทีหลัง", null)
-            .show()
+        showBackgroundSetupGuideDialog()
     }
 
     private fun openBatteryOptimizationSettings() {

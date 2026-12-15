@@ -24,11 +24,14 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -53,12 +56,17 @@ class CallForegroundService : Service() {
 
         private const val FOREGROUND_NOTIF_ID = 3001
         const val INCOMING_CALL_NOTIF_ID = 3002
+        private const val BOOT_FALLBACK_NOTIF_ID = 3004
 
         private const val POLL_INTERVAL_MS = 200L
 
         private const val PREFS_NAME = "p2pecho_prefs"
         private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot_v1"
         private const val KEY_STANDBY_DESIRED = "standby_desired_v1"
+        private const val KEY_LAST_BOOT_COUNT_SEEN = "last_boot_count_seen_v1"
+        private const val KEY_LAST_BOOT_RECEIVER_COUNT = "last_boot_receiver_count_v1"
+        private const val KEY_LAST_BOOT_STATUS = "last_boot_status_v1"
+        private const val KEY_OEM_AUTOSTART_CONFIRMED = "oem_autostart_confirmed_v1"
 
         const val ACTION_START_STANDBY = "com.incognitums.p2pecho.ACTION_START_STANDBY"
         const val ACTION_BOOT_START_STANDBY = "com.incognitums.p2pecho.ACTION_BOOT_START_STANDBY"
@@ -114,6 +122,120 @@ class CallForegroundService : Service() {
         fun hasExistingIdentity(context: Context): Boolean =
             File(context.applicationContext.filesDir, "p2pecho-state/identity.enc").isFile
 
+        fun getCurrentBootCount(context: Context): Int =
+            try {
+                Settings.Global.getInt(
+                    context.applicationContext.contentResolver,
+                    Settings.Global.BOOT_COUNT,
+                    -1,
+                )
+            } catch (_: Exception) {
+                -1
+            }
+
+        fun recordBootStatus(context: Context, msg: String) {
+            val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_BOOT_STATUS, "[$stamp] $msg")
+                .apply()
+        }
+
+        fun getLastBootStatus(context: Context): String =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_BOOT_STATUS, null)
+                ?.takeIf { it.isNotBlank() }
+                ?: "ยังไม่มีบันทึกการบูต"
+
+        fun markBootReceiverTriggered(context: Context) {
+            val count = getCurrentBootCount(context)
+            if (count >= 0) {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_LAST_BOOT_RECEIVER_COUNT, count)
+                    .apply()
+            }
+        }
+
+        fun wasBootAutoStartMissed(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            if (!hasExistingIdentity(appCtx) || !isAutoStartEnabled(appCtx) || !isStandbyDesired(appCtx)) {
+                return false
+            }
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val currentBootCount = getCurrentBootCount(appCtx)
+            val lastSeen = prefs.getInt(KEY_LAST_BOOT_COUNT_SEEN, -1)
+            val lastReceiver = prefs.getInt(KEY_LAST_BOOT_RECEIVER_COUNT, -1)
+            return currentBootCount > 0 &&
+                lastSeen > 0 &&
+                currentBootCount > lastSeen &&
+                lastReceiver < currentBootCount
+        }
+
+        fun recordUiSessionBootCount(context: Context) {
+            val count = getCurrentBootCount(context)
+            if (count >= 0) {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_LAST_BOOT_COUNT_SEEN, count)
+                    .apply()
+            }
+        }
+
+        fun isOemAutostartConfirmed(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_OEM_AUTOSTART_CONFIRMED, false)
+
+        fun setOemAutostartConfirmed(context: Context, confirmed: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_OEM_AUTOSTART_CONFIRMED, confirmed)
+                .apply()
+        }
+
+        private fun showBootFallbackNotification(context: Context) {
+            try {
+                val appCtx = context.applicationContext
+                ensureNotificationChannels(appCtx)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (ContextCompat.checkSelfPermission(
+                            appCtx,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        return
+                    }
+                }
+                val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val pendingIntent = PendingIntent.getActivity(
+                    appCtx,
+                    BOOT_FALLBACK_NOTIF_ID,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val notif = NotificationCompat.Builder(appCtx, MESSAGE_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                    .setContentTitle("p2pecho ยังไม่เริ่มรับสายหลังรีบูต")
+                    .setContentText("แตะเพื่อเปิดโหมดพร้อมรับสาย และตั้งค่าเปิดใช้งานอัตโนมัติ")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pendingIntent)
+                    .build()
+                NotificationManagerCompat.from(appCtx).notify(BOOT_FALLBACK_NOTIF_ID, notif)
+            } catch (_: Exception) {
+            }
+        }
+
         fun startStandby(context: Context) {
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, CallForegroundService::class.java).apply {
@@ -128,14 +250,17 @@ class CallForegroundService : Service() {
         fun startStandbyFromBoot(context: Context): Boolean {
             val appCtx = context.applicationContext
             DebugLogStore.init(appCtx)
+            markBootReceiverTriggered(appCtx)
             val hasId = hasExistingIdentity(appCtx)
             val autoStart = isAutoStartEnabled(appCtx)
             val standbyDesired = isStandbyDesired(appCtx)
             if (!hasId || !autoStart || !standbyDesired) {
+                val reason = "ข้าม auto-start (identity=$hasId, autoStart=$autoStart, standby=$standbyDesired)"
                 DebugLogStore.log(
                     "BOOT",
                     "Skipped auto-start (hasIdentity=$hasId, autoStart=$autoStart, standbyDesired=$standbyDesired)",
                 )
+                recordBootStatus(appCtx, reason)
                 return false
             }
             val intent = Intent(appCtx, CallForegroundService::class.java).apply {
@@ -144,12 +269,16 @@ class CallForegroundService : Service() {
             return try {
                 ContextCompat.startForegroundService(appCtx, intent)
                 DebugLogStore.log("BOOT", "Dispatched ACTION_BOOT_START_STANDBY")
+                recordBootStatus(appCtx, "ปลุก Standby หลังบูตสำเร็จ")
                 true
             } catch (e: Exception) {
+                val errSummary = "${e.javaClass.simpleName}: ${e.message}"
                 DebugLogStore.log(
                     "BOOT",
-                    "Failed to start foreground service on boot: ${e.javaClass.simpleName}: ${e.message}",
+                    "Failed to start foreground service on boot: $errSummary",
                 )
+                recordBootStatus(appCtx, "ระบบบล็อก FGS หลังบูต ($errSummary)")
+                showBootFallbackNotification(appCtx)
                 false
             }
         }
@@ -592,6 +721,13 @@ class CallForegroundService : Service() {
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         DebugLogStore.log("NET", "OS network available ($network)")
+                        if (
+                            !TalkEngineManager.isListening &&
+                            isStandbyDesired(applicationContext) &&
+                            hasExistingIdentity(applicationContext)
+                        ) {
+                            ensureEngineListeningOnRestart()
+                        }
                         TalkEngineManager.notifyNetworkChangeAsync(pollScheduler)
                         scheduleOutboxFlushAfterNetworkRecovery()
                     }
@@ -725,7 +861,9 @@ class CallForegroundService : Service() {
         acquireWifiLock()
 
         val notification = buildStandbyNotification()
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else {
             0
@@ -761,18 +899,41 @@ class CallForegroundService : Service() {
     }
 
     private fun ensureEngineListeningOnRestart() {
-        pollScheduler?.execute {
+        val scheduler = pollScheduler ?: return
+        scheduler.execute {
             if (!hasExistingIdentity(applicationContext)) return@execute
             val initRes = TalkEngineManager.ensureInitialized(applicationContext)
-            if (initRes.isSuccess) {
-                val handle = TalkEngineManager.engineHandle
-                if (handle != 0L && !TalkEngineManager.isListening) {
-                    val listenRes = NativeTalkBridge.parseObjectEnvelope(
-                        NativeTalkBridge.nativeStartListen(handle)
-                    )
-                    if (listenRes is NativeTalkBridge.JniResult.Ok) {
+            if (initRes.isFailure) {
+                val msg = initRes.exceptionOrNull()?.message ?: "unknown init error"
+                DebugLogStore.log("BOOT", "ensureInitialized failed on restart: $msg")
+                recordBootStatus(applicationContext, "เริ่มต้น engine หลังรีบูตไม่สำเร็จ: $msg")
+                return@execute
+            }
+            val handle = TalkEngineManager.engineHandle
+            if (handle != 0L && !TalkEngineManager.isListening) {
+                val listenRes = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeStartListen(handle)
+                )
+                when (listenRes) {
+                    is NativeTalkBridge.JniResult.Ok -> {
                         TalkEngineManager.isListening = true
                         DebugLogStore.log("BOOT", "Standby listener active after restart")
+                        recordBootStatus(applicationContext, "พร้อมรับสายอัตโนมัติ (Listener ทำงานแล้ว)")
+                        TalkEngineManager.notifyNetworkChangeAsync(scheduler)
+                        for (delayMs in longArrayOf(5_000L, 15_000L)) {
+                            try {
+                                scheduler.schedule(
+                                    { TalkEngineManager.notifyNetworkChangeAsync(scheduler) },
+                                    delayMs,
+                                    TimeUnit.MILLISECONDS,
+                                )
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        DebugLogStore.log("BOOT", "nativeStartListen failed on restart: ${listenRes.error}")
+                        recordBootStatus(applicationContext, "เปิด Listener หลังรีบูตไม่สำเร็จ: ${listenRes.error}")
                     }
                 }
             }
