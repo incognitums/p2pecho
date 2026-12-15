@@ -209,6 +209,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var directChatPeerTitleText: TextView
     private lateinit var directChatSubBadgeText: TextView
     private lateinit var directChatFlushBtn: Button
+    private lateinit var callFromChatBtn: Button
+    private lateinit var directChatActiveCallBanner: TextView
     private lateinit var directChatScrollView: ScrollView
     private lateinit var directChatMessagesContainer: LinearLayout
     private lateinit var directChatEmojiGrid: LinearLayout
@@ -269,13 +271,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var callPeerText: TextView
     private lateinit var callTimerText: TextView
     private lateinit var callEpochSubText: TextView
-    private lateinit var chatOverlayPane: LinearLayout
-    private lateinit var chatPeerTitleText: TextView
-    private lateinit var chatTimerMirrorText: TextView
-    private lateinit var chatScrollView: ScrollView
-    private lateinit var chatContainer: LinearLayout
-    private lateinit var chatInput: EditText
-    private lateinit var sendChatButton: Button
     private lateinit var muteButton: Button
     private lateinit var muteLabelText: TextView
     private lateinit var speakerButton: Button
@@ -294,7 +289,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingAutoAcceptIncoming: Boolean = false
     private var callConnectedAtElapsedMs: Long = 0L
     private var isCallTimerRunning: Boolean = false
-    private var isInCallChatOpen: Boolean = false
+    private var openedFromActiveCall: Boolean = false
+    private var activeCallPeerFingerprint: String? = null
     private var unreadChatCount: Int = 0
     private var hangupRequested: Boolean = false
     private var activeRingtone: Ringtone? = null
@@ -487,9 +483,7 @@ class MainActivity : AppCompatActivity() {
             val elapsedSec = ((SystemClock.elapsedRealtime() - callConnectedAtElapsedMs) / 1000L)
                 .coerceAtLeast(0L)
             callTimerText.text = formatCallDuration(elapsedSec)
-            if (::chatTimerMirrorText.isInitialized) {
-                chatTimerMirrorText.text = callTimerText.text
-            }
+            updateDirectChatActiveCallBanner()
             mainHandler.postDelayed(this, TIMER_INTERVAL_MS)
         }
     }
@@ -590,11 +584,16 @@ class MainActivity : AppCompatActivity() {
                 pendingCaller,
                 TalkEngineManager.pendingIncomingFingerprint.orEmpty(),
             )
-        } else if (TalkEngineManager.inCall && callOverlay.visibility != View.VISIBLE) {
+        } else if (
+            TalkEngineManager.inCall &&
+            callOverlay.visibility != View.VISIBLE &&
+            (!::directChatOverlay.isInitialized || directChatOverlay.visibility != View.VISIBLE)
+        ) {
             val peer = TalkEngineManager.activePeerName ?: "คู่สาย"
             showActiveCallOverlay(peer, isDialing = false)
             startCallTimerIfNeeded()
         }
+        syncDirectChatCallStateUi()
     }
 
     override fun onPause() {
@@ -634,16 +633,14 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (callOverlay.visibility == View.VISIBLE) {
-                    if (isInCallChatOpen) {
-                        setInCallChatExpanded(false)
-                    } else {
-                        toast("กดปุ่มวางสายเพื่อจบการสนทนา")
-                    }
+                    toast("กดปุ่มวางสายเพื่อจบการสนทนา")
                     return
                 }
                 if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
                     if (isEmojiPickerOpen) {
                         setEmojiPickerVisible(false)
+                    } else if (isAttachTrayOpen) {
+                        setAttachTrayVisible(false)
                     } else {
                         closeDirectChatOverlay()
                     }
@@ -2511,7 +2508,7 @@ class MainActivity : AppCompatActivity() {
         chatToggleButton = chatBtn
         chatLabelText = chatLbl
         chatToggleButton.setOnClickListener {
-            setInCallChatExpanded(!isInCallChatOpen)
+            openChatFromActiveCall()
         }
 
         ctrlRow.addView(muteCol)
@@ -2562,101 +2559,6 @@ class MainActivity : AppCompatActivity() {
         activeCallOverlayPane.addView(controlsWrapper)
 
         overlay.addView(activeCallOverlayPane)
-
-        // 3) Dedicated Full-Screen In-Call Chat Pane (keyboard never crushes call controls)
-        chatOverlayPane = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            )
-        }
-
-        val chatTopBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(10) }
-        }
-        val backToCallBtn = makeActionButton("← กลับหน้าโทร", COL_SURFACE_ALT, COL_ACCENT).apply {
-            textSize = 12f
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            setOnClickListener { setInCallChatExpanded(false) }
-        }
-        val chatPeerCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply {
-                    leftMargin = dp(8)
-                    rightMargin = dp(8)
-                }
-        }
-        chatPeerTitleText = TextView(this).apply {
-            text = "คู่สาย"
-            textSize = 15f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(COL_TEXT)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        chatTimerMirrorText = TextView(this).apply {
-            text = "00:00"
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTextColor(COL_EMERALD)
-        }
-        chatPeerCol.addView(chatPeerTitleText)
-        chatPeerCol.addView(chatTimerMirrorText)
-
-        val chatHangupMiniBtn = makeActionButton("วางสาย", COL_DANGER, COL_TEXT).apply {
-            textSize = 12f
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            setOnClickListener { hangupButton.performClick() }
-        }
-        chatTopBar.addView(backToCallBtn)
-        chatTopBar.addView(chatPeerCol)
-        chatTopBar.addView(chatHangupMiniBtn)
-        chatOverlayPane.addView(chatTopBar)
-
-        chatScrollView = ScrollView(this).apply {
-            background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            ).apply { bottomMargin = dp(10) }
-        }
-        chatContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        chatScrollView.addView(chatContainer)
-        chatOverlayPane.addView(chatScrollView)
-
-        val chatSendRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        chatInput = makeEditText("พิมพ์ข้อความภาษาไทย (UTF-8)...").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { rightMargin = dp(8) }
-        }
-        sendChatButton = makeActionButton("ส่ง", COL_ACCENT, COL_BG).apply {
-            setPadding(dp(18), dp(11), dp(18), dp(11))
-            setOnClickListener { sendChatMessage() }
-        }
-        chatSendRow.addView(chatInput)
-        chatSendRow.addView(sendChatButton)
-        chatOverlayPane.addView(chatSendRow)
-
-        overlay.addView(chatOverlayPane)
         return overlay
     }
 
@@ -2736,8 +2638,8 @@ class MainActivity : AppCompatActivity() {
         pendingCallWaitingCaller = displayName
         pendingCallWaitingFingerprint = fingerprint
 
-        if (isInCallChatOpen) {
-            setInCallChatExpanded(false)
+        if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
+            returnToActiveCallFromChat()
         }
         if (::callWaitingTitleText.isInitialized) {
             callWaitingTitleText.text = "📞 สายซ้อนจาก $displayName"
@@ -2841,34 +2743,45 @@ class MainActivity : AppCompatActivity() {
             setStroke(dp(1), strokeColor)
         }
 
-    private fun setInCallChatExpanded(open: Boolean) {
-        isInCallChatOpen = open
-        if (open) {
-            chatPeerTitleText.text = callPeerText.text
-            chatTimerMirrorText.text = callTimerText.text
-            activeCallOverlayPane.visibility = View.GONE
-            chatOverlayPane.visibility = View.VISIBLE
-            unreadChatCount = 0
-            chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
-        } else {
-            chatOverlayPane.visibility = View.GONE
-            if (callOverlay.visibility == View.VISIBLE && incomingOverlayPane.visibility != View.VISIBLE) {
-                activeCallOverlayPane.visibility = View.VISIBLE
-            }
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.hideSoftInputFromWindow(chatInput.windowToken, 0)
+    private fun findActiveCallContact(): ContactSummary? {
+        val fp = activeCallPeerFingerprint?.trim().orEmpty()
+        if (fp.isNotEmpty()) {
+            cachedContacts.firstOrNull {
+                it.peerFingerprint.equals(fp, ignoreCase = true)
+            }?.let { return it }
         }
-        updateChatToggleButton()
+        val peerCandidates = listOfNotNull(
+            TalkEngineManager.activePeerName?.trim(),
+            if (::callPeerText.isInitialized) callPeerText.text?.toString()?.trim() else null,
+        ).filter { it.isNotEmpty() }
+        for (peer in peerCandidates) {
+            cachedContacts.firstOrNull {
+                it.name.equals(peer, ignoreCase = true) ||
+                    it.effectiveName.equals(peer, ignoreCase = true) ||
+                    resolveContactDisplayName(it).equals(peer, ignoreCase = true)
+            }?.let { return it }
+        }
+        return null
+    }
+
+    private fun openChatFromActiveCall() {
+        if (!TalkEngineManager.inCall) {
+            toast("กรุณารอเชื่อมต่อสายก่อนเปิดแชท")
+            return
+        }
+        val contact = findActiveCallContact()
+        if (contact != null) {
+            activeCallPeerFingerprint = contact.peerFingerprint
+            callOverlay.visibility = View.GONE
+            openDirectChat(contact, openedFromActiveCall = true)
+        } else {
+            refreshContactsAsync()
+            toast("ไม่พบข้อมูลคู่สายในรายชื่อ")
+        }
     }
 
     private fun updateChatToggleButton() {
-        if (isInCallChatOpen) {
-            chatToggleButton.text = "💬"
-            chatToggleButton.background = circleButtonDrawable(COL_ACCENT, COL_ACCENT)
-            chatToggleButton.setTextColor(COL_BG)
-            chatLabelText.text = "ซ่อนแชท"
-            chatLabelText.setTextColor(COL_ACCENT)
-        } else if (unreadChatCount > 0) {
+        if (unreadChatCount > 0) {
             chatToggleButton.text = "$unreadChatCount"
             chatToggleButton.background = circleButtonDrawable(COL_EMERALD, COL_EMERALD)
             chatToggleButton.setTextColor(COL_BG)
@@ -2919,11 +2832,10 @@ class MainActivity : AppCompatActivity() {
             stopCallTimer()
             callTimerText.text = "กำลังโทรออก..."
             callStatusBadge.text = "🔒 PQ · กำลังเชื่อมต่อ..."
-            chatContainer.removeAllViews()
             unreadChatCount = 0
-            setInCallChatExpanded(false)
         }
         syncCallControlsUi()
+        syncDirectChatCallStateUi()
     }
 
     private fun hideCallOverlay(toastMessage: String?) {
@@ -2931,18 +2843,24 @@ class MainActivity : AppCompatActivity() {
         stopCallTimer()
         incomingOverlayPane.visibility = View.GONE
         activeCallOverlayPane.visibility = View.GONE
-        chatOverlayPane.visibility = View.GONE
         callOverlay.visibility = View.GONE
         pendingIncomingCaller = null
         pendingIncomingFingerprint = null
+        activeCallPeerFingerprint = null
+        openedFromActiveCall = false
         hideCallWaitingBanner()
         currentEpoch = 0
         currentRoute = "IDLE"
         currentRttMs = null
-        setInCallChatExpanded(false)
         unreadChatCount = 0
         updateChatToggleButton()
         syncCallControlsUi()
+        if (::directChatActiveCallBanner.isInitialized) {
+            directChatActiveCallBanner.visibility = View.GONE
+        }
+        if (::callFromChatBtn.isInitialized) {
+            callFromChatBtn.visibility = View.VISIBLE
+        }
         if (!toastMessage.isNullOrBlank()) {
             toast(toastMessage)
         }
@@ -3091,6 +3009,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val displayName = resolveContactDisplayName(contact)
+        activeCallPeerFingerprint = contact.peerFingerprint
         hangupRequested = false
         showActiveCallOverlay(displayName, isDialing = true)
         startOutgoingRingback()
@@ -3112,8 +3031,8 @@ class MainActivity : AppCompatActivity() {
                         TalkEngineManager.startCallMedia(applicationContext, displayName)
                         startCallTimerIfNeeded()
                         updateCallStatusBadge()
-                        appendSystemMessage("เชื่อมต่อกับ $displayName แล้ว")
                         syncCallControlsUi()
+                        syncDirectChatCallStateUi()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         DebugLogStore.log("CALL", "Dial failed to $displayName: ${res.error}")
@@ -3145,6 +3064,7 @@ class MainActivity : AppCompatActivity() {
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
         val caller = pendingIncomingCaller ?: TalkEngineManager.pendingIncomingCaller ?: "คู่สาย"
+        val acceptedFp = (pendingIncomingFingerprint ?: TalkEngineManager.pendingIncomingFingerprint).orEmpty()
         hangupRequested = false
 
         worker.execute {
@@ -3159,26 +3079,21 @@ class MainActivity : AppCompatActivity() {
                         pendingIncomingFingerprint = null
                         TalkEngineManager.pendingIncomingCaller = null
                         TalkEngineManager.pendingIncomingFingerprint = null
+                        if (acceptedFp.isNotBlank()) {
+                            activeCallPeerFingerprint = acceptedFp
+                        }
                         if (isCallWaitingSwitch) {
                             currentEpoch = 0
                             currentRoute = "DIRECT"
                             currentRttMs = null
-                            chatContainer.removeAllViews()
                             unreadChatCount = 0
-                            setInCallChatExpanded(false)
                         }
                         TalkEngineManager.startCallMedia(applicationContext, caller)
                         showActiveCallOverlay(caller, isDialing = false)
                         startCallTimerIfNeeded()
                         updateCallStatusBadge()
-                        appendSystemMessage(
-                            if (isCallWaitingSwitch) {
-                                "สลับสายไปคุยกับ $caller แล้ว"
-                            } else {
-                                "รับสายจาก $caller แล้ว"
-                            }
-                        )
                         syncCallControlsUi()
+                        syncDirectChatCallStateUi()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         DebugLogStore.log("CALL", "nativeAcceptIncoming err (source=$source): ${res.error}")
@@ -3225,35 +3140,10 @@ class MainActivity : AppCompatActivity() {
                         val epoch = res.data.optInt("epoch", currentEpoch + 1)
                         currentEpoch = epoch
                         updateCallStatusBadge()
-                        appendSystemMessage("หมุนคีย์ PQ-Hybrid สำเร็จ (Epoch $epoch)")
                         toast("หมุนคีย์สำเร็จ · E$epoch")
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         toast("หมุนคีย์ไม่สำเร็จ: ${res.error}")
-                    }
-                }
-            }
-        }
-    }
-
-    private fun sendChatMessage() {
-        val msg = chatInput.text.toString().trim()
-        if (msg.isEmpty()) return
-        val handle = TalkEngineManager.engineHandle
-        if (handle == 0L) return
-
-        chatInput.setText("")
-        controlExecutor.execute {
-            val res = NativeTalkBridge.parseObjectEnvelope(
-                NativeTalkBridge.nativeSendChat(handle, msg)
-            )
-            runOnUiThread {
-                when (res) {
-                    is NativeTalkBridge.JniResult.Ok -> {
-                        appendChatBubble("คุณ", msg, System.currentTimeMillis() / 1000L, isMine = true)
-                    }
-                    is NativeTalkBridge.JniResult.Err -> {
-                        toast("ส่งข้อความไม่สำเร็จ: ${res.error}")
                     }
                 }
             }
@@ -3403,11 +3293,18 @@ class MainActivity : AppCompatActivity() {
                 hideCallWaitingBanner()
                 if (hangupRequested) return
                 val rawPeerName = ev.optString("peerName", "คู่สาย")
+                val resolvedFp = ev.optString("fingerprint", "")
+                    .ifBlank {
+                        pendingIncomingFingerprint
+                            ?: TalkEngineManager.pendingIncomingFingerprint.orEmpty()
+                    }
                 val peerName = resolveCallerDisplayName(
                     rawPeerName,
-                    pendingIncomingFingerprint
-                        ?: TalkEngineManager.pendingIncomingFingerprint.orEmpty()
+                    resolvedFp
                 )
+                if (resolvedFp.isNotBlank()) {
+                    activeCallPeerFingerprint = resolvedFp
+                }
                 currentRoute = ev.optString("route", "DIRECT").uppercase(Locale.US)
                 currentRttMs = if (ev.isNull("rttMs")) null else ev.optDouble("rttMs")
                 currentEpoch = ev.optInt("epoch", 1)
@@ -3427,19 +3324,17 @@ class MainActivity : AppCompatActivity() {
                         buildTelemetrySummary(),
                     )
                 }
-                showActiveCallOverlay(peerName, isDialing = false)
+                if (!::directChatOverlay.isInitialized || directChatOverlay.visibility != View.VISIBLE) {
+                    showActiveCallOverlay(peerName, isDialing = false)
+                } else {
+                    syncDirectChatCallStateUi()
+                }
                 startCallTimerIfNeeded()
                 updateCallStatusBadge()
             }
             "Chat" -> {
                 val text = ev.optString("text", "")
-                val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
-                val sender = TalkEngineManager.activePeerName ?: "เพื่อน"
-                appendChatBubble(sender, text, ts, isMine = false)
-                if (!isInCallChatOpen) {
-                    unreadChatCount += 1
-                    updateChatToggleButton()
-                }
+                toast("ข้อความจากเวอร์ชันเก่า: $text")
             }
             "DirectMessage" -> {
                 val id = ev.optString("id", "")
@@ -3447,6 +3342,10 @@ class MainActivity : AppCompatActivity() {
                 val peerName = ev.optString("peerName", "เพื่อน")
                 val text = ev.optString("text", "")
                 val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
+                if (callOverlay.visibility == View.VISIBLE) {
+                    unreadChatCount += 1
+                    updateChatToggleButton()
+                }
                 val record = ChatRecordItem(
                     id = id,
                     peerFingerprint = peerFp,
@@ -3471,6 +3370,10 @@ class MainActivity : AppCompatActivity() {
                 val fileSize = ev.optLong("fileSize", 0L)
                 val sha256 = ev.optString("sha256", "")
                 val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
+                if (callOverlay.visibility == View.VISIBLE) {
+                    unreadChatCount += 1
+                    updateChatToggleButton()
+                }
                 val record = ChatRecordItem(
                     id = id,
                     peerFingerprint = peerFp,
@@ -3489,7 +3392,7 @@ class MainActivity : AppCompatActivity() {
             "Rekeyed" -> {
                 currentEpoch = ev.optInt("epoch", currentEpoch + 1)
                 updateCallStatusBadge()
-                appendSystemMessage("คู่สายหมุนคีย์ PQ-Hybrid แล้ว (Epoch $currentEpoch)")
+                toast("คู่สายหมุนคีย์ PQ-Hybrid แล้ว (Epoch $currentEpoch)")
                 TalkEngineManager.activePeerName?.let { peer ->
                     CallForegroundService.updateCall(
                         applicationContext,
@@ -3500,7 +3403,7 @@ class MainActivity : AppCompatActivity() {
             }
             "Muted" -> {
                 val peerMuted = ev.optBoolean("muted", false)
-                appendSystemMessage(if (peerMuted) "คู่สายปิดไมโครโฟน" else "คู่สายเปิดไมโครโฟน")
+                toast(if (peerMuted) "คู่สายปิดไมโครโฟน" else "คู่สายเปิดไมโครโฟน")
             }
             "Hangup" -> {
                 CallForegroundService.dismissIncomingCallAlert(applicationContext)
@@ -3515,7 +3418,7 @@ class MainActivity : AppCompatActivity() {
             }
             "Error" -> {
                 val msg = ev.optString("message", "เกิดข้อผิดพลาด")
-                appendSystemMessage("แจ้งเตือนระบบ: $msg")
+                toast("แจ้งเตือนระบบ: $msg")
             }
         }
     }
@@ -3574,54 +3477,6 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("ปิด", null)
             .show()
-    }
-
-    private fun appendSystemMessage(text: String) {
-        val tv = TextView(this).apply {
-            this.text = "• $text"
-            textSize = 12f
-            setTextColor(COL_SUBTEXT)
-            setPadding(dp(4), dp(3), dp(4), dp(3))
-        }
-        chatContainer.addView(tv)
-        chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun appendChatBubble(sender: String, body: String, tsSec: Long, isMine: Boolean) {
-        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(tsSec * 1000L))
-        val bubble = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardDrawable(
-                if (isMine) 0xFF15324B.toInt() else COL_SURFACE_ALT,
-                if (isMine) COL_ACCENT else COL_BORDER,
-                10,
-            )
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(4)
-                if (isMine) leftMargin = dp(28) else rightMargin = dp(28)
-            }
-        }
-        val meta = TextView(this).apply {
-            text = "$sender · $timeStr"
-            textSize = 10f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(if (isMine) COL_ACCENT else COL_EMERALD)
-        }
-        val msgView = TextView(this).apply {
-            text = body
-            textSize = 14f
-            setTextColor(COL_TEXT)
-            setTextIsSelectable(true)
-        }
-        bubble.addView(meta)
-        bubble.addView(msgView)
-        chatContainer.addView(bubble)
-        chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
     }
 
     // -------------------------------------------------------------------------
@@ -3758,7 +3613,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { flushDirectOutboxForActivePeer() }
         }
 
-        val callFromChatBtn = Button(this).apply {
+        callFromChatBtn = Button(this).apply {
             text = "📞"
             isAllCaps = false
             textSize = 17f
@@ -3794,6 +3649,32 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         )
+
+        directChatActiveCallBanner = TextView(this).apply {
+            text = "📞 กำลังสนทนากับ คู่สาย · 00:00 · แตะเพื่อกลับหน้าโทร"
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_EMERALD)
+            background = cardDrawable(COL_EMERALD_BG, COL_EMERALD, 10)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                leftMargin = dp(10)
+                rightMargin = dp(10)
+                topMargin = dp(8)
+                bottomMargin = dp(4)
+            }
+            setOnClickListener {
+                returnToActiveCallFromChat()
+            }
+        }
+        root.addView(directChatActiveCallBanner)
 
         // Full-bleed Message List Scroll Area
         directChatScrollView = ScrollView(this).apply {
@@ -4207,12 +4088,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openDirectChat(contact: ContactSummary) {
+    private fun openDirectChat(contact: ContactSummary, openedFromActiveCall: Boolean = false) {
+        this.openedFromActiveCall = openedFromActiveCall
         activeDirectChatContact = contact
         val key = contact.peerFingerprint.lowercase(Locale.US)
         if (TalkEngineManager.clearUnread(contact.peerFingerprint)) {
             renderContactListFromCache()
         }
+        unreadChatCount = 0
+        updateChatToggleButton()
         NotificationManagerCompat.from(this).cancel(key.hashCode())
 
         directChatPeerTitleText.text = resolveContactDisplayName(contact)
@@ -4221,11 +4105,14 @@ class MainActivity : AppCompatActivity() {
         setAttachTrayVisible(false)
         isComposerToolsExpanded = directChatInput.text.isNullOrBlank()
         updateDirectChatComposerState()
+        syncDirectChatCallStateUi()
         directChatOverlay.visibility = View.VISIBLE
         loadDirectChatHistoryAsync(contact)
     }
 
     private fun closeDirectChatOverlay() {
+        val shouldReturnToCall = openedFromActiveCall
+        openedFromActiveCall = false
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
         setEmojiPickerVisible(false)
@@ -4238,6 +4125,45 @@ class MainActivity : AppCompatActivity() {
         audioRowBindings.clear()
         directChatOverlay.visibility = View.GONE
         renderContactListFromCache()
+        if (shouldReturnToCall && (TalkEngineManager.inCall || currentRoute != "IDLE")) {
+            incomingOverlayPane.visibility = View.GONE
+            activeCallOverlayPane.visibility = View.VISIBLE
+            callOverlay.visibility = View.VISIBLE
+            syncCallControlsUi()
+        }
+    }
+
+    private fun returnToActiveCallFromChat() {
+        openedFromActiveCall = true
+        closeDirectChatOverlay()
+    }
+
+    private fun syncDirectChatCallStateUi() {
+        val inCall = TalkEngineManager.inCall
+        if (::callFromChatBtn.isInitialized) {
+            callFromChatBtn.visibility = if (inCall) View.GONE else View.VISIBLE
+        }
+        updateDirectChatActiveCallBanner()
+    }
+
+    private fun updateDirectChatActiveCallBanner() {
+        if (!::directChatActiveCallBanner.isInitialized) return
+        if (!TalkEngineManager.inCall) {
+            directChatActiveCallBanner.visibility = View.GONE
+            return
+        }
+        val peer = TalkEngineManager.activePeerName
+            ?.takeIf { it.isNotBlank() }
+            ?: activeDirectChatContact?.let { resolveContactDisplayName(it) }
+            ?: "คู่สาย"
+        val elapsedSec = if (isCallTimerRunning && callConnectedAtElapsedMs > 0L) {
+            ((SystemClock.elapsedRealtime() - callConnectedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val durationStr = formatCallDuration(elapsedSec)
+        directChatActiveCallBanner.text = "📞 กำลังสนทนากับ $peer · $durationStr · แตะเพื่อกลับหน้าโทร"
+        directChatActiveCallBanner.visibility = View.VISIBLE
     }
 
     private fun setEmojiPickerVisible(visible: Boolean) {
@@ -5069,6 +4995,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleAudioPlayback(audioKey: String, file: File) {
+        if (TalkEngineManager.inCall) {
+            toast("ไม่สามารถอัดหรือเล่นข้อความเสียงระหว่างกำลังโทรได้")
+            return
+        }
         if (!file.exists() || !file.isFile) {
             toast("ไม่พบไฟล์เสียงในเครื่อง")
             return
@@ -5234,7 +5164,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (TalkEngineManager.inCall) {
-            toast("ไม่สามารถบันทึกเสียงระหว่างกำลังสนทนาโทรศัพท์ได้")
+            toast("ไม่สามารถอัดหรือเล่นข้อความเสียงระหว่างกำลังโทรได้")
             return
         }
         if (!hasMicPermission()) {
