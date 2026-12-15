@@ -1,4 +1,4 @@
-package com.incognitums.p2ptalk
+package com.incognitums.p2pecho
 
 import android.Manifest
 import android.app.Notification
@@ -43,23 +43,23 @@ import java.util.concurrent.TimeUnit
 class CallForegroundService : Service() {
 
     companion object {
-        private const val STANDBY_CHANNEL_ID = "p2ptalk_standby"
-        private const val CALL_CHANNEL_ID = "p2ptalk_call_channel"
-        const val INCOMING_CALL_CHANNEL_ID = "p2ptalk_incoming_call"
-        const val MESSAGE_CHANNEL_ID = "p2ptalk_messages"
+        private const val STANDBY_CHANNEL_ID = "p2pecho_standby"
+        private const val CALL_CHANNEL_ID = "p2pecho_call_channel"
+        const val INCOMING_CALL_CHANNEL_ID = "p2pecho_incoming_call"
+        const val MESSAGE_CHANNEL_ID = "p2pecho_messages"
 
         private const val FOREGROUND_NOTIF_ID = 3001
         const val INCOMING_CALL_NOTIF_ID = 3002
 
         private const val POLL_INTERVAL_MS = 200L
 
-        const val ACTION_START_STANDBY = "com.incognitums.p2ptalk.ACTION_START_STANDBY"
-        const val ACTION_STOP_STANDBY = "com.incognitums.p2ptalk.ACTION_STOP_STANDBY"
-        const val ACTION_START_CALL = "com.incognitums.p2ptalk.ACTION_START_CALL"
-        const val ACTION_UPDATE_CALL = "com.incognitums.p2ptalk.ACTION_UPDATE_CALL"
-        const val ACTION_STOP_CALL = "com.incognitums.p2ptalk.ACTION_STOP_CALL"
-        const val ACTION_HANGUP = "com.incognitums.p2ptalk.ACTION_HANGUP"
-        const val ACTION_REJECT_INCOMING = "com.incognitums.p2ptalk.ACTION_REJECT_INCOMING"
+        const val ACTION_START_STANDBY = "com.incognitums.p2pecho.ACTION_START_STANDBY"
+        const val ACTION_STOP_STANDBY = "com.incognitums.p2pecho.ACTION_STOP_STANDBY"
+        const val ACTION_START_CALL = "com.incognitums.p2pecho.ACTION_START_CALL"
+        const val ACTION_UPDATE_CALL = "com.incognitums.p2pecho.ACTION_UPDATE_CALL"
+        const val ACTION_STOP_CALL = "com.incognitums.p2pecho.ACTION_STOP_CALL"
+        const val ACTION_HANGUP = "com.incognitums.p2pecho.ACTION_HANGUP"
+        const val ACTION_REJECT_INCOMING = "com.incognitums.p2pecho.ACTION_REJECT_INCOMING"
 
         const val EXTRA_PEER_NAME = "peer_name"
         const val EXTRA_SUBTITLE = "subtitle"
@@ -156,7 +156,7 @@ class CallForegroundService : Service() {
             // 1) Silent Standby Channel
             val standbyChannel = NotificationChannel(
                 STANDBY_CHANNEL_ID,
-                "p2ptalk Background Standby",
+                "p2pecho Background Standby",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = "โหมดรอรับสายและข้อความเข้ารหัส PQ-Hybrid เบื้องหลังแบบเงียบ"
@@ -170,7 +170,7 @@ class CallForegroundService : Service() {
             // 2) Active Voice Call Channel
             val callChannel = NotificationChannel(
                 CALL_CHANNEL_ID,
-                "p2ptalk Active Voice Call",
+                "p2pecho Active Voice Call",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = "Keeps encrypted PQ-Hybrid voice calls active in the background"
@@ -184,7 +184,7 @@ class CallForegroundService : Service() {
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             val incomingChannel = NotificationChannel(
                 INCOMING_CALL_CHANNEL_ID,
-                "p2ptalk Incoming Calls",
+                "p2pecho Incoming Calls",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = "แจ้งเตือนสายเรียกเข้าแบบเต็มหน้าจอแม้ล็อกจออยู่"
@@ -207,7 +207,7 @@ class CallForegroundService : Service() {
             // 4) Direct Messages & Files Channel
             val msgChannel = NotificationChannel(
                 MESSAGE_CHANNEL_ID,
-                "p2ptalk Direct Messages & Files",
+                "p2pecho Direct Messages & Files",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่"
@@ -497,7 +497,7 @@ class CallForegroundService : Service() {
         ensureNotificationChannels(applicationContext)
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        callWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "p2ptalk:call_wakelock").apply {
+        callWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "p2pecho:call_wakelock").apply {
             setReferenceCounted(false)
         }
 
@@ -508,12 +508,12 @@ class CallForegroundService : Service() {
             @Suppress("DEPRECATION")
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
         }
-        wifiLock = wm.createWifiLock(wifiMode, "p2ptalk:standby_call_wifilock").apply {
+        wifiLock = wm.createWifiLock(wifiMode, "p2pecho:standby_call_wifilock").apply {
             setReferenceCounted(false)
         }
 
         pollScheduler = Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "p2ptalk-event-poller").apply { isDaemon = true }
+            Thread(r, "p2pecho-event-poller").apply { isDaemon = true }
         }
     }
 
@@ -759,7 +759,7 @@ class CallForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, STANDBY_CHANNEL_ID)
-            .setContentTitle("p2ptalk · พร้อมรับสายและแชท (PQ-Hybrid)")
+            .setContentTitle("p2pecho · พร้อมรับสายและแชท (PQ-Hybrid)")
             .setContentText("รอรับสายสนทนาและข้อความเข้ารหัส 1:1")
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setOngoing(true)

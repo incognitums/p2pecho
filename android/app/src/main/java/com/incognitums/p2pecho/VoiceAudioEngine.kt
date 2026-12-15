@@ -1,4 +1,4 @@
-package com.incognitums.p2ptalk
+package com.incognitums.p2pecho
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -50,11 +50,11 @@ class VoiceAudioEngine(context: Context) {
         } catch (_: Exception) {
         }
 
-        captureThread = Thread({ runCaptureLoop(engineHandle) }, "p2ptalk-audio-cap").apply {
+        captureThread = Thread({ runCaptureLoop(engineHandle) }, "p2pecho-audio-cap").apply {
             isDaemon = true
             start()
         }
-        playbackThread = Thread({ runPlaybackLoop(engineHandle) }, "p2ptalk-audio-play").apply {
+        playbackThread = Thread({ runPlaybackLoop(engineHandle) }, "p2pecho-audio-play").apply {
             isDaemon = true
             start()
         }

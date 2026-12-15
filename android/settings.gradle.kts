@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "p2ptalk-android"
+rootProject.name = "p2pecho-android"
 include(":app")

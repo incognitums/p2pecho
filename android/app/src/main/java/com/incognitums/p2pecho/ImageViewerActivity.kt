@@ -1,4 +1,4 @@
-package com.incognitums.p2ptalk
+package com.incognitums.p2pecho
 
 import android.app.Activity
 import android.content.ContentValues
@@ -615,7 +615,7 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------------------
-    // Save to Gallery (Pictures/p2ptalk via MediaStore on API 29+)
+    // Save to Gallery (Pictures/p2pecho via MediaStore on API 29+)
     // -------------------------------------------------------------------------
     private fun saveImageToGallery() {
         if (isExporting) return
@@ -635,11 +635,11 @@ class ImageViewerActivity : AppCompatActivity() {
                 .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), "_")
                 .trim()
             val targetName = if (annotatedSnapshot != null) {
-                "p2ptalk_$stamp.jpg"
+                "p2pecho_$stamp.jpg"
             } else if (sanitizedBase.isNotEmpty()) {
                 sanitizedBase
             } else {
-                "p2ptalk_$stamp.jpg"
+                "p2pecho_$stamp.jpg"
             }
             val ext = targetName.substringAfterLast('.', "jpg").lowercase(Locale.US)
             val mimeType = if (annotatedSnapshot != null) {
@@ -656,7 +656,7 @@ class ImageViewerActivity : AppCompatActivity() {
                         put(MediaStore.Images.Media.MIME_TYPE, mimeType)
                         put(
                             MediaStore.Images.Media.RELATIVE_PATH,
-                            "${Environment.DIRECTORY_PICTURES}/p2ptalk",
+                            "${Environment.DIRECTORY_PICTURES}/p2pecho",
                         )
                         put(MediaStore.Images.Media.IS_PENDING, 1)
                     }
@@ -680,12 +680,12 @@ class ImageViewerActivity : AppCompatActivity() {
                     @Suppress("DEPRECATION")
                     val publicDir = File(
                         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                        "p2ptalk",
+                        "p2pecho",
                     )
                     val targetDir = if (publicDir.exists() || publicDir.mkdirs()) {
                         publicDir
                     } else {
-                        File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "p2ptalk")
+                        File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "p2pecho")
                             .apply { mkdirs() }
                     }
                     val destFile = File(targetDir, targetName)
@@ -710,7 +710,7 @@ class ImageViewerActivity : AppCompatActivity() {
             runOnUiThread {
                 saveGalleryBtn.isEnabled = true
                 if (errorMsg == null) {
-                    toast("บันทึกรูปภาพลง Pictures/p2ptalk แล้ว")
+                    toast("บันทึกรูปภาพลง Pictures/p2pecho แล้ว")
                 } else {
                     toast("บันทึกรูปภาพไม่สำเร็จ: $errorMsg")
                 }

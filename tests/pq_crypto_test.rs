@@ -1,7 +1,7 @@
-//! Comprehensive positive and negative security tests for `p2ptalk::pq_crypto`.
+//! Comprehensive positive and negative security tests for `p2pecho::pq_crypto`.
 
-use p2ptalk::pq_crypto::{HsInitMessage, HsRespMessage};
-use p2ptalk::{
+use p2pecho::pq_crypto::{HsInitMessage, HsRespMessage};
+use p2pecho::{
     CryptoError, FrameType, HybridSignature, IdentityKeypair, PqHandshakeInitiator,
     PqHandshakeResponder, ReplayWindow, SessionCipher,
 };
@@ -138,7 +138,7 @@ fn test_reject_forged_ed25519_signature_with_valid_mldsa() {
     let alice_pk = alice_id.public_key();
     let bob_pk = bob_id.public_key();
 
-    let transcript = b"p2ptalk-transcript-digest-sample";
+    let transcript = b"p2pecho-transcript-digest-sample";
     let valid_sig = alice_id.sign_transcript(transcript);
     assert!(IdentityKeypair::verify_transcript(&alice_pk, transcript, &valid_sig).is_ok());
 
@@ -172,7 +172,7 @@ fn test_reject_forged_mldsa65_signature_with_valid_ed25519() {
     let alice_pk = alice_id.public_key();
     let bob_pk = bob_id.public_key();
 
-    let transcript = b"p2ptalk-transcript-digest-sample-2";
+    let transcript = b"p2pecho-transcript-digest-sample-2";
     let valid_sig: HybridSignature = alice_id.sign_transcript(transcript);
 
     // Forge ML-DSA-65 signature bytes while keeping genuine Ed25519 signature intact

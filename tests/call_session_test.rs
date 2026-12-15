@@ -1,8 +1,8 @@
 //! End-to-end 1:1 call & chat integration test over real local `iroh` QUIC endpoints:
-//! `TALK1.` pairing -> `RING` -> `ACCEPT` -> Thai UTF-8 `CHAT_MSG` -> 30 encrypted voice frames
+//! `ECHO1.` pairing -> `RING` -> `ACCEPT` -> Thai UTF-8 `CHAT_MSG` -> 30 encrypted voice frames
 //! through `SessionCipher` + `JitterBuffer` -> mid-call `REKEY` (`epoch 0 -> 1`) -> `HANGUP`.
 
-use p2ptalk::{
+use p2pecho::{
     CallConfig, CallEvent, CallSession, ContactRecord, JitterPop, PairingBundle,
     PassthroughCodec, StoredIdentity, TalkEndpoint, VoiceCodec,
 };
@@ -23,16 +23,16 @@ async fn test_e2e_1to1_call_thai_chat_30_voice_frames_rekey_and_hangup() {
     let bob_addr = bob_ep.addr().await;
     let bob_direct_hint = bob_addr.ip_addrs().next().map(|s| s.to_string());
 
-    // 1. Pair Alice & Bob via TALK1. bundle encoding/decoding
+    // 1. Pair Alice & Bob via ECHO1. bundle encoding/decoding
     let bob_bundle = bob_id.pairing_bundle(bob_direct_hint);
-    let bob_talk1 = bob_bundle.encode().expect("encode Bob TALK1.");
-    let decoded_bob_bundle = PairingBundle::decode(&bob_talk1).expect("decode Bob TALK1.");
+    let bob_echo1 = bob_bundle.encode().expect("encode Bob ECHO1.");
+    let decoded_bob_bundle = PairingBundle::decode(&bob_echo1).expect("decode Bob ECHO1.");
     assert_eq!(decoded_bob_bundle.name, "บ็อบ");
 
     let bob_contact_for_alice = ContactRecord::from_pairing_bundle(&decoded_bob_bundle, None);
     let alice_bundle = alice_id.pairing_bundle(None);
     let mut alice_contact_for_bob = ContactRecord::from_pairing_bundle(&alice_bundle, None);
-    // Shared session PSK from Bob's TALK1. bundle
+    // Shared session PSK from Bob's ECHO1. bundle
     alice_contact_for_bob.psk = bob_contact_for_alice.psk.clone();
 
     let call_cfg = CallConfig {
@@ -84,7 +84,7 @@ async fn test_e2e_1to1_call_thai_chat_30_voice_frames_rekey_and_hangup() {
         }
         assert_eq!(
             received_thai.as_deref(),
-            Some("สวัสดีบ็อบ! ทดสอบโทร 1:1 ผ่าน TALK1. และ PQ-Hybrid 🔐")
+            Some("สวัสดีบ็อบ! ทดสอบโทร 1:1 ผ่าน ECHO1. และ PQ-Hybrid 🔐")
         );
 
         bob_session
@@ -186,7 +186,7 @@ async fn test_e2e_1to1_call_thai_chat_30_voice_frames_rekey_and_hangup() {
 
     // 3. Exchange encrypted Thai UTF-8 CHAT_MSG
     alice_session
-        .send_chat("สวัสดีบ็อบ! ทดสอบโทร 1:1 ผ่าน TALK1. และ PQ-Hybrid 🔐")
+        .send_chat("สวัสดีบ็อบ! ทดสอบโทร 1:1 ผ่าน ECHO1. และ PQ-Hybrid 🔐")
         .await
         .expect("Alice send Thai CHAT_MSG");
 

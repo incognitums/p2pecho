@@ -1,4 +1,4 @@
-package com.incognitums.p2ptalk
+package com.incognitums.p2pecho
 
 import android.app.KeyguardManager
 import android.content.Context
@@ -13,12 +13,12 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thin JNI wrapper bound 1:1 to the 25 `Java_com_incognitums_p2ptalk_NativeTalkBridge_*`
- * symbols exported by `libp2ptalk.so` (`src/android_jni.rs`).
+ * Thin JNI wrapper bound 1:1 to the 25 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
+ * symbols exported by `libp2pecho.so` (`src/android_jni.rs`).
  */
 object NativeTalkBridge {
     init {
-        System.loadLibrary("p2ptalk")
+        System.loadLibrary("p2pecho")
     }
 
     @JvmStatic
@@ -46,7 +46,7 @@ object NativeTalkBridge {
     @JvmStatic
     external fun nativePairAdd(
         handle: Long,
-        talk1Code: String,
+        echo1Code: String,
         aliasOverride: String?,
     ): String
 
@@ -142,14 +142,14 @@ data class IdentitySummary(
     val displayName: String,
     val fingerprint: String,
     val endpointId: String,
-    val talk1: String,
+    val echo1: String,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): IdentitySummary = IdentitySummary(
             displayName = obj.optString("displayName", "Unknown"),
             fingerprint = obj.optString("fingerprint", ""),
             endpointId = obj.optString("endpointId", ""),
-            talk1 = obj.optString("talk1", ""),
+            echo1 = obj.optString("echo1", ""),
         )
     }
 }
@@ -218,7 +218,7 @@ data class ChatRecordItem(
  * and active call state so `MainActivity` and `CallForegroundService` stay synchronized.
  */
 object TalkEngineManager {
-    private const val PREFS_NICKNAMES = "p2ptalk_contact_nicknames"
+    private const val PREFS_NICKNAMES = "p2pecho_contact_nicknames"
     private const val MAX_QUEUED_UI_EVENTS = 256
 
     private val lock = Any()
@@ -511,7 +511,7 @@ object TalkEngineManager {
                 return Result.failure(IllegalStateException("Context init failed: ${ctxRes.error}"))
             }
 
-            val stateDir = File(appCtx.filesDir, "p2ptalk-state").apply { mkdirs() }
+            val stateDir = File(appCtx.filesDir, "p2pecho-state").apply { mkdirs() }
             if (engineHandle == 0L) {
                 val handle = NativeTalkBridge.nativeCreateEngine(stateDir.absolutePath)
                 if (handle == 0L) {

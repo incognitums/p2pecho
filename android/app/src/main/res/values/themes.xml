@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.P2PTalk" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.P2PEcho" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">#38BDF8</item>
         <item name="colorSecondary">#10B981</item>
         <item name="colorAccent">#38BDF8</item>

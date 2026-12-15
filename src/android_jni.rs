@@ -1,4 +1,4 @@
-//! Thin panic-safe Android JNI bridge for `com.incognitums.p2ptalk.NativeTalkBridge`.
+//! Thin panic-safe Android JNI bridge for `com.incognitums.p2pecho.NativeTalkBridge`.
 
 use crate::engine::TalkEngine;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString};
@@ -106,7 +106,7 @@ where
 
 /// Initializes `ndk-context` once with the Android `Application` context and retains a `GlobalRef`.
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeInitAndroidContext(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeInitAndroidContext(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     app_context: JObject<'_>,
@@ -140,7 +140,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeInitA
 
 /// Creates a native `TalkEngine` instance rooted at `stateDir` and returns an opaque `jlong` handle (`0` on error).
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeCreateEngine(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeCreateEngine(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     state_dir: JString<'_>,
@@ -160,7 +160,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeCreat
 
 /// Destroys a native `TalkEngine` instance created by `nativeCreateEngine`.
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeDestroyEngine(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeDestroyEngine(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -175,7 +175,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeDestr
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeInitIdentity(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeInitIdentity(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -192,7 +192,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeInitI
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeUnlockIdentity(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeUnlockIdentity(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -207,7 +207,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeUnloc
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeWhoamiJson(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeWhoamiJson(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -220,16 +220,16 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeWhoam
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePairAdd(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePairAdd(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    talk1_code: JString<'_>,
+    echo1_code: JString<'_>,
     alias_override: JString<'_>,
 ) -> jstring {
     guard_string_call(&mut env, |env| {
         let engine = unsafe { engine_ref(handle)? };
-        let code = read_jstring_req(env, &talk1_code, "talk1Code")?;
+        let code = read_jstring_req(env, &echo1_code, "echo1Code")?;
         let alias = read_jstring_opt(env, &alias_override)?;
         let raw = engine.pair_add(&code, alias.as_deref())?;
         Ok(json_ok_raw(&raw))
@@ -237,7 +237,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePairA
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeListContactsJson(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeListContactsJson(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -250,7 +250,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeListC
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeRemoveContact(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeRemoveContact(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -265,7 +265,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeRemov
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeStartListen(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeStartListen(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -278,7 +278,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeStart
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeStopListen(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeStopListen(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -291,7 +291,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeStopL
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeDialContact(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeDialContact(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -306,7 +306,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeDialC
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeAcceptIncoming(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeAcceptIncoming(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -319,7 +319,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeAccep
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeRejectIncoming(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeRejectIncoming(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -334,7 +334,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeRejec
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendChat(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSendChat(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -349,7 +349,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendC
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendDirectText(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSendDirectText(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -366,7 +366,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendD
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendDirectFile(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSendDirectFile(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -383,7 +383,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendD
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeGetChatHistoryJson(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeGetChatHistoryJson(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -400,7 +400,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeGetCh
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeFlushOutbox(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeFlushOutbox(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -416,7 +416,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeFlush
 
 /// Sends one encoded 20 ms voice frame. Returns `0` on success, `< 0` on error.
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendVoiceFrame(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSendVoiceFrame(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -444,7 +444,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSendV
 
 /// Pops the next sequence-ordered voice frame from `JitterBuffer`, or returns `null` if buffering.
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePopVoiceFrame(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePopVoiceFrame(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -466,7 +466,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePopVo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeTriggerRekey(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeTriggerRekey(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -479,7 +479,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeTrigg
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSetMuted(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSetMuted(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -494,7 +494,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeSetMu
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeHangup(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeHangup(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
@@ -507,7 +507,7 @@ pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativeHangu
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_incognitums_p2ptalk_NativeTalkBridge_nativePollEventsJson(
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePollEventsJson(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,

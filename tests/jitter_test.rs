@@ -1,6 +1,6 @@
 //! Unit tests for adaptive `JitterBuffer` and `VoiceCodec` / `PassthroughCodec`.
 
-use p2ptalk::{
+use p2pecho::{
     CodecError, JitterBuffer, JitterPop, PassthroughCodec, VoiceCodec,
 };
 

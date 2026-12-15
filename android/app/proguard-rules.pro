@@ -1,5 +1,5 @@
-# Keep JNI bridge called from Rust libp2ptalk.so
--keep class com.incognitums.p2ptalk.NativeTalkBridge {
+# Keep JNI bridge called from Rust libp2pecho.so
+-keep class com.incognitums.p2pecho.NativeTalkBridge {
     *;
 }
 -keepclasseswithmembernames class * {

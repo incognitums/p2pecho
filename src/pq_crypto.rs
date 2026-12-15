@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 /// Wire protocol version for Phase 0 PQ-Hybrid handshake.
 pub const PROTOCOL_VERSION: u8 = 1;
 
-/// Magic byte identifying `p2ptalk` encrypted voice datagrams (`docs/spec.md §4.2`).
+/// Magic byte identifying `p2pecho` encrypted voice datagrams (`docs/spec.md §4.2`).
 pub const VOICE_DATAGRAM_MAGIC: u8 = 0x54;
 
 /// Length of the unencrypted authenticated header (`magic || epoch_be || seq_be`) on voice datagrams.
@@ -51,10 +51,10 @@ pub const DIR_INITIATOR_TO_RESPONDER: u8 = 0x01;
 /// Direction byte in 96-bit AEAD nonce for Responder -> Initiator traffic.
 pub const DIR_RESPONDER_TO_INITIATOR: u8 = 0x02;
 
-const HKDF_HANDSHAKE_SALT: &[u8] = b"p2ptalk-pq-v1";
-const HKDF_REKEY_SALT: &[u8] = b"p2ptalk-rekey-v1";
-const HS_INIT_SIG_DOMAIN: &[u8] = b"p2ptalk-hs-init-v1";
-const REKEY_INIT_SIG_DOMAIN: &[u8] = b"p2ptalk-rekey-init-v1";
+const HKDF_HANDSHAKE_SALT: &[u8] = b"p2pecho-pq-v1";
+const HKDF_REKEY_SALT: &[u8] = b"p2pecho-rekey-v1";
+const HS_INIT_SIG_DOMAIN: &[u8] = b"p2pecho-hs-init-v1";
+const REKEY_INIT_SIG_DOMAIN: &[u8] = b"p2pecho-rekey-init-v1";
 
 /// Cryptographic and protocol errors in `pq_crypto`.
 #[derive(Debug, Clone, PartialEq, Eq)]

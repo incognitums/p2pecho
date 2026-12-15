@@ -1,4 +1,4 @@
-# p2ptalk — Specification (draft v0.3)
+# p2pecho — Specification (draft v0.3)
 
 **Status:** design draft (Rust-first pivot). No runnable code yet.
 **Transport Baseline:** `iroh` QUIC (reusing patterns from [`p2pgate-rs`](../p2pgate-rs)) + optional `p2pgate` fallback.
@@ -20,7 +20,7 @@ No cloud account, no central relay operated by us, and no push notification prov
 ### Why Rust-First (Pivot from v0.2)
 1. **Real-time Voice over Internet (20 ms Opus frames):** Classical TCP/HyperDHT reliable streams suffer from head-of-line blocking under packet loss. `iroh` QUIC natively supports **QUIC Unreliable Datagrams (RFC 9221)** alongside reliable bi-streams, allowing dropped voice packets to be skipped without stalling playback.
 2. **True Post-Quantum Hybrid E2EE Everywhere (including Android):** While Node 24 (`OpenSSL 3.5+`) supports ML-KEM/ML-DSA on desktop, `nodejs-mobile` on Android lags behind and introduces GC pauses on 20 ms audio loops. A **Rust-first core** runs identical NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) + `X25519`/`Ed25519` + AEAD cryptography on Windows, Linux, and Android (`arm64-v8a`), eliminates `libnode.so` from the APK, and keeps APK size small.
-3. **Why a separate app (not a tab in `p2pbeam`):** `p2pbeam` stays focused on files / Air-Drive with a stable surface; `p2ptalk` owns real-time audio pipelines, PQ-hybrid session ratcheting/rekeying, and room/call state.
+3. **Why a separate app (not a tab in `p2pbeam`):** `p2pbeam` stays focused on files / Air-Drive with a stable surface; `p2pecho` owns real-time audio pipelines, PQ-hybrid session ratcheting/rekeying, and room/call state.
 
 ---
 
@@ -31,7 +31,7 @@ No cloud account, no central relay operated by us, and no push notification prov
 2. **Low-latency Private Voice Calls:** 20 ms Opus frames over QUIC Unreliable Datagrams (with reliable stream / Push-to-Talk fallback when UDP datagrams are blocked).
 3. **Zero Cloud Dependency:** Direct P2P / LAN connections via `iroh` QUIC (self-hosted or standard public `iroh` discovery/relay only for NAT traversal; zero plaintext or room keys ever leave member devices).
 4. **Transparent & Auditable:** Every layer (PQ handshake, framing, audio pipeline, storage) is code we own and can inspect.
-5. **Familiar Pairing UX:** Compact `TALK1.` code / QR onboarding matching `p2pbeam`'s `B2.` ergonomics.
+5. **Familiar Pairing UX:** Compact `ECHO1.` code / QR onboarding matching `p2pbeam`'s `B2.` ergonomics.
 6. **Minimal Dependencies & Loopback-Only Local APIs:** Local web/control UIs MUST bind only to `127.0.0.1`.
 
 ### Non-goals (v0.x)
@@ -60,14 +60,14 @@ No cloud account, no central relay operated by us, and no push notification prov
 ```
 
 ### 3.1 Layer 1 — Transport (`iroh` QUIC)
-- **QUIC Reliable Bi-Stream (ALPN `p2ptalk/1`):** Carries the PQ-Hybrid Handshake, call signaling (`RING`, `ACCEPT`, `HANGUP`, `REKEY`), in-call encrypted text messages, and **stream/PTT voice fallback** when QUIC datagrams are unavailable.
+- **QUIC Reliable Bi-Stream (ALPN `p2pecho/1`):** Carries the PQ-Hybrid Handshake, call signaling (`RING`, `ACCEPT`, `HANGUP`, `REKEY`), in-call encrypted text messages, and **stream/PTT voice fallback** when QUIC datagrams are unavailable.
 - **QUIC Unreliable Datagrams (RFC 9221):** Carries encrypted 20 ms Opus voice frames (no TCP head-of-line blocking).
 - **Loopback-Only Control:** Any local Web UI or IPC bridge MUST bind exclusively to `127.0.0.1`.
 
 ### 3.2 Layer 2 — Post-Quantum Hybrid E2EE
 Even if a future quantum adversary breaks the underlying QUIC/TLS 1.3 transport (`X25519`), all application payloads remain protected by Layer 2:
 
-1. **Out-of-Band Pairing (`TALK1.` / QR):**
+1. **Out-of-Band Pairing (`ECHO1.` / QR):**
    - Contains: `v` (protocol version), `psk` (256-bit random pre-shared key), `peerFingerprint` (SHA-256 of `Ed25519Pub || MlDsa65Pub`), `irohEndpointId`, and optional `directAddr` (LAN hint) + display `name`.
    - `psk` never traverses the network in plaintext.
 2. **Per-Call / Per-Session Hybrid Key Exchange:**
@@ -77,7 +77,7 @@ Even if a future quantum adversary breaks the underlying QUIC/TLS 1.3 transport 
      ```
      master_secret = HKDF-SHA256(
        ikm  = x25519_ss || ml_kem_ss || psk,
-       salt = "p2ptalk-pq-v1",
+       salt = "p2pecho-pq-v1",
        info = transcript_hash   // SHA-256 of full handshake messages
      )
      (tx_key, rx_key) = HKDF-Expand(master_secret, "dir-a->b" | "dir-b->a", 32)
@@ -136,7 +136,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 1. **In-Call `file_offer` (Phase 1–2):** Reuses `p2pbeam` direct transfer pattern (encrypted pointer `{fileId, name, size, sha256, routeInfo, expiresAt}` sent over `CHAT_MSG`, direct P2P download with `SHA-256` verification).
 2. **Blind Room Hub `talkd` & Group Chat (Phase 2 — preserved from v0.2):**
    - For asynchronous group chat / offline buffering, `talkd` stores **only encrypted envelopes** in append-only JSONL (`room-<roomId>.jsonl`) + in-memory `hubSeq -> byteOffset` index, upgraded to use the Rust PQ-Hybrid core.
-   - Single-file encrypted snapshot backups (`.p2ptalk-backup` via `scrypt + AES-256-GCM`, Android SAF `ACTION_CREATE_DOCUMENT`, device private keys excluded from backups).
+   - Single-file encrypted snapshot backups (`.p2pecho-backup` via `scrypt + AES-256-GCM`, Android SAF `ACTION_CREATE_DOCUMENT`, device private keys excluded from backups).
 
 ---
 
@@ -149,14 +149,14 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [ ] Mandatory negative security tests: wrong `PSK`, tampered handshake transcript, forged `Ed25519` or `ML-DSA-65` signature, replayed voice datagram, out-of-window datagram, and nonce-epoch monotonic enforcement.
 
 ### Phase 1 — 1:1 Private Voice Call MVP (PC + Android `arm64-v8a`)
-- [ ] `TALK1.` QR pairing & local identity store (encrypted at rest).
+- [ ] `ECHO1.` QR pairing & local identity store (encrypted at rest).
 - [ ] Live 20 ms Opus voice call pipeline (Desktop `cpal` + Android `AudioRecord`/`AudioTrack` + jitter buffer + PTT/stream fallback).
 - [ ] In-call encrypted text chat + call route badge (`DIRECT` / `RELAY` + RTT) + Foreground Service keep-alive on Android.
 - [ ] Cross-compile `aarch64-linux-android` / `arm64-v8a` native `.so` with clean FFI boundary (no `libnode.so`).
 
 ### Phase 2 — Blind Room Hub (`talkd`), Group Chat & Backup
 - [ ] `talkd` blind hub (permanent + temporary TTL rooms, JSONL + offset index, `sinceSeq` catch-up).
-- [ ] Group room `roomKey` + Epoch rotation, embedded voice notes, direct `file_offer`, and `.p2ptalk-backup` (Android SAF).
+- [ ] Group room `roomKey` + Epoch rotation, embedded voice notes, direct `file_offer`, and `.p2pecho-backup` (Android SAF).
 
 ---
 
@@ -165,7 +165,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 | Asset | Threat | Mitigation |
 |---|---|---|
 | Voice & chat plaintext | Quantum "Harvest Now, Decrypt Later" (HNDL) | Per-call `X25519 + ML-KEM-768 + PSK` hybrid KEX + `AES-256-GCM` (256-bit) + 2–5 min in-call rekey + `zeroize` |
-| Caller identity | Classical or quantum key-forgery / MITM | Dual signature `Ed25519 + ML-DSA-65` over full handshake transcript pinned to out-of-band `TALK1.` fingerprint |
+| Caller identity | Classical or quantum key-forgery / MITM | Dual signature `Ed25519 + ML-DSA-65` over full handshake transcript pinned to out-of-band `ECHO1.` fingerprint |
 | Voice datagrams | Replay / packet injection / bit-flipping | `AEAD` (`16B` tag) + authenticated AAD `(epoch, seq)` + 128-packet sliding anti-replay window |
 | Stolen device | Local key/history extraction | Android Keystore / `scrypt + AES-256-GCM` at-rest encryption + BiometricPrompt app lock |
 | Supply chain | Tampered release | `SHA256SUMS.txt`, signed Git tags, minimal audited Rust dependencies |
@@ -179,7 +179,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 ## 9. Local Storage & Key Hygiene
 
-- Identity keys (`Ed25519` + `ML-DSA-65` secret keys) and paired contacts (`TALK1.` `psk` + `peerFingerprint`) MUST be stored with `0600` permissions on Unix and Android Keystore-wrapped on Android.
+- Identity keys (`Ed25519` + `ML-DSA-65` secret keys) and paired contacts (`ECHO1.` `psk` + `peerFingerprint`) MUST be stored with `0600` permissions on Unix and Android Keystore-wrapped on Android.
 - Ephemeral handshake secrets MUST use `zeroize::Zeroizing` and never be written to disk or logs.
 - All text is UTF-8; Thai text MUST be included in baseline `CHAT_MSG` and pairing-name tests.
 
@@ -189,9 +189,9 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 | Project | Role | Relation |
 |---|---|---|
-| `p2pgate-rs` | Rust `iroh` QUIC + Mux + Crypto patterns | Reference & sibling crate (`Apache-2.0`); `p2ptalk` reuses its `iroh` QUIC & `release-android` patterns |
+| `p2pgate-rs` | Rust `iroh` QUIC + Mux + Crypto patterns | Reference & sibling crate (`Apache-2.0`); `p2pecho` reuses its `iroh` QUIC & `release-android` patterns |
 | `p2pgate` | Node.js HyperDHT tunnel (`v1.16.0`) | Optional fallback only; unmodified |
-| `p2pbeam` | File sharing + Air-Drive | Separate app; `B2.`/`TALK1.` QR UX and direct `file_offer` patterns reused |
+| `p2pbeam` | File sharing + Air-Drive | Separate app; `B2.`/`ECHO1.` QR UX and direct `file_offer` patterns reused |
 
 ---
 

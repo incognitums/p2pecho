@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const IDENTITY_MAGIC: &[u8; 11] = b"P2PTALK_ID\x01";
+const IDENTITY_MAGIC: &[u8; 11] = b"P2PECHO_ID\x01";
 const IDENTITY_HEADER_LEN: usize = 11 + 1 + 1 + 4 + 4 + 16 + 12; // 49 bytes
 const IDENTITY_MODE_NO_PASSPHRASE: u8 = 0x00;
 const IDENTITY_MODE_PASSPHRASE: u8 = 0x01;
-const DEFAULT_NO_PASSPHRASE_KEY: &[u8] = b"p2ptalk-no-passphrase-default-v1";
+const DEFAULT_NO_PASSPHRASE_KEY: &[u8] = b"p2pecho-no-passphrase-default-v1";
 const DEFAULT_SCRYPT_LOG_N: u8 = 14;
 const DEFAULT_SCRYPT_R: u32 = 8;
 const DEFAULT_SCRYPT_P: u32 = 1;
@@ -73,18 +73,18 @@ impl From<serde_json::Error> for StorageError {
     }
 }
 
-/// Resolves the default state directory (`~/.p2ptalk`).
+/// Resolves the default state directory (`~/.p2pecho`).
 pub fn default_state_dir() -> PathBuf {
     if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-        return PathBuf::from(home).join(".p2ptalk");
+        return PathBuf::from(home).join(".p2pecho");
     }
     if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
         let mut pb = PathBuf::from(drive);
         pb.push(path);
-        pb.push(".p2ptalk");
+        pb.push(".p2pecho");
         return pb;
     }
-    PathBuf::from(".p2ptalk")
+    PathBuf::from(".p2pecho")
 }
 
 /// Ensures `<state_dir>` exists and enforces `0700` permissions on Unix.
@@ -160,7 +160,7 @@ impl StoredIdentity {
         *self.iroh_secret_key().public().as_bytes()
     }
 
-    /// Builds a `TALK1.` pairing bundle using this identity's `pairing_psk`.
+    /// Builds a `ECHO1.` pairing bundle using this identity's `pairing_psk`.
     pub fn pairing_bundle(&self, direct_addr: Option<String>) -> PairingBundle {
         PairingBundle::new(
             *self.pairing_psk,

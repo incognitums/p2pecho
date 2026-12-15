@@ -4,7 +4,7 @@
 //! 20 encrypted voice frames (`send_voice_frame` / `pop_voice_frame`) ->
 //! `trigger_rekey` (`epoch: 1`) -> `hangup`.
 
-use p2ptalk::{EngineEvent, TalkEngine};
+use p2pecho::{EngineEvent, TalkEngine};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 fn temp_engine_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).expect("rng");
-    let dir = std::env::temp_dir().join(format!("p2ptalk_eng_{}_{}", prefix, hex::encode(rnd)));
+    let dir = std::env::temp_dir().join(format!("p2pecho_eng_{}_{}", prefix, hex::encode(rnd)));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -68,20 +68,20 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     let bob_whoami: Value =
         serde_json::from_str(&bob.whoami_json().expect("Bob whoami")).expect("whoami JSON");
 
-    let alice_talk1 = alice_whoami["talk1"]
+    let alice_echo1 = alice_whoami["echo1"]
         .as_str()
-        .expect("Alice talk1 string");
-    let bob_talk1 = bob_whoami["talk1"]
+        .expect("Alice echo1 string");
+    let bob_echo1 = bob_whoami["echo1"]
         .as_str()
-        .expect("Bob talk1 string");
-    assert!(alice_talk1.starts_with("TALK1."));
-    assert!(bob_talk1.starts_with("TALK1."));
+        .expect("Bob echo1 string");
+    assert!(alice_echo1.starts_with("ECHO1."));
+    assert!(bob_echo1.starts_with("ECHO1."));
 
     // 2. Mutual pairing via pair_add
     alice
-        .pair_add(bob_talk1, None)
+        .pair_add(bob_echo1, None)
         .expect("Alice pair_add Bob");
-    bob.pair_add(alice_talk1, None)
+    bob.pair_add(alice_echo1, None)
         .expect("Bob pair_add Alice");
 
     // 3. Bob starts listening -> Alice dials "บ็อบ"
@@ -212,9 +212,9 @@ fn test_caller_cancel_while_ringing_dismisses_callee_incoming() {
         serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
 
     alice
-        .pair_add(bob_id["talk1"].as_str().unwrap(), Some("บ็อบ"))
+        .pair_add(bob_id["echo1"].as_str().unwrap(), Some("บ็อบ"))
         .expect("alice pair bob");
-    bob.pair_add(alice_id["talk1"].as_str().unwrap(), Some("อลิซ"))
+    bob.pair_add(alice_id["echo1"].as_str().unwrap(), Some("อลิซ"))
         .expect("bob pair alice");
 
     bob.start_listen().expect("bob start listen");
@@ -270,16 +270,16 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
         serde_json::from_str(&charlie.init_identity("ชาร์ลี", None).expect("charlie init"))
             .unwrap();
 
-    let alice_talk1 = alice_id["talk1"].as_str().unwrap();
-    let bob_talk1 = bob_id["talk1"].as_str().unwrap();
-    let charlie_talk1 = charlie_id["talk1"].as_str().unwrap();
+    let alice_echo1 = alice_id["echo1"].as_str().unwrap();
+    let bob_echo1 = bob_id["echo1"].as_str().unwrap();
+    let charlie_echo1 = charlie_id["echo1"].as_str().unwrap();
     let charlie_fp = charlie_id["fingerprint"].as_str().unwrap();
 
     // Mutual pairing: Alice <-> Bob and Charlie <-> Bob
-    alice.pair_add(bob_talk1, None).expect("alice pair bob");
-    bob.pair_add(alice_talk1, None).expect("bob pair alice");
-    charlie.pair_add(bob_talk1, None).expect("charlie pair bob");
-    bob.pair_add(charlie_talk1, None)
+    alice.pair_add(bob_echo1, None).expect("alice pair bob");
+    bob.pair_add(alice_echo1, None).expect("bob pair alice");
+    charlie.pair_add(bob_echo1, None).expect("charlie pair bob");
+    bob.pair_add(charlie_echo1, None)
         .expect("bob pair charlie");
 
     bob.start_listen().expect("bob start listen");

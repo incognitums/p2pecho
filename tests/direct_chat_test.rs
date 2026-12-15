@@ -4,7 +4,7 @@
 //! - Constant-RAM streaming file transfer (`<= 64 KiB` chunks) with Thai UTF-8 filenames,
 //!   end-to-end `SHA-256` verification, and path traversal guard (`sanitize_filename`).
 
-use p2ptalk::{sanitize_filename, ChatRecord, EngineEvent, TalkEngine};
+use p2pecho::{sanitize_filename, ChatRecord, EngineEvent, TalkEngine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 fn temp_test_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).expect("rng");
-    let dir = std::env::temp_dir().join(format!("p2ptalk_j1_{}_{}", prefix, hex::encode(rnd)));
+    let dir = std::env::temp_dir().join(format!("p2pecho_j1_{}_{}", prefix, hex::encode(rnd)));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -60,9 +60,9 @@ fn setup_paired_peers(base: &Path) -> (TalkEngine, String, TalkEngine, String) {
     let bob_fp = bob_id["fingerprint"].as_str().unwrap().to_string();
 
     alice
-        .pair_add(bob_id["talk1"].as_str().unwrap(), Some("บ็อบ"))
+        .pair_add(bob_id["echo1"].as_str().unwrap(), Some("บ็อบ"))
         .expect("Alice pair Bob");
-    bob.pair_add(alice_id["talk1"].as_str().unwrap(), Some("อลิซ"))
+    bob.pair_add(alice_id["echo1"].as_str().unwrap(), Some("อลิซ"))
         .expect("Bob pair Alice");
 
     (alice, alice_fp, bob, bob_fp)

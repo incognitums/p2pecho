@@ -1,8 +1,8 @@
-//! Unit and persistence tests for `TALK1.` pairing, terminal QR, encrypted `identity.enc`,
+//! Unit and persistence tests for `ECHO1.` pairing, terminal QR, encrypted `identity.enc`,
 //! and atomic `contacts.json` store.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use p2ptalk::{
+use p2pecho::{
     render_terminal_qr, ContactRecord, ContactStore, PairingBundle, PairingError, StorageError,
     StoredIdentity,
 };
@@ -12,13 +12,13 @@ use std::path::PathBuf;
 fn temp_test_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).expect("rng");
-    let dir = std::env::temp_dir().join(format!("p2ptalk_{}_{}", prefix, hex::encode(rnd)));
+    let dir = std::env::temp_dir().join(format!("p2pecho_{}_{}", prefix, hex::encode(rnd)));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
 
 #[test]
-fn test_talk1_pairing_bundle_roundtrip_thai_and_direct_addr() {
+fn test_echo1_pairing_bundle_roundtrip_thai_and_direct_addr() {
     let bundle = PairingBundle::new(
         [0x11u8; 32],
         [0x22u8; 32],
@@ -27,10 +27,10 @@ fn test_talk1_pairing_bundle_roundtrip_thai_and_direct_addr() {
         "สมชาย ใจดี 🎙️",
     );
 
-    let encoded = bundle.encode().expect("encode TALK1.");
-    assert!(encoded.starts_with("TALK1."));
+    let encoded = bundle.encode().expect("encode ECHO1.");
+    assert!(encoded.starts_with("ECHO1."));
 
-    let decoded = PairingBundle::decode(&encoded).expect("decode TALK1.");
+    let decoded = PairingBundle::decode(&encoded).expect("decode ECHO1.");
     assert_eq!(decoded, bundle);
     assert_eq!(decoded.v, 1);
     assert_eq!(decoded.name, "สมชาย ใจดี 🎙️");
@@ -45,7 +45,7 @@ fn test_talk1_pairing_bundle_roundtrip_thai_and_direct_addr() {
 }
 
 #[test]
-fn test_talk1_reject_corrupted_prefix_version_base64_and_length() {
+fn test_echo1_reject_corrupted_prefix_version_base64_and_length() {
     // 1. Wrong prefix
     assert_eq!(
         PairingBundle::decode("B2.AAAA"),
@@ -58,13 +58,13 @@ fn test_talk1_reject_corrupted_prefix_version_base64_and_length() {
 
     // 2. Empty payload
     assert_eq!(
-        PairingBundle::decode("TALK1."),
+        PairingBundle::decode("ECHO1."),
         Err(PairingError::EmptyPayload)
     );
 
     // 3. Invalid base64
     assert_eq!(
-        PairingBundle::decode("TALK1.@@@invalid_base64@@@"),
+        PairingBundle::decode("ECHO1.@@@invalid_base64@@@"),
         Err(PairingError::InvalidBase64)
     );
 
@@ -76,14 +76,14 @@ fn test_talk1_reject_corrupted_prefix_version_base64_and_length() {
     bad_ver.push(0x00);
     bad_ver.extend_from_slice(&3u16.to_be_bytes());
     bad_ver.extend_from_slice(b"Bob");
-    let bad_ver_str = format!("TALK1.{}", URL_SAFE_NO_PAD.encode(&bad_ver));
+    let bad_ver_str = format!("ECHO1.{}", URL_SAFE_NO_PAD.encode(&bad_ver));
     assert_eq!(
         PairingBundle::decode(&bad_ver_str),
         Err(PairingError::UnsupportedVersion(9))
     );
 
     // 5. Truncated length
-    let short_str = format!("TALK1.{}", URL_SAFE_NO_PAD.encode(&[1u8; 40]));
+    let short_str = format!("ECHO1.{}", URL_SAFE_NO_PAD.encode(&[1u8; 40]));
     assert_eq!(
         PairingBundle::decode(&short_str),
         Err(PairingError::InvalidFieldLength("bundle header"))
@@ -97,7 +97,7 @@ fn test_talk1_reject_corrupted_prefix_version_base64_and_length() {
     bad_utf8.push(0x00);
     bad_utf8.extend_from_slice(&2u16.to_be_bytes());
     bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
-    let bad_utf8_str = format!("TALK1.{}", URL_SAFE_NO_PAD.encode(&bad_utf8));
+    let bad_utf8_str = format!("ECHO1.{}", URL_SAFE_NO_PAD.encode(&bad_utf8));
     assert_eq!(
         PairingBundle::decode(&bad_utf8_str),
         Err(PairingError::InvalidUtf8("name"))
@@ -113,8 +113,8 @@ fn test_render_compact_terminal_qr() {
         Some("192.168.1.25:40000".to_string()),
         "Alice",
     );
-    let talk1 = bundle.encode().expect("encode");
-    let qr = render_terminal_qr(&talk1).expect("render terminal QR");
+    let echo1 = bundle.encode().expect("encode");
+    let qr = render_terminal_qr(&echo1).expect("render terminal QR");
     let lines: Vec<&str> = qr.lines().collect();
     assert!(lines.len() >= 10);
     let first_width = lines[0].chars().count();
@@ -246,7 +246,7 @@ fn test_cli_init_whoami_pair_add_and_contacts() {
 
     let alice_dir = temp_test_dir("cli_alice");
     let bob_dir = temp_test_dir("cli_bob");
-    let bin = env!("CARGO_BIN_EXE_p2ptalk");
+    let bin = env!("CARGO_BIN_EXE_p2pecho");
 
     // 1. Initialize Bob & Alice with --no-passphrase
     let out_bob_init = Command::new(bin)
@@ -279,24 +279,24 @@ fn test_cli_init_whoami_pair_add_and_contacts() {
         .expect("run alice init");
     assert!(out_alice_init.status.success());
 
-    // 2. Bob runs whoami to print TALK1. bundle + terminal QR
+    // 2. Bob runs whoami to print ECHO1. bundle + terminal QR
     let out_whoami = Command::new(bin)
         .args(["whoami", "--state-dir", bob_dir.to_str().unwrap()])
         .output()
         .expect("run bob whoami");
     assert!(out_whoami.status.success());
     let whoami_stdout = String::from_utf8(out_whoami.stdout).expect("utf8 whoami");
-    let talk1_line = whoami_stdout
+    let echo1_line = whoami_stdout
         .lines()
-        .find(|l| l.starts_with("TALK1."))
-        .expect("TALK1. line in whoami output");
+        .find(|l| l.starts_with("ECHO1."))
+        .expect("ECHO1. line in whoami output");
     assert!(whoami_stdout.contains("Scan QR to pair:"));
 
     // 3. Alice runs pair-add with --alias and lists contacts
     let out_pair = Command::new(bin)
         .args([
             "pair-add",
-            talk1_line,
+            echo1_line,
             "--alias",
             "BobFriend",
             "--state-dir",

@@ -1,4 +1,4 @@
-//! End-to-end integration test over two real local `iroh::Endpoint` instances (`ALPN p2ptalk/1`).
+//! End-to-end integration test over two real local `iroh::Endpoint` instances (`ALPN p2pecho/1`).
 //!
 //! Exercises:
 //! 1. Real QUIC connection establishment via `EndpointAddr`
@@ -9,8 +9,8 @@
 //! 5. Mid-call `REKEY` (`REKEY_INIT` / `REKEY_RESP`, `epoch 0 -> 1`) followed by post-rekey traffic
 
 use bytes::Bytes;
-use p2ptalk::pq_crypto::{RekeyInitMessage, RekeyRespMessage};
-use p2ptalk::{
+use p2pecho::pq_crypto::{RekeyInitMessage, RekeyRespMessage};
+use p2pecho::{
     read_frame, write_frame, FrameType, IdentityKeypair, TalkEndpoint,
 };
 use std::time::Duration;

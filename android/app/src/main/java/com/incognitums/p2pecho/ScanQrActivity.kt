@@ -1,4 +1,4 @@
-package com.incognitums.p2ptalk
+package com.incognitums.p2pecho
 
 import android.Manifest
 import android.app.Activity
@@ -49,7 +49,7 @@ class ScanQrActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_QR_TEXT = "qr_text"
-        const val TALK1_PREFIX = "TALK1."
+        const val TALK1_PREFIX = "ECHO1."
         private const val MAX_IMAGE_DIMENSION_PX = 1600
 
         private const val COL_BG = 0xFF0B0F1A.toInt()
@@ -183,15 +183,15 @@ class ScanQrActivity : AppCompatActivity() {
                 if (finished.get()) return@runOnUiThread
                 when {
                     decoded.isNullOrEmpty() -> {
-                        hintTextView.text = "เล็งกล้องไปที่ QR Code (TALK1.) หรือเลือกรูปภาพ"
+                        hintTextView.text = "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ"
                         Toast.makeText(this, "ไม่พบ QR Code ในรูปภาพที่เลือก", Toast.LENGTH_SHORT).show()
                     }
                     decoded.startsWith(TALK1_PREFIX) -> {
                         deliverQrResult(decoded)
                     }
                     else -> {
-                        hintTextView.text = "เล็งกล้องไปที่ QR Code (TALK1.) หรือเลือกรูปภาพ"
-                        Toast.makeText(this, "QR นี้ไม่ใช่โค้ด TALK1. ของ p2ptalk", Toast.LENGTH_SHORT).show()
+                        hintTextView.text = "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ"
+                        Toast.makeText(this, "QR นี้ไม่ใช่โค้ด ECHO1. ของ p2pecho", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -276,7 +276,7 @@ class ScanQrActivity : AppCompatActivity() {
             )
         }
         hintTextView = TextView(this).apply {
-            text = "เล็งกล้องไปที่ QR Code (TALK1.) หรือเลือกรูปภาพ"
+            text = "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ"
             textSize = 13f
             setTextColor(COL_SUBTEXT)
             gravity = Gravity.CENTER
@@ -355,7 +355,7 @@ class ScanQrActivity : AppCompatActivity() {
                                     runOnUiThread {
                                         Toast.makeText(
                                             this,
-                                            "พบ QR แต่ไม่ใช่โค้ด TALK1.",
+                                            "พบ QR แต่ไม่ใช่โค้ด ECHO1.",
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }

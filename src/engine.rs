@@ -99,7 +99,7 @@ struct IdentitySummaryJson {
     display_name: String,
     fingerprint: String,
     endpoint_id: String,
-    talk1: String,
+    echo1: String,
 }
 
 #[derive(Serialize)]
@@ -159,7 +159,7 @@ impl TalkEngine {
         let rt = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .thread_name("p2ptalk-engine")
+            .thread_name("p2pecho-engine")
             .build()
             .map_err(|e| format!("failed to build tokio runtime: {}", e))?;
 
@@ -181,7 +181,7 @@ impl TalkEngine {
     }
 
     /// Generates a new PQ-Hybrid identity, encrypts `identity.enc` to `state_dir`, binds the local
-    /// `TalkEndpoint`, and returns JSON `{ "displayName", "fingerprint", "endpointId", "talk1" }`.
+    /// `TalkEndpoint`, and returns JSON `{ "displayName", "fingerprint", "endpointId", "echo1" }`.
     pub fn init_identity(
         &self,
         display_name: &str,
@@ -204,7 +204,7 @@ impl TalkEngine {
     }
 
     /// Unlocks `<state_dir>/identity.enc` with `passphrase` (`None` for `--no-passphrase` mode),
-    /// binds the local `TalkEndpoint`, and returns `{ "displayName", "fingerprint", "endpointId", "talk1" }`.
+    /// binds the local `TalkEndpoint`, and returns `{ "displayName", "fingerprint", "endpointId", "echo1" }`.
     pub fn unlock_identity(&self, passphrase: Option<&str>) -> Result<String, String> {
         let id = StoredIdentity::load_from_state_dir(&self.state_dir, passphrase)
             .map_err(|e| e.to_string())?;
@@ -217,21 +217,21 @@ impl TalkEngine {
         self.build_identity_summary_json(&id)
     }
 
-    /// Returns JSON `{ "displayName", "fingerprint", "endpointId", "talk1" }` for the currently
+    /// Returns JSON `{ "displayName", "fingerprint", "endpointId", "echo1" }` for the currently
     /// unlocked identity.
     pub fn whoami_json(&self) -> Result<String, String> {
         let id = self.require_identity()?;
         self.build_identity_summary_json(&id)
     }
 
-    /// Decodes a `TALK1.<payload>` pairing bundle, stores/updates the contact in `contacts.json`,
+    /// Decodes a `ECHO1.<payload>` pairing bundle, stores/updates the contact in `contacts.json`,
     /// and returns the saved contact as JSON.
     pub fn pair_add(
         &self,
-        talk1_code: &str,
+        echo1_code: &str,
         alias_override: Option<&str>,
     ) -> Result<String, String> {
-        let bundle = PairingBundle::decode(talk1_code).map_err(|e| e.to_string())?;
+        let bundle = PairingBundle::decode(echo1_code).map_err(|e| e.to_string())?;
         let record = ContactRecord::from_pairing_bundle(&bundle, alias_override);
         self.contacts
             .add_or_update(record.clone())
@@ -272,7 +272,7 @@ impl TalkEngine {
         Ok(false)
     }
 
-    /// Starts background listening for incoming `p2ptalk/1` calls and silent direct
+    /// Starts background listening for incoming `p2pecho/1` calls and silent direct
     /// messages / file transfers on the local `TalkEndpoint`.
     pub fn start_listen(&self) -> Result<(), String> {
         let id = self.require_identity()?;
@@ -653,9 +653,13 @@ impl TalkEngine {
         };
 
         let send_res: Result<(), String> = self.rt.block_on(async {
-            let mut stream = CallSession::connect_direct_stream(&ep, &id, &contact)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut stream = tokio::time::timeout(
+                crate::call::DEFAULT_DIRECT_CONNECT_TIMEOUT,
+                CallSession::connect_direct_stream(&ep, &id, &contact),
+            )
+            .await
+            .map_err(|_| "peer unreachable (file connect timeout after 10s)".to_string())?
+            .map_err(|e| e.to_string())?;
 
             let start_json = serde_json::to_vec(&start_payload).map_err(|e| e.to_string())?;
             stream
@@ -944,12 +948,12 @@ impl TalkEngine {
             Err(_) => None,
         };
         let bundle = id.pairing_bundle(direct_addr);
-        let talk1 = bundle.encode().map_err(|e| e.to_string())?;
+        let echo1 = bundle.encode().map_err(|e| e.to_string())?;
         let summary = IdentitySummaryJson {
             display_name: id.display_name.clone(),
             fingerprint: hex::encode(id.fingerprint()),
             endpoint_id: hex::encode(id.endpoint_id()),
-            talk1,
+            echo1,
         };
         serde_json::to_string(&summary).map_err(|e| e.to_string())
     }

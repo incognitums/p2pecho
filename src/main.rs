@@ -1,6 +1,6 @@
-//! `p2ptalk` CLI entrypoint (`--version` / `-v`, `verify`, `init`, `whoami`, `pair-add`, `contacts`, `listen`, `call`).
+//! `p2pecho` CLI entrypoint (`--version` / `-v`, `verify`, `init`, `whoami`, `pair-add`, `contacts`, `listen`, `call`).
 
-use p2ptalk::{
+use p2pecho::{
     default_state_dir, render_terminal_qr, run_interactive_cli_session, CallConfig, CallSession,
     ContactRecord, ContactStore, CryptoError, FrameType, IdentityKeypair, PairingBundle,
     PqHandshakeInitiator, PqHandshakeResponder, SessionCipher, StorageError, StoredIdentity,
@@ -23,12 +23,12 @@ fn run_self_verify() -> Result<String, CryptoError> {
 
     let initiator = PqHandshakeInitiator::new(alice_id, bob_fp, psk)?;
     let init_wire = initiator.init_message().encode();
-    let init_decoded = p2ptalk::pq_crypto::HsInitMessage::decode(&init_wire)?;
+    let init_decoded = p2pecho::pq_crypto::HsInitMessage::decode(&init_wire)?;
 
     let responder = PqHandshakeResponder::new(bob_id, alice_fp, psk);
     let (resp_msg, mut bob_cipher) = responder.respond(&init_decoded)?;
     let resp_wire = resp_msg.encode();
-    let resp_decoded = p2ptalk::pq_crypto::HsRespMessage::decode(&resp_wire)?;
+    let resp_decoded = p2pecho::pq_crypto::HsRespMessage::decode(&resp_wire)?;
 
     let mut alice_cipher = initiator.finish(&resp_decoded)?;
 
@@ -102,7 +102,7 @@ fn resolve_state_dir(args: &[String]) -> PathBuf {
 }
 
 fn prompt_passphrase(prompt: &str) -> Result<String, String> {
-    if let Ok(env_pw) = env::var("P2PTALK_PASSPHRASE") {
+    if let Ok(env_pw) = env::var("P2PECHO_PASSPHRASE") {
         if !env_pw.is_empty() {
             return Ok(env_pw);
         }
@@ -140,7 +140,7 @@ fn extract_direct_addr(ep_addr: &iroh::EndpointAddr) -> Option<String> {
 
 fn cmd_init(args: &[String]) -> Result<(), String> {
     let state_dir = resolve_state_dir(args);
-    let name = parse_flag_value(args, "--name").unwrap_or_else(|| "p2ptalk-peer".to_string());
+    let name = parse_flag_value(args, "--name").unwrap_or_else(|| "p2pecho-peer".to_string());
     let no_passphrase = has_flag(args, "--no-passphrase");
 
     let passphrase = if no_passphrase {
@@ -158,7 +158,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         .save_to_state_dir(&state_dir, passphrase.as_deref())
         .map_err(|e| e.to_string())?;
 
-    println!("Initialized p2ptalk identity:");
+    println!("Initialized p2pecho identity:");
     println!("  Name:        {}", identity.display_name);
     println!("  Fingerprint: {}", hex::encode(identity.fingerprint()));
     println!("  EndpointId:  {}", hex::encode(identity.endpoint_id()));
@@ -182,8 +182,8 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
     };
 
     let bundle = identity.pairing_bundle(direct_addr);
-    let talk1 = bundle.encode().map_err(|e| e.to_string())?;
-    let qr = render_terminal_qr(&talk1).map_err(|e| e.to_string())?;
+    let echo1 = bundle.encode().map_err(|e| e.to_string())?;
+    let qr = render_terminal_qr(&echo1).map_err(|e| e.to_string())?;
 
     println!("Name:        {}", identity.display_name);
     println!("Fingerprint: {}", hex::encode(identity.fingerprint()));
@@ -191,7 +191,7 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
     if let Some(ref addr) = bundle.direct_addr {
         println!("Direct Addr: {}", addr);
     }
-    println!("\nPairing Code:\n{}\n", talk1);
+    println!("\nPairing Code:\n{}\n", echo1);
     println!("Scan QR to pair:\n{}", qr);
     Ok(())
 }
@@ -201,8 +201,8 @@ fn cmd_pair_add(args: &[String]) -> Result<(), String> {
     let alias = parse_flag_value(args, "--alias");
     let code = args
         .iter()
-        .find(|a| a.starts_with("TALK1."))
-        .ok_or_else(|| "missing TALK1.<payload> argument".to_string())?;
+        .find(|a| a.starts_with("ECHO1."))
+        .ok_or_else(|| "missing ECHO1.<payload> argument".to_string())?;
 
     let bundle = PairingBundle::decode(code).map_err(|e| e.to_string())?;
     let record = ContactRecord::from_pairing_bundle(&bundle, alias.as_deref());
@@ -252,14 +252,14 @@ async fn cmd_listen(args: &[String]) -> Result<(), String> {
     let ep_addr = endpoint.addr().await;
     let direct_addr = extract_direct_addr(&ep_addr);
     let bundle = identity.pairing_bundle(direct_addr);
-    let talk1 = bundle.encode().map_err(|e| e.to_string())?;
+    let echo1 = bundle.encode().map_err(|e| e.to_string())?;
 
     println!(
         "[listen] Ready as '{}' (EndpointId={})",
         identity.display_name,
         hex::encode(identity.endpoint_id())
     );
-    println!("[listen] Live Pairing Code: {}", talk1);
+    println!("[listen] Live Pairing Code: {}", echo1);
     println!("[listen] Waiting for incoming call...");
 
     let session = CallSession::accept_incoming(
@@ -297,7 +297,7 @@ async fn cmd_call(args: &[String]) -> Result<(), String> {
     let contact_name = args
         .get(1)
         .filter(|a| !a.starts_with('-'))
-        .ok_or_else(|| "usage: p2ptalk call <contact> [--state-dir <dir>]".to_string())?;
+        .ok_or_else(|| "usage: p2pecho call <contact> [--state-dir <dir>]".to_string())?;
 
     let identity = load_identity_interactive(&state_dir)?;
     let contacts = ContactStore::from_state_dir(&state_dir);
@@ -324,25 +324,25 @@ async fn cmd_call(args: &[String]) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "p2ptalk {} — Post-Quantum Hybrid 1:1 Private Voice & Chat Core",
+        "p2pecho {} — Post-Quantum Hybrid 1:1 Private Voice & Chat Core",
         env!("CARGO_PKG_VERSION")
     );
     println!("Usage:");
-    println!("  p2ptalk --version | -v                                     Print version");
-    println!("  p2ptalk verify                                             Run PQ-Hybrid self-check");
-    println!("  p2ptalk init [--name <name>] [--state-dir <dir>] [--no-passphrase]");
-    println!("  p2ptalk whoami [--state-dir <dir>]                         Show TALK1. bundle & QR");
-    println!("  p2ptalk pair-add <TALK1...> [--alias <name>] [--state-dir <dir>]");
-    println!("  p2ptalk contacts [--state-dir <dir>]                       List paired contacts");
-    println!("  p2ptalk listen [--state-dir <dir>] [--auto-accept]         Listen for incoming calls");
-    println!("  p2ptalk call <contact> [--state-dir <dir>]                 Call a paired contact");
+    println!("  p2pecho --version | -v                                     Print version");
+    println!("  p2pecho verify                                             Run PQ-Hybrid self-check");
+    println!("  p2pecho init [--name <name>] [--state-dir <dir>] [--no-passphrase]");
+    println!("  p2pecho whoami [--state-dir <dir>]                         Show ECHO1. bundle & QR");
+    println!("  p2pecho pair-add <ECHO1...> [--alias <name>] [--state-dir <dir>]");
+    println!("  p2pecho contacts [--state-dir <dir>]                       List paired contacts");
+    println!("  p2pecho listen [--state-dir <dir>] [--auto-accept]         Listen for incoming calls");
+    println!("  p2pecho call <contact> [--state-dir <dir>]                 Call a paired contact");
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") | Some("-v") | Some("-V") => {
-            println!("p2ptalk {}", env!("CARGO_PKG_VERSION"));
+            println!("p2pecho {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("verify") => match run_self_verify() {

@@ -1,6 +1,6 @@
-//! Native `iroh` QUIC P2P transport for `p2ptalk` (`docs/spec.md §3.1`).
+//! Native `iroh` QUIC P2P transport for `p2pecho` (`docs/spec.md §3.1`).
 //!
-//! Configures `iroh::Endpoint` with ALPN `b"p2ptalk/1"`, bidirectional reliable control
+//! Configures `iroh::Endpoint` with ALPN `b"p2pecho/1"`, bidirectional reliable control
 //! streams (`QuicBiStream`), and RFC 9221 QUIC Unreliable Datagrams (`send_datagram` /
 //! `read_datagram`) for low-latency encrypted voice frames.
 
@@ -20,8 +20,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Application-Layer Protocol Negotiation identifier for `p2ptalk` QUIC sessions.
-pub const P2PTALK_ALPN: &[u8] = b"p2ptalk/1";
+/// Application-Layer Protocol Negotiation identifier for `p2pecho` QUIC sessions.
+pub const P2PECHO_ALPN: &[u8] = b"p2pecho/1";
 
 /// Transport-level errors over `iroh` QUIC.
 #[derive(Debug)]
@@ -120,25 +120,25 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 
-/// Local `iroh::Endpoint` wrapper configured for ALPN `p2ptalk/1` and QUIC datagrams.
+/// Local `iroh::Endpoint` wrapper configured for ALPN `p2pecho/1` and QUIC datagrams.
 #[derive(Clone)]
 pub struct TalkEndpoint {
     endpoint: Endpoint,
 }
 
 impl TalkEndpoint {
-    /// Binds a new `iroh::Endpoint` with a fresh random `SecretKey` and `P2PTALK_ALPN`.
+    /// Binds a new `iroh::Endpoint` with a fresh random `SecretKey` and `P2PECHO_ALPN`.
     pub async fn bind() -> Result<Self, TransportError> {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| TransportError::Bind(e.to_string()))?;
         Self::bind_with_secret_key(SecretKey::from_bytes(&seed)).await
     }
 
-    /// Binds a new `iroh::Endpoint` with an explicit `SecretKey` and `P2PTALK_ALPN`.
+    /// Binds a new `iroh::Endpoint` with an explicit `SecretKey` and `P2PECHO_ALPN`.
     pub async fn bind_with_secret_key(secret_key: SecretKey) -> Result<Self, TransportError> {
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
-            .alpns(vec![P2PTALK_ALPN.to_vec()])
+            .alpns(vec![P2PECHO_ALPN.to_vec()])
             .transport_config(tuned_quic_transport_config())
             .bind()
             .await
@@ -169,17 +169,17 @@ impl TalkEndpoint {
         ep_addr
     }
 
-    /// Dials a remote peer's `EndpointAddr` using ALPN `b"p2ptalk/1"`.
+    /// Dials a remote peer's `EndpointAddr` using ALPN `b"p2pecho/1"`.
     pub async fn connect(&self, remote_addr: EndpointAddr) -> Result<TalkConnection, TransportError> {
         let conn = self
             .endpoint
-            .connect(remote_addr, P2PTALK_ALPN)
+            .connect(remote_addr, P2PECHO_ALPN)
             .await
             .map_err(|e| TransportError::Connect(e.to_string()))?;
         Ok(TalkConnection { conn })
     }
 
-    /// Accepts one incoming `p2ptalk/1` QUIC connection.
+    /// Accepts one incoming `p2pecho/1` QUIC connection.
     pub async fn accept(&self) -> Result<TalkConnection, TransportError> {
         let incoming = self
             .endpoint

@@ -1,4 +1,4 @@
-//! Out-of-band `TALK1.` pairing bundle encoding/decoding and compact terminal QR rendering.
+//! Out-of-band `ECHO1.` pairing bundle encoding/decoding and compact terminal QR rendering.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use iroh::{EndpointAddr, EndpointId};
@@ -6,13 +6,13 @@ use qrcode::{Color, EcLevel, QrCode};
 use std::fmt;
 use std::net::SocketAddr;
 
-/// Human-readable URI prefix for `p2ptalk` v1 pairing bundles.
-pub const PAIRING_PREFIX: &str = "TALK1.";
+/// Human-readable URI prefix for `p2pecho` v1 pairing bundles.
+pub const PAIRING_PREFIX: &str = "ECHO1.";
 
 /// Supported pairing bundle schema version.
 pub const PAIRING_VERSION: u8 = 1;
 
-/// Errors produced when encoding, decoding, or rendering `TALK1.` pairing bundles.
+/// Errors produced when encoding, decoding, or rendering `ECHO1.` pairing bundles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingError {
     InvalidPrefix,
@@ -52,7 +52,7 @@ impl fmt::Display for PairingError {
 
 impl std::error::Error for PairingError {}
 
-/// Out-of-band pairing payload exchanged via `TALK1.<payload>` string or terminal QR code.
+/// Out-of-band pairing payload exchanged via `ECHO1.<payload>` string or terminal QR code.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingBundle {
     pub v: u8,
@@ -95,7 +95,7 @@ impl PairingBundle {
         }
     }
 
-    /// Encodes this bundle into a compact `TALK1.<url-safe-base64>` string.
+    /// Encodes this bundle into a compact `ECHO1.<url-safe-base64>` string.
     pub fn encode(&self) -> Result<String, PairingError> {
         if self.v != PAIRING_VERSION {
             return Err(PairingError::UnsupportedVersion(self.v));
@@ -151,7 +151,7 @@ impl PairingBundle {
         Ok(format!("{}{}", PAIRING_PREFIX, payload))
     }
 
-    /// Decodes and validates a `TALK1.<url-safe-base64>` pairing string.
+    /// Decodes and validates a `ECHO1.<url-safe-base64>` pairing string.
     pub fn decode(encoded: &str) -> Result<Self, PairingError> {
         let trimmed = encoded.trim();
         let payload_b64 = trimmed

@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.incognitums.p2ptalk"
+    namespace = "com.incognitums.p2pecho"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.incognitums.p2ptalk"
+        applicationId = "com.incognitums.p2pecho"
         minSdk = 26
         targetSdk = 34
         versionCode = 1

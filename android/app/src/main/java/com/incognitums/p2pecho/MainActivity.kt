@@ -1,4 +1,4 @@
-package com.incognitums.p2ptalk
+package com.incognitums.p2pecho
 
 import android.Manifest
 import android.app.Activity
@@ -93,8 +93,8 @@ class MainActivity : AppCompatActivity() {
         private const val AUDIO_PROGRESS_INTERVAL_MS = 200L
         private const val MAX_IMAGE_PREVIEW_DIM_PX = 480
         private const val IMAGE_CACHE_BYTES = 8 * 1024 * 1024
-        private const val PREFS_NICKNAMES = "p2ptalk_contact_nicknames"
-        private const val MESSAGE_CHANNEL_ID = "p2ptalk_messages"
+        private const val PREFS_NICKNAMES = "p2pecho_contact_nicknames"
+        private const val MESSAGE_CHANNEL_ID = "p2pecho_messages"
         const val EXTRA_OPEN_CHAT_PEER_FP = "open_chat_peer_fp"
         const val EXTRA_OPEN_CHAT_PEER_NAME = "open_chat_peer_name"
         const val EXTRA_INCOMING_CALL = "incoming_call"
@@ -136,7 +136,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private data class DecodedTalk1Preview(
+    private data class DecodedEcho1Preview(
         val name: String,
         val fingerprintHex: String,
     )
@@ -219,7 +219,7 @@ class MainActivity : AppCompatActivity() {
 
     // Active Add-Friend Dialog references (so Camera / Gallery callbacks update it live)
     private var activeAddFriendDialog: AlertDialog? = null
-    private var activeDialogTalk1Input: EditText? = null
+    private var activeDialogEcho1Input: EditText? = null
     private var activeDialogAliasInput: EditText? = null
 
     // Tab 1: QR ของฉัน
@@ -229,7 +229,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var advancedContentContainer: LinearLayout
     private lateinit var meFingerprintText: TextView
     private lateinit var meEndpointText: TextView
-    private lateinit var meTalk1CodeText: TextView
+    private lateinit var meEcho1CodeText: TextView
     private lateinit var receivedStorageStatsText: TextView
     private lateinit var clearReceivedFilesBtn: Button
     private lateinit var renameInput: EditText
@@ -302,7 +302,7 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == Activity.RESULT_OK) {
             val qrText = result.data?.getStringExtra(ScanQrActivity.EXTRA_QR_TEXT)?.trim()
             if (!qrText.isNullOrEmpty()) {
-                handleIncomingTalk1CodeFromPicker(qrText)
+                handleIncomingEcho1CodeFromPicker(qrText)
             }
         }
     }
@@ -320,10 +320,10 @@ class MainActivity : AppCompatActivity() {
                         toast("ไม่พบ QR Code ในรูปภาพที่เลือก")
                     }
                     decoded.startsWith(ScanQrActivity.TALK1_PREFIX) -> {
-                        handleIncomingTalk1CodeFromPicker(decoded)
+                        handleIncomingEcho1CodeFromPicker(decoded)
                     }
                     else -> {
-                        toast("QR ในรูปไม่ใช่โค้ด TALK1. ของ p2ptalk")
+                        toast("QR ในรูปไม่ใช่โค้ด ECHO1. ของ p2pecho")
                     }
                 }
             }
@@ -784,7 +784,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val appTitle = TextView(this).apply {
-            text = "p2ptalk"
+            text = "p2pecho"
             textSize = 22f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -948,7 +948,7 @@ class MainActivity : AppCompatActivity() {
                                 setPadding(0, 0, 0, dp(6))
                             }
                             val emptySub = TextView(this).apply {
-                                text = "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด TALK1. ของเพื่อน"
+                                text = "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด ECHO1. ของเพื่อน"
                                 textSize = 13f
                                 setTextColor(COL_SUBTEXT)
                                 gravity = Gravity.CENTER
@@ -995,7 +995,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(6))
             }
             val emptySub = TextView(this).apply {
-                text = "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด TALK1. ของเพื่อน"
+                text = "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด ECHO1. ของเพื่อน"
                 textSize = 13f
                 setTextColor(COL_SUBTEXT)
                 gravity = Gravity.CENTER
@@ -1203,7 +1203,7 @@ class MainActivity : AppCompatActivity() {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(
                         ClipData.newPlainText(
-                            "p2ptalk fingerprint",
+                            "p2pecho fingerprint",
                             formatFingerprint(contact.peerFingerprint)
                         )
                     )
@@ -1288,20 +1288,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------------------
-    // Task I3: "+ เพิ่มเพื่อน" Dialog (Camera QR / Gallery QR / Paste TALK1.)
+    // Task I3: "+ เพิ่มเพื่อน" Dialog (Camera QR / Gallery QR / Paste ECHO1.)
     // -------------------------------------------------------------------------
-    private fun handleIncomingTalk1CodeFromPicker(qrText: String) {
+    private fun handleIncomingEcho1CodeFromPicker(qrText: String) {
         val dialog = activeAddFriendDialog
-        val input = activeDialogTalk1Input
+        val input = activeDialogEcho1Input
         if (dialog != null && dialog.isShowing && input != null) {
             input.setText(qrText)
             input.setSelection(qrText.length)
         } else {
-            showAddFriendDialog(prefillTalk1 = qrText)
+            showAddFriendDialog(prefillEcho1 = qrText)
         }
     }
 
-    private fun showAddFriendDialog(prefillTalk1: String? = null) {
+    private fun showAddFriendDialog(prefillEcho1: String? = null) {
         activeAddFriendDialog?.dismiss()
 
         val scroll = ScrollView(this)
@@ -1346,14 +1346,14 @@ class MainActivity : AppCompatActivity() {
         val galleryBtn = makeChannelOptionButton("🖼️ เลือกรูป QR จากเครื่อง") {
             pickGalleryQrLauncher.launch("image/*")
         }
-        val pasteBtn = makeChannelOptionButton("📋 วางโค้ด TALK1.") {
+        val pasteBtn = makeChannelOptionButton("📋 วางโค้ด ECHO1.") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
             if (!clipText.isNullOrEmpty()) {
-                activeDialogTalk1Input?.setText(clipText)
-                activeDialogTalk1Input?.setSelection(clipText.length)
+                activeDialogEcho1Input?.setText(clipText)
+                activeDialogEcho1Input?.setSelection(clipText.length)
             } else {
-                activeDialogTalk1Input?.requestFocus()
+                activeDialogEcho1Input?.requestFocus()
                 toast("คลิปบอร์ดว่าง — พิมพ์หรือวางโค้ดในช่องด้านล่างได้")
             }
         }
@@ -1364,7 +1364,7 @@ class MainActivity : AppCompatActivity() {
 
         // Decoded Peer Preview Banner
         val decodedPreviewTv = TextView(this).apply {
-            text = "เลือกช่องทางด้านบน หรือวางโค้ด TALK1. ด้านล่าง"
+            text = "เลือกช่องทางด้านบน หรือวางโค้ด ECHO1. ด้านล่าง"
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_SUBTEXT)
@@ -1380,7 +1380,7 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(decodedPreviewTv)
 
-        val talk1Input = makeEditText("โค้ด TALK1.<payload>").apply {
+        val echo1Input = makeEditText("โค้ด ECHO1.<payload>").apply {
             minLines = 2
             maxLines = 3
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -1389,7 +1389,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(10) }
         }
-        container.addView(talk1Input)
+        container.addView(echo1Input)
 
         val aliasInput = makeEditText("ชื่อเล่น (ไม่บังคับ)").apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1414,15 +1414,15 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(saveFriendBtn)
 
-        fun updateTalk1Preview(raw: String) {
+        fun updateEcho1Preview(raw: String) {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) {
-                decodedPreviewTv.text = "เลือกช่องทางด้านบน หรือวางโค้ด TALK1. ด้านล่าง"
+                decodedPreviewTv.text = "เลือกช่องทางด้านบน หรือวางโค้ด ECHO1. ด้านล่าง"
                 decodedPreviewTv.setTextColor(COL_SUBTEXT)
                 decodedPreviewTv.background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 10)
                 return
             }
-            val parsed = parseTalk1Preview(trimmed)
+            val parsed = parseEcho1Preview(trimmed)
             if (parsed != null) {
                 val fpShort = if (parsed.fingerprintHex.length >= 16) {
                     "${parsed.fingerprintHex.take(8)}…${parsed.fingerprintHex.takeLast(8)}"
@@ -1433,27 +1433,27 @@ class MainActivity : AppCompatActivity() {
                 decodedPreviewTv.setTextColor(COL_EMERALD)
                 decodedPreviewTv.background = cardDrawable(COL_EMERALD_BG, COL_EMERALD, 10)
             } else if (trimmed.startsWith(ScanQrActivity.TALK1_PREFIX)) {
-                decodedPreviewTv.text = "⚠️ รูปแบบโค้ด TALK1. ไม่สมบูรณ์"
+                decodedPreviewTv.text = "⚠️ รูปแบบโค้ด ECHO1. ไม่สมบูรณ์"
                 decodedPreviewTv.setTextColor(COL_AMBER)
                 decodedPreviewTv.background = cardDrawable(COL_SURFACE_ALT, COL_AMBER, 10)
             } else {
-                decodedPreviewTv.text = "⚠️ โค้ดต้องขึ้นต้นด้วย TALK1."
+                decodedPreviewTv.text = "⚠️ โค้ดต้องขึ้นต้นด้วย ECHO1."
                 decodedPreviewTv.setTextColor(COL_DANGER)
                 decodedPreviewTv.background = cardDrawable(COL_SURFACE_ALT, COL_DANGER, 10)
             }
         }
 
-        talk1Input.addTextChangedListener(object : TextWatcher {
+        echo1Input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                updateTalk1Preview(s?.toString().orEmpty())
+                updateEcho1Preview(s?.toString().orEmpty())
             }
         })
 
-        if (!prefillTalk1.isNullOrBlank()) {
-            talk1Input.setText(prefillTalk1)
-            updateTalk1Preview(prefillTalk1)
+        if (!prefillEcho1.isNullOrBlank()) {
+            echo1Input.setText(prefillEcho1)
+            updateEcho1Preview(prefillEcho1)
         }
 
         scroll.addView(container)
@@ -1463,10 +1463,10 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         saveFriendBtn.setOnClickListener {
-            val code = talk1Input.text.toString().trim()
+            val code = echo1Input.text.toString().trim()
             val alias = aliasInput.text.toString().trim().ifEmpty { null }
             if (code.isEmpty()) {
-                toast("กรุณาสแกน QR หรือวางโค้ด TALK1. ก่อน")
+                toast("กรุณาสแกน QR หรือวางโค้ด ECHO1. ก่อน")
                 return@setOnClickListener
             }
             val handle = TalkEngineManager.engineHandle
@@ -1502,13 +1502,13 @@ class MainActivity : AppCompatActivity() {
         dialog.setOnDismissListener {
             if (activeAddFriendDialog === dialog) {
                 activeAddFriendDialog = null
-                activeDialogTalk1Input = null
+                activeDialogEcho1Input = null
                 activeDialogAliasInput = null
             }
         }
 
         activeAddFriendDialog = dialog
-        activeDialogTalk1Input = talk1Input
+        activeDialogEcho1Input = echo1Input
         activeDialogAliasInput = aliasInput
 
         dialog.show()
@@ -1534,7 +1534,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
 
-    private fun parseTalk1Preview(encoded: String): DecodedTalk1Preview? {
+    private fun parseEcho1Preview(encoded: String): DecodedEcho1Preview? {
         val trimmed = encoded.trim()
         if (!trimmed.startsWith(ScanQrActivity.TALK1_PREFIX)) return null
         val payloadB64 = trimmed.removePrefix(ScanQrActivity.TALK1_PREFIX)
@@ -1574,7 +1574,7 @@ class MainActivity : AppCompatActivity() {
             pos += 2
             if (pos + nameLen != raw.size) return null
             val name = String(raw, pos, nameLen, Charsets.UTF_8)
-            DecodedTalk1Preview(name = name, fingerprintHex = fpHex)
+            DecodedEcho1Preview(name = name, fingerprintHex = fpHex)
         } catch (_: Exception) {
             null
         }
@@ -1625,7 +1625,7 @@ class MainActivity : AppCompatActivity() {
         }
         meQrImageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "QR Code ของฉัน (TALK1.)"
+            contentDescription = "QR Code ของฉัน (ECHO1.)"
         }
         qrFrame.addView(meQrImageView)
         mainQrCard.addView(qrFrame)
@@ -1653,10 +1653,10 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { rightMargin = dp(8) }
             setOnClickListener {
-                val code = currentIdentity?.talk1 ?: return@setOnClickListener
+                val code = currentIdentity?.echo1 ?: return@setOnClickListener
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("p2ptalk pairing code", code))
-                toast("คัดลอกโค้ด TALK1. แล้ว")
+                cm.setPrimaryClip(ClipData.newPlainText("p2pecho pairing code", code))
+                toast("คัดลอกโค้ด ECHO1. แล้ว")
             }
         }
         val shareBtn = makeActionButton("📤 แชร์", COL_SURFACE_ALT, COL_TEXT).apply {
@@ -1664,13 +1664,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
-                val code = currentIdentity?.talk1 ?: return@setOnClickListener
+                val code = currentIdentity?.echo1 ?: return@setOnClickListener
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "p2ptalk PQ-Hybrid Pairing Code")
+                    putExtra(Intent.EXTRA_SUBJECT, "p2pecho PQ-Hybrid Pairing Code")
                     putExtra(Intent.EXTRA_TEXT, code)
                 }
-                startActivity(Intent.createChooser(sendIntent, "แชร์โค้ด TALK1."))
+                startActivity(Intent.createChooser(sendIntent, "แชร์โค้ด ECHO1."))
             }
         }
         btnRow.addView(copyBtn)
@@ -1730,9 +1730,9 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(meEndpointText)
 
-        advancedContentContainer.addView(makeFieldLabel("โค้ด TALK1. ตัวเต็ม"))
-        meTalk1CodeText = TextView(this).apply {
-            text = "TALK1.--"
+        advancedContentContainer.addView(makeFieldLabel("โค้ด ECHO1. ตัวเต็ม"))
+        meEcho1CodeText = TextView(this).apply {
+            text = "ECHO1.--"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(COL_TEXT)
@@ -1747,7 +1747,7 @@ class MainActivity : AppCompatActivity() {
                 bottomMargin = dp(12)
             }
         }
-        advancedContentContainer.addView(meTalk1CodeText)
+        advancedContentContainer.addView(meEcho1CodeText)
 
         advancedContentContainer.addView(makeFieldLabel("เปลี่ยนชื่อแสดงผล / สร้างกุญแจใหม่"))
         val renameRow = LinearLayout(this).apply {
@@ -1905,8 +1905,8 @@ class MainActivity : AppCompatActivity() {
         meNameText.text = id.displayName
         meFingerprintText.text = formatFingerprint(id.fingerprint)
         meEndpointText.text = id.endpointId
-        meTalk1CodeText.text = id.talk1
-        val qrBitmap = renderQrBitmap(id.talk1, 768)
+        meEcho1CodeText.text = id.echo1
+        val qrBitmap = renderQrBitmap(id.echo1, 768)
         if (qrBitmap != null) {
             meQrImageView.setImageBitmap(qrBitmap)
         }
@@ -3253,7 +3253,7 @@ class MainActivity : AppCompatActivity() {
             val nm = getSystemService(NotificationManager::class.java) ?: return
             val channel = NotificationChannel(
                 MESSAGE_CHANNEL_ID,
-                "p2ptalk Direct Messages & Files",
+                "p2pecho Direct Messages & Files",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่"
@@ -5016,7 +5016,7 @@ class MainActivity : AppCompatActivity() {
     // L4: Received Files Storage Usage & Safe Cleanup
     // -------------------------------------------------------------------------
     private fun getReceivedFilesDir(): File =
-        File(File(filesDir, "p2ptalk-state"), "received_files")
+        File(File(filesDir, "p2pecho-state"), "received_files")
 
     private fun computeReceivedFilesStats(): Pair<Int, Long> {
         val dir = getReceivedFilesDir()
@@ -5081,7 +5081,7 @@ class MainActivity : AppCompatActivity() {
             clearReceivedFilesBtn.isEnabled = false
         }
         mediaExecutor.execute {
-            val stateRoot = File(filesDir, "p2ptalk-state").canonicalFile
+            val stateRoot = File(filesDir, "p2pecho-state").canonicalFile
             val receivedDir = File(stateRoot, "received_files").canonicalFile
             var deletedFiles = 0
             if (receivedDir.parentFile == stateRoot && receivedDir.exists() && receivedDir.isDirectory) {

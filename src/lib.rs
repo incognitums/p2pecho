@@ -1,4 +1,4 @@
-//! `p2ptalk` — Post-Quantum Hybrid 1:1 Private Voice Call & Chat Core.
+//! `p2pecho` — Post-Quantum Hybrid 1:1 Private Voice Call & Chat Core.
 //!
 //! Implements:
 //! - [`pq_crypto`]: `Ed25519 + ML-DSA-65` (FIPS 204) hybrid identity signatures,
@@ -8,7 +8,7 @@
 //! - [`wire`]: Length-prefixed binary framing (`[len: uint32 BE][type: uint8][payload]`)
 //!   for reliable control streams.
 //! - [`transport`]: Native `iroh` QUIC endpoint and connection wrapper supporting ALPN
-//!   `p2ptalk/1`, bidirectional control streams, and RFC 9221 unreliable voice datagrams.
+//!   `p2pecho/1`, bidirectional control streams, and RFC 9221 unreliable voice datagrams.
 
 #[cfg(feature = "android-jni")]
 pub mod android_jni;
@@ -50,7 +50,7 @@ pub use storage::{
 };
 pub use transport::{
     QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
-    P2PTALK_ALPN,
+    P2PECHO_ALPN,
 };
 pub use wire::{
     read_frame, write_frame, DirectAckPayload, DirectTextPayload, FileEndPayload,
