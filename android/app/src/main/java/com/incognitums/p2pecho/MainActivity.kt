@@ -34,6 +34,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -688,6 +689,8 @@ class MainActivity : AppCompatActivity() {
                         if (pendingAutoAcceptIncoming && !TalkEngineManager.inCall) {
                             pendingAutoAcceptIncoming = false
                             acceptIncomingCall()
+                        } else if (!TalkEngineManager.inCall && TalkEngineManager.pendingIncomingCaller.isNullOrBlank()) {
+                            maybePromptBatteryOptimizationOnce()
                         }
                     }
                 },
@@ -3010,7 +3013,56 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun maybePromptBatteryOptimizationOnce() {
+        if (isIgnoringBatteryOptimizations()) return
+        val prefs = getSharedPreferences("p2pecho_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("battery_opt_prompted_v1", false)) return
+        prefs.edit().putBoolean("battery_opt_prompted_v1", true).apply()
+
+        AlertDialog.Builder(this)
+            .setTitle("อนุญาตทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)")
+            .setMessage(
+                "เพื่อให้ p2pecho รับสายโทรเข้าและข้อความได้ทันทีแม้พับแอปหรือล็อกหน้าจอ กรุณาอนุญาตให้แอปทำงานพื้นหลังโดยไม่จำกัดแบตเตอรี่"
+            )
+            .setPositiveButton("อนุญาตทันที") { _, _ ->
+                openBatteryOptimizationSettings()
+            }
+            .setNegativeButton("ไว้ทีหลัง", null)
+            .show()
+    }
+
     private fun openBatteryOptimizationSettings() {
+        if (isIgnoringBatteryOptimizations()) {
+            toast("✅ ตั้งค่าไม่จำกัดแบตเตอรี่ไว้แล้ว (เปิดหน้าข้อมูลแอปเพื่อตรวจ Autostart)")
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null),
+                    )
+                )
+            } catch (_: Exception) {
+            }
+            return
+        }
+        try {
+            val directPrompt = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(directPrompt)
+            return
+        } catch (_: Exception) {
+        }
         try {
             val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             startActivity(intent)
