@@ -28,6 +28,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -55,7 +56,12 @@ class CallForegroundService : Service() {
 
         private const val POLL_INTERVAL_MS = 200L
 
+        private const val PREFS_NAME = "p2pecho_prefs"
+        private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot_v1"
+        private const val KEY_STANDBY_DESIRED = "standby_desired_v1"
+
         const val ACTION_START_STANDBY = "com.incognitums.p2pecho.ACTION_START_STANDBY"
+        const val ACTION_BOOT_START_STANDBY = "com.incognitums.p2pecho.ACTION_BOOT_START_STANDBY"
         const val ACTION_STOP_STANDBY = "com.incognitums.p2pecho.ACTION_STOP_STANDBY"
         const val ACTION_START_CALL = "com.incognitums.p2pecho.ACTION_START_CALL"
         const val ACTION_UPDATE_CALL = "com.incognitums.p2pecho.ACTION_UPDATE_CALL"
@@ -79,6 +85,35 @@ class CallForegroundService : Service() {
         private var sharedVibrator: Vibrator? = null
         private var sharedFallbackTone: ToneGenerator? = null
 
+        fun isAutoStartEnabled(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_START_ON_BOOT, true)
+
+        fun setAutoStartEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AUTO_START_ON_BOOT, enabled)
+                .apply()
+        }
+
+        fun isStandbyDesired(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_STANDBY_DESIRED, true)
+
+        fun setStandbyDesired(context: Context, desired: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_STANDBY_DESIRED, desired)
+                .apply()
+        }
+
+        fun hasExistingIdentity(context: Context): Boolean =
+            File(context.applicationContext.filesDir, "p2pecho-state/identity.enc").isFile
+
         fun startStandby(context: Context) {
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, CallForegroundService::class.java).apply {
@@ -87,6 +122,35 @@ class CallForegroundService : Service() {
             try {
                 ContextCompat.startForegroundService(appCtx, intent)
             } catch (_: Exception) {
+            }
+        }
+
+        fun startStandbyFromBoot(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            DebugLogStore.init(appCtx)
+            val hasId = hasExistingIdentity(appCtx)
+            val autoStart = isAutoStartEnabled(appCtx)
+            val standbyDesired = isStandbyDesired(appCtx)
+            if (!hasId || !autoStart || !standbyDesired) {
+                DebugLogStore.log(
+                    "BOOT",
+                    "Skipped auto-start (hasIdentity=$hasId, autoStart=$autoStart, standbyDesired=$standbyDesired)",
+                )
+                return false
+            }
+            val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+                action = ACTION_BOOT_START_STANDBY
+            }
+            return try {
+                ContextCompat.startForegroundService(appCtx, intent)
+                DebugLogStore.log("BOOT", "Dispatched ACTION_BOOT_START_STANDBY")
+                true
+            } catch (e: Exception) {
+                DebugLogStore.log(
+                    "BOOT",
+                    "Failed to start foreground service on boot: ${e.javaClass.simpleName}: ${e.message}",
+                )
+                false
             }
         }
 
@@ -610,10 +674,13 @@ class CallForegroundService : Service() {
                 return enterActiveCallMode(peerName, subtitle)
             }
 
-            ACTION_START_STANDBY -> {
+            ACTION_START_STANDBY, ACTION_BOOT_START_STANDBY -> {
                 if (TalkEngineManager.inCall) {
                     val peerName = TalkEngineManager.activePeerName ?: "Peer"
                     return enterActiveCallMode(peerName, "🔒 X25519+ML-KEM-768 · Active Call")
+                }
+                if (TalkEngineManager.engineHandle == 0L || !TalkEngineManager.isListening) {
+                    ensureEngineListeningOnRestart()
                 }
                 return enterStandbyMode()
             }
@@ -695,6 +762,7 @@ class CallForegroundService : Service() {
 
     private fun ensureEngineListeningOnRestart() {
         pollScheduler?.execute {
+            if (!hasExistingIdentity(applicationContext)) return@execute
             val initRes = TalkEngineManager.ensureInitialized(applicationContext)
             if (initRes.isSuccess) {
                 val handle = TalkEngineManager.engineHandle
@@ -704,6 +772,7 @@ class CallForegroundService : Service() {
                     )
                     if (listenRes is NativeTalkBridge.JniResult.Ok) {
                         TalkEngineManager.isListening = true
+                        DebugLogStore.log("BOOT", "Standby listener active after restart")
                     }
                 }
             }

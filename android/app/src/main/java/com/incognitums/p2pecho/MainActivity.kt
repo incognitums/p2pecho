@@ -130,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         private const val COL_AMBER = 0xFFF59E0B.toInt()
         private const val COL_TEXT = 0xFFF1F5F9.toInt()
         private const val COL_SUBTEXT = 0xFF94A3B8.toInt()
+        private const val COL_MUTED = COL_SUBTEXT
 
         private val AVATAR_COLORS = intArrayOf(
             0xFF0284C7.toInt(),
@@ -761,6 +762,7 @@ class MainActivity : AppCompatActivity() {
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         TalkEngineManager.isListening = nextEnable
+                        CallForegroundService.setStandbyDesired(applicationContext, nextEnable)
                         DebugLogStore.log("LISTEN", if (nextEnable) "started" else "stopped")
                         if (nextEnable) {
                             CallForegroundService.startStandby(applicationContext)
@@ -1976,6 +1978,32 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { openBatteryOptimizationSettings() }
         }
         advancedContentContainer.addView(batteryOptBtn)
+
+        val initialAutoStart = CallForegroundService.isAutoStartEnabled(applicationContext)
+        val autoStartToggleBtn = makeActionButton(
+            if (initialAutoStart) "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: เปิด" else "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: ปิด",
+            COL_SURFACE_ALT,
+            if (initialAutoStart) COL_EMERALD else COL_MUTED,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener {
+                val next = !CallForegroundService.isAutoStartEnabled(applicationContext)
+                CallForegroundService.setAutoStartEnabled(applicationContext, next)
+                text = if (next) "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: เปิด" else "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: ปิด"
+                setTextColor(if (next) COL_EMERALD else COL_MUTED)
+                DebugLogStore.log("BOOT", "autoStart=$next")
+                toast(
+                    if (next) "เปิดรับสายอัตโนมัติหลังรีบูตแล้ว"
+                    else "ปิดรับสายอัตโนมัติหลังรีบูตแล้ว",
+                )
+            }
+        }
+        advancedContentContainer.addView(autoStartToggleBtn)
 
         // L4: Storage usage & cleanup for received_files
         advancedContentContainer.addView(
