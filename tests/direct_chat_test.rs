@@ -6,7 +6,7 @@
 
 use p2pecho::{
     append_record, clear_peer_history, load_history, prune_expired_messages, sanitize_filename,
-    ChatRecord, EngineEvent, TalkEngine,
+    ChatRecord, DirectTextPayload, EngineEvent, TalkEngine,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -355,6 +355,8 @@ fn test_clear_peer_history_removes_jsonl_and_safe_received_files_only() {
             sha256: None,
             ts: 1_700_000_100,
             status: "received".to_string(),
+            reply_to_id: None,
+            reply_to_preview: None,
         },
     )
     .expect("append a-1");
@@ -374,6 +376,8 @@ fn test_clear_peer_history_removes_jsonl_and_safe_received_files_only() {
             sha256: None,
             ts: 1_700_000_101,
             status: "sent".to_string(),
+            reply_to_id: None,
+            reply_to_preview: None,
         },
     )
     .expect("append a-2");
@@ -393,6 +397,8 @@ fn test_clear_peer_history_removes_jsonl_and_safe_received_files_only() {
             sha256: None,
             ts: 1_700_000_102,
             status: "received".to_string(),
+            reply_to_id: None,
+            reply_to_preview: None,
         },
     )
     .expect("append b-1");
@@ -455,6 +461,8 @@ fn test_prune_expired_messages_keeps_fresh_and_removes_expired() {
             sha256: None,
             ts: now_secs - 7200,
             status: "received".to_string(),
+            reply_to_id: None,
+            reply_to_preview: None,
         },
     )
     .expect("append old-1");
@@ -474,6 +482,8 @@ fn test_prune_expired_messages_keeps_fresh_and_removes_expired() {
             sha256: None,
             ts: now_secs - 600,
             status: "received".to_string(),
+            reply_to_id: None,
+            reply_to_preview: None,
         },
     )
     .expect("append fresh-1");
@@ -496,5 +506,117 @@ fn test_prune_expired_messages_keeps_fresh_and_removes_expired() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "fresh-1");
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_direct_text_reply_quote_online_offline_outbox_and_v030_compat() {
+    // 1. Backward compatibility with v0.3.0 wire payload (no replyToId / replyToPreview)
+    let legacy_wire = r#"{"id":"legacy-030","text":"สวัสดี v0.3.0","ts":1700000500}"#;
+    let parsed_legacy: DirectTextPayload =
+        serde_json::from_str(legacy_wire).expect("parse v0.3.0 DirectTextPayload");
+    assert_eq!(parsed_legacy.id, "legacy-030");
+    assert_eq!(parsed_legacy.reply_to_id, None);
+    assert_eq!(parsed_legacy.reply_to_preview, None);
+    let reserialized = serde_json::to_string(&parsed_legacy).expect("serialize legacy payload");
+    assert!(!reserialized.contains("replyToId"));
+    assert!(!reserialized.contains("replyToPreview"));
+
+    // 2. End-to-end online + offline outbox reply/quote with >120 Thai UTF-8 chars clamping
+    let base = temp_test_dir("reply_quote");
+    let (alice, alice_fp, bob, bob_fp) = setup_paired_peers(&base);
+
+    let long_thai_quote = "ก".repeat(150);
+    let expected_clamped_quote = "ก".repeat(120);
+
+    // Offline reply queued in Alice's outbox while Bob is offline
+    let queued_rec: ChatRecord = serde_json::from_str(
+        &alice
+            .send_direct_text_with_reply(
+                "บ็อบ",
+                "ตอบกลับตอนออฟไลน์ 💬",
+                Some("orig-msg-001"),
+                Some(&long_thai_quote),
+            )
+            .expect("queue offline reply"),
+    )
+    .expect("parse queued reply ChatRecord");
+    assert_eq!(queued_rec.status, "pending");
+    assert_eq!(queued_rec.reply_to_id.as_deref(), Some("orig-msg-001"));
+    assert_eq!(
+        queued_rec.reply_to_preview.as_deref(),
+        Some(expected_clamped_quote.as_str())
+    );
+
+    // Bob comes online and Alice flushes outbox
+    bob.start_listen().expect("Bob start_listen");
+    let flushed = alice.flush_outbox("บ็อบ").expect("flush offline reply");
+    assert_eq!(flushed, 1);
+
+    let ev1 = poll_until_event(&bob, Duration::from_secs(15), |e| {
+        matches!(e, EngineEvent::DirectMessage { .. })
+    });
+    match ev1 {
+        EngineEvent::DirectMessage {
+            id,
+            peer_fingerprint,
+            text,
+            reply_to_id,
+            reply_to_preview,
+            ..
+        } => {
+            assert_eq!(id, queued_rec.id);
+            assert_eq!(peer_fingerprint, alice_fp);
+            assert_eq!(text, "ตอบกลับตอนออฟไลน์ 💬");
+            assert_eq!(reply_to_id.as_deref(), Some("orig-msg-001"));
+            assert_eq!(
+                reply_to_preview.as_deref(),
+                Some(expected_clamped_quote.as_str())
+            );
+        }
+        other => panic!("expected DirectMessage with reply metadata, got {:?}", other),
+    }
+
+    // Online direct reply from Bob back to Alice
+    alice.start_listen().expect("Alice start_listen");
+    let online_reply: ChatRecord = serde_json::from_str(
+        &bob.send_direct_text_with_reply(
+            "อลิซ",
+            "รับทราบครับ ✅",
+            Some(&queued_rec.id),
+            Some("ตอบกลับตอนออฟไลน์ 💬"),
+        )
+        .expect("Bob send online reply"),
+    )
+    .expect("parse online reply");
+    assert_eq!(online_reply.status, "sent");
+    assert_eq!(
+        online_reply.reply_to_id.as_deref(),
+        Some(queued_rec.id.as_str())
+    );
+
+    let ev2 = poll_until_event(&alice, Duration::from_secs(15), |e| {
+        matches!(e, EngineEvent::DirectMessage { .. })
+    });
+    match ev2 {
+        EngineEvent::DirectMessage {
+            peer_fingerprint,
+            text,
+            reply_to_id,
+            reply_to_preview,
+            ..
+        } => {
+            assert_eq!(peer_fingerprint, bob_fp);
+            assert_eq!(text, "รับทราบครับ ✅");
+            assert_eq!(reply_to_id.as_deref(), Some(queued_rec.id.as_str()));
+            assert_eq!(reply_to_preview.as_deref(), Some("ตอบกลับตอนออฟไลน์ 💬"));
+        }
+        other => panic!("expected DirectMessage reply on Alice, got {:?}", other),
+    }
+
+    bob.stop_listen();
+    alice.stop_listen();
+    drop(alice);
+    drop(bob);
     let _ = fs::remove_dir_all(&base);
 }

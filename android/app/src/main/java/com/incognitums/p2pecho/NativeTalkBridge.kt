@@ -145,6 +145,29 @@ object NativeTalkBridge {
     @JvmStatic
     external fun nativeGetCustomRelayUrl(handle: Long): String
 
+    @JvmStatic
+    external fun nativeSendDirectTextReply(
+        handle: Long,
+        contactName: String,
+        text: String,
+        replyToId: String?,
+        replyToPreview: String?,
+    ): String
+
+    @JvmStatic
+    external fun nativeDeleteChatMessage(
+        handle: Long,
+        peerFingerprint: String,
+        messageId: String,
+    ): String
+
+    @JvmStatic
+    external fun nativeRenameContact(
+        handle: Long,
+        peerFpOrName: String,
+        newAlias: String?,
+    ): String
+
     sealed class JniResult<out T> {
         data class Ok<T>(val data: T) : JniResult<T>()
         data class Err(val error: String) : JniResult<Nothing>()
@@ -230,6 +253,8 @@ data class ChatRecordItem(
     val sha256: String?,
     val ts: Long,
     val status: String,
+    val replyToId: String? = null,
+    val replyToPreview: String? = null,
 ) {
     val isMine: Boolean
         get() = direction == "out"
@@ -250,6 +275,8 @@ data class ChatRecordItem(
             sha256 = if (obj.isNull("sha256")) null else obj.optString("sha256", ""),
             ts = obj.optLong("ts", 0L),
             status = obj.optString("status", "sent"),
+            replyToId = if (obj.isNull("replyToId")) null else obj.optString("replyToId", "").takeIf { it.isNotBlank() },
+            replyToPreview = if (obj.isNull("replyToPreview")) null else obj.optString("replyToPreview", "").takeIf { it.isNotBlank() },
         )
     }
 }
@@ -564,6 +591,14 @@ object TalkEngineManager {
 
             for (i in 0 until events.length()) {
                 val ev = events.optJSONObject(i) ?: continue
+                val evType = ev.optString("type", "")
+                if (evType == "IncomingCall" || evType == "CallWaiting") {
+                    val fp = ev.optString("fingerprint", "")
+                    if (PeerPrefs.isPeerBlocked(appCtx, fp)) {
+                        silentlyRejectBlockedCall(fp)
+                        continue
+                    }
+                }
                 logEngineEventMetadata(ev)
                 if (foregroundUnlocked && activeListener != null) {
                     mainHandler.post {
@@ -615,21 +650,52 @@ object TalkEngineManager {
         return prev
     }
 
+    private val silentRejectExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "p2pecho-block-reject").apply { isDaemon = true }
+    }
+
+    private fun silentlyRejectBlockedCall(fingerprint: String) {
+        val handle = engineHandle
+        if (handle == 0L) return
+        markLocalRejectInitiated()
+        DebugLogStore.log("BLK", "Silently rejected call from blocked peer (${fingerprint.take(8)})")
+        try {
+            silentRejectExecutor.execute {
+                val h = engineHandle
+                if (h != 0L) {
+                    try {
+                        NativeTalkBridge.nativeRejectIncoming(h, "blocked")
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun handleBackgroundOrLockedEvent(appCtx: Context, ev: JSONObject) {
         when (ev.optString("type", "")) {
             "IncomingCall" -> {
-                localRejectInProgress = false
                 val rawCaller = ev.optString("callerName", "Unknown")
                 val fp = ev.optString("fingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, fp)) {
+                    silentlyRejectBlockedCall(fp)
+                    return
+                }
+                localRejectInProgress = false
                 val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp)
                 pendingIncomingCaller = displayName
                 pendingIncomingFingerprint = fp
                 CallForegroundService.handleBackgroundIncomingCall(appCtx, displayName, fp)
             }
             "CallWaiting" -> {
-                localRejectInProgress = false
                 val rawCaller = ev.optString("callerName", "Unknown")
                 val fp = ev.optString("fingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, fp)) {
+                    silentlyRejectBlockedCall(fp)
+                    return
+                }
+                localRejectInProgress = false
                 val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp)
                 pendingCallWaitingCaller = displayName
                 pendingCallWaitingFingerprint = fp
@@ -662,10 +728,16 @@ object TalkEngineManager {
             }
             "DirectMessage" -> {
                 val peerFp = ev.optString("peerFingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, peerFp)) {
+                    return
+                }
                 val rawName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val text = ev.optString("text", "")
                 val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp)
                 incrementUnread(peerFp)
+                if (PeerPrefs.isPeerMuted(appCtx, peerFp)) {
+                    return
+                }
                 val preview = text.ifBlank { AppLang.tr("ข้อความใหม่", "New message") }
                 CallForegroundService.handleBackgroundDirectMessage(
                     appCtx,
@@ -676,11 +748,17 @@ object TalkEngineManager {
             }
             "DirectFileReceived" -> {
                 val peerFp = ev.optString("peerFingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, peerFp)) {
+                    return
+                }
                 val rawName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val fileName = ev.optString("fileName", "file.bin")
                 val fileSize = ev.optLong("fileSize", 0L)
                 val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp)
                 incrementUnread(peerFp)
+                if (PeerPrefs.isPeerMuted(appCtx, peerFp)) {
+                    return
+                }
                 val sizeLabel = formatFileSizeCompact(fileSize)
                 val preview = AppLang.tr(
                     "📎 ส่งไฟล์: $fileName ($sizeLabel)",
@@ -1021,6 +1099,68 @@ object TalkEngineManager {
                 }
                 NativeTalkBridge.JniResult.Ok(url)
             }
+            is NativeTalkBridge.JniResult.Err -> parsed
+        }
+    }
+
+    fun sendDirectTextReply(
+        contactName: String,
+        text: String,
+        replyToId: String?,
+        replyToPreview: String?,
+    ): NativeTalkBridge.JniResult<ChatRecordItem> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return when (
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeSendDirectTextReply(
+                    handle,
+                    contactName,
+                    text,
+                    replyToId,
+                    replyToPreview,
+                )
+            )
+        ) {
+            is NativeTalkBridge.JniResult.Ok ->
+                NativeTalkBridge.JniResult.Ok(ChatRecordItem.fromJson(parsed.data))
+            is NativeTalkBridge.JniResult.Err -> parsed
+        }
+    }
+
+    fun deleteChatMessage(
+        peerFingerprint: String,
+        messageId: String,
+    ): NativeTalkBridge.JniResult<Boolean> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return try {
+            val root = JSONObject(
+                NativeTalkBridge.nativeDeleteChatMessage(handle, peerFingerprint, messageId)
+            )
+            if (root.optBoolean("ok", false)) {
+                NativeTalkBridge.JniResult.Ok(root.optBoolean("data", false))
+            } else {
+                NativeTalkBridge.JniResult.Err(root.optString("error", "Delete failed"))
+            }
+        } catch (e: Exception) {
+            NativeTalkBridge.JniResult.Err("Malformed delete response: ${e.message}")
+        }
+    }
+
+    fun renameContact(
+        peerFpOrName: String,
+        newAlias: String?,
+    ): NativeTalkBridge.JniResult<ContactSummary> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return when (
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeRenameContact(handle, peerFpOrName, newAlias)
+            )
+        ) {
+            is NativeTalkBridge.JniResult.Ok ->
+                NativeTalkBridge.JniResult.Ok(ContactSummary.fromJson(parsed.data))
             is NativeTalkBridge.JniResult.Err -> parsed
         }
     }

@@ -573,9 +573,10 @@ class CallForegroundService : Service() {
         fun handleBackgroundCallWaiting(
             context: Context,
             callerName: String,
-            @Suppress("UNUSED_PARAMETER") fingerprint: String,
+            fingerprint: String,
         ) {
             val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, fingerprint)) return
             try {
                 val tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 75)
                 tg.startTone(ToneGenerator.TONE_SUP_CALL_WAITING, 350)
@@ -621,6 +622,7 @@ class CallForegroundService : Service() {
             fingerprint: String,
         ) {
             val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, fingerprint)) return
             ensureNotificationChannels(appCtx)
             startIncomingAlert(appCtx)
 
@@ -712,6 +714,11 @@ class CallForegroundService : Service() {
             bodyText: String,
         ) {
             val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, peerFingerprint) ||
+                PeerPrefs.isPeerMuted(appCtx, peerFingerprint)
+            ) {
+                return
+            }
             ensureNotificationChannels(appCtx)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

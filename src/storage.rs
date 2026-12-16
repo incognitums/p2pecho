@@ -693,6 +693,50 @@ impl ContactStore {
         self.save_all(records)
     }
 
+    /// Updates the local `alias` (nickname) of an existing contact matched by `peer_fingerprint`
+    /// (case-insensitive), `name`, or `alias`, persisting atomically while preserving encryption.
+    pub fn update_alias(
+        &self,
+        peer_fp_or_name: &str,
+        new_alias: Option<String>,
+    ) -> Result<Option<ContactRecord>, StorageError> {
+        let q = peer_fp_or_name.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let clean_alias = new_alias
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut records = self.list()?;
+        let found_idx = records
+            .iter()
+            .position(|r| r.peer_fingerprint.eq_ignore_ascii_case(q))
+            .or_else(|| {
+                records
+                    .iter()
+                    .position(|r| r.name == q || r.alias.as_deref() == Some(q))
+            })
+            .or_else(|| {
+                records.iter().position(|r| {
+                    r.name.eq_ignore_ascii_case(q)
+                        || r.alias
+                            .as_deref()
+                            .map(|a| a.eq_ignore_ascii_case(q))
+                            .unwrap_or(false)
+                })
+            });
+
+        let Some(idx) = found_idx else {
+            return Ok(None);
+        };
+
+        records[idx].alias = clean_alias;
+        let updated = records[idx].clone();
+        self.save_all(&records)?;
+        Ok(Some(updated))
+    }
+
     fn save_all(&self, records: &[ContactRecord]) -> Result<(), StorageError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {

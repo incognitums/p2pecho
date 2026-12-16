@@ -217,11 +217,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var directChatPeerTitleText: TextView
     private lateinit var directChatSubBadgeText: TextView
     private lateinit var directChatFlushBtn: Button
+    private lateinit var directChatSearchToggleBtn: Button
     private lateinit var callFromChatBtn: Button
     private lateinit var directChatMoreBtn: Button
+    private lateinit var chatSearchBar: LinearLayout
+    private lateinit var chatSearchInput: EditText
+    private lateinit var chatSearchCountText: TextView
+    private lateinit var directChatBlockedBanner: LinearLayout
     private lateinit var directChatActiveCallBanner: TextView
     private lateinit var directChatScrollView: ScrollView
     private lateinit var directChatMessagesContainer: LinearLayout
+    private lateinit var replyPreviewBar: LinearLayout
+    private lateinit var replyPreviewText: TextView
     private lateinit var directChatEmojiGrid: LinearLayout
     private lateinit var directChatAttachTray: LinearLayout
     private lateinit var directChatNormalInputRow: LinearLayout
@@ -238,6 +245,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var directChatRecordCancelBtn: Button
     private var activeDirectChatContact: ContactSummary? = null
     private var directChatRecords: MutableList<ChatRecordItem> = mutableListOf()
+    private var pendingReplyTarget: Pair<String, String>? = null
+    private var chatSearchQuery: String = ""
+    private var isChatSearchOpen: Boolean = false
     private var isEmojiPickerOpen: Boolean = false
     private var isAttachTrayOpen: Boolean = false
     private var isComposerToolsExpanded: Boolean = true
@@ -266,6 +276,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var checkUpdateBtn: Button
     private lateinit var renameInput: EditText
     private lateinit var bootStatusText: TextView
+    private lateinit var quickLockBadge: TextView
     private lateinit var langSwitchBadge: TextView
     private lateinit var languageSettingBtn: Button
     private lateinit var appLockSettingBtn: Button
@@ -849,6 +860,7 @@ class MainActivity : AppCompatActivity() {
             startCallTimerIfNeeded()
         }
         syncDirectChatCallStateUi()
+        updateQuickLockBadgeVisibility()
         syncAppLockOverlayVisibility(autoPromptBiometric = true)
         refreshMissedCallsBanner()
         renderContactListFromCache()
@@ -1283,6 +1295,25 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(appTitle)
         titleCol.addView(appSub)
 
+        quickLockBadge = TextView(this).apply {
+            text = "🔒"
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_AMBER)
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            visibility = if (PrivacyPrefs.isAppLockEnabled(applicationContext)) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener {
+                PrivacyPrefs.lockNow()
+                syncAppLockOverlayVisibility(autoPromptBiometric = false)
+                toast(AppLang.tr("ล็อกหน้าจอแล้ว", "Screen locked"))
+            }
+        }
+
         langSwitchBadge = TextView(this).apply {
             text = "🌐 ${AppLang.shortBadge()}"
             textSize = 12f
@@ -1308,6 +1339,7 @@ class MainActivity : AppCompatActivity() {
         }
         headerRow.addView(brandLogoView)
         headerRow.addView(titleCol)
+        headerRow.addView(quickLockBadge)
         headerRow.addView(langSwitchBadge)
         headerRow.addView(listenStatusBadge)
         mainHomeLayout.addView(headerRow)
@@ -1717,13 +1749,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Friend Name Column (full width)
+        val isPeerMuted = PeerPrefs.isPeerMuted(applicationContext, contact.peerFingerprint)
+        val isPeerBlocked = PeerPrefs.isPeerBlocked(applicationContext, contact.peerFingerprint)
         val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { rightMargin = dp(8) }
         }
         val nameTv = TextView(this).apply {
-            text = displayName
+            text = if (isPeerMuted) "$displayName 🔕" else displayName
             textSize = 16f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -1731,6 +1765,22 @@ class MainActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         infoCol.addView(nameTv)
+
+        if (isPeerBlocked) {
+            val blockedPill = TextView(this).apply {
+                text = AppLang.tr("🚫 บล็อกอยู่", "🚫 Blocked")
+                textSize = 11f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(Color.WHITE)
+                background = pillDrawable(COL_DANGER, COL_DANGER)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(3) }
+            }
+            infoCol.addView(blockedPill)
+        }
 
         if (displayName != contact.name && contact.name.isNotBlank()) {
             val origSub = TextView(this).apply {
@@ -1903,13 +1953,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showContactOverflowMenu(anchor: View, contact: ContactSummary) {
+        val isMuted = PeerPrefs.isPeerMuted(applicationContext, contact.peerFingerprint)
+        val isBlocked = PeerPrefs.isPeerBlocked(applicationContext, contact.peerFingerprint)
         val popup = PopupMenu(this, anchor)
-        popup.menu.add(0, 1, 0, AppLang.tr("แก้ชื่อเล่น", "Edit Nickname"))
-        popup.menu.add(0, 2, 1, AppLang.tr("คัดลอก Fingerprint", "Copy Fingerprint"))
-        popup.menu.add(0, 4, 2, AppLang.tr("🔐 ตรวจ Safety Number", "🔐 Verify Safety Number"))
-        popup.menu.add(0, 5, 3, AppLang.tr("⏱️ ตั้งเวลาลบแชทอัตโนมัติ", "⏱️ Disappearing Messages"))
-        popup.menu.add(0, 6, 4, AppLang.tr("🗑️ ล้างประวัติแชท", "🗑️ Clear Chat History"))
-        popup.menu.add(0, 3, 5, AppLang.tr("ลบรายชื่อ", "Remove Contact"))
+        popup.menu.add(0, 1, 0, AppLang.tr("✏️ เปลี่ยนชื่อเล่น", "✏️ Rename Nickname"))
+        popup.menu.add(
+            0,
+            7,
+            1,
+            if (isMuted) {
+                AppLang.tr("🔔 เปิดเสียงแจ้งเตือนเพื่อนนี้", "🔔 Unmute notifications")
+            } else {
+                AppLang.tr("🔕 ปิดเสียงแจ้งเตือนเพื่อนนี้", "🔕 Mute notifications")
+            },
+        )
+        popup.menu.add(
+            0,
+            8,
+            2,
+            if (isBlocked) {
+                AppLang.tr("✅ ปลดบล็อกเพื่อนนี้", "✅ Unblock peer")
+            } else {
+                AppLang.tr("🚫 บล็อกเพื่อนนี้", "🚫 Block peer")
+            },
+        )
+        popup.menu.add(0, 2, 3, AppLang.tr("คัดลอก Fingerprint", "Copy Fingerprint"))
+        popup.menu.add(0, 4, 4, AppLang.tr("🔐 ตรวจ Safety Number", "🔐 Verify Safety Number"))
+        popup.menu.add(0, 5, 5, AppLang.tr("⏱️ ตั้งเวลาลบแชทอัตโนมัติ", "⏱️ Disappearing Messages"))
+        popup.menu.add(0, 6, 6, AppLang.tr("🗑️ ล้างประวัติแชท", "🗑️ Clear Chat History"))
+        popup.menu.add(0, 3, 7, AppLang.tr("ลบรายชื่อ", "Remove Contact"))
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showEditNicknameDialog(contact)
@@ -1927,10 +1999,65 @@ class MainActivity : AppCompatActivity() {
                 4 -> showSafetyNumberDialog(contact)
                 5 -> showDisappearingMessagesDialog(contact)
                 6 -> confirmAndClearPeerChatHistory(contact)
+                7 -> togglePeerMute(contact)
+                8 -> confirmAndToggleBlockPeer(contact)
             }
             true
         }
         popup.show()
+    }
+
+    private fun togglePeerMute(contact: ContactSummary) {
+        val displayName = resolveContactDisplayName(contact)
+        val nextMuted = !PeerPrefs.isPeerMuted(applicationContext, contact.peerFingerprint)
+        PeerPrefs.setPeerMuted(applicationContext, contact.peerFingerprint, nextMuted)
+        renderContactListFromCache()
+        if (activeDirectChatContact?.peerFingerprint?.equals(
+                contact.peerFingerprint,
+                ignoreCase = true,
+            ) == true
+        ) {
+            updateDirectChatSubBadge(contact.peerFingerprint)
+        }
+        toast(
+            if (nextMuted) {
+                AppLang.tr("ปิดเสียงแจ้งเตือนจาก $displayName แล้ว", "Muted notifications from $displayName")
+            } else {
+                AppLang.tr("เปิดเสียงแจ้งเตือนจาก $displayName แล้ว", "Unmuted notifications from $displayName")
+            }
+        )
+    }
+
+    private fun confirmAndToggleBlockPeer(contact: ContactSummary) {
+        val displayName = resolveContactDisplayName(contact)
+        val currentlyBlocked = PeerPrefs.isPeerBlocked(applicationContext, contact.peerFingerprint)
+        if (currentlyBlocked) {
+            PeerPrefs.setPeerBlocked(applicationContext, contact.peerFingerprint, false)
+            renderContactListFromCache()
+            syncDirectChatBlockedBanner()
+            toast(AppLang.tr("ปลดบล็อก $displayName แล้ว", "Unblocked $displayName"))
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🚫 บล็อก $displayName?", "🚫 Block $displayName?"))
+            .setMessage(
+                AppLang.tr(
+                    "เมื่อบล็อกแล้ว สายเรียกเข้า สายซ้อน และการแจ้งเตือนข้อความใหม่จาก \"$displayName\" จะถูกปฏิเสธและปิดกั้นโดยอัตโนมัติ",
+                    "While blocked, incoming calls, call waiting, and message alerts from \"$displayName\" will be silently rejected and suppressed on this device.",
+                )
+            )
+            .setPositiveButton(AppLang.tr("🚫 บล็อก", "🚫 Block")) { _, _ ->
+                PeerPrefs.setPeerBlocked(applicationContext, contact.peerFingerprint, true)
+                TalkEngineManager.clearUnread(contact.peerFingerprint)
+                MissedCallStore.markSeenForPeer(applicationContext, contact.peerFingerprint)
+                CallForegroundService.dismissMissedCallNotification(applicationContext, contact.peerFingerprint)
+                refreshMissedCallsBanner()
+                renderContactListFromCache()
+                syncDirectChatBlockedBanner()
+                toast(AppLang.tr("บล็อก $displayName แล้ว", "Blocked $displayName"))
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
     }
 
     private fun showEditNicknameDialog(contact: ContactSummary) {
@@ -1940,7 +2067,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(18), dp(20), dp(12))
         }
         val titleTv = TextView(this).apply {
-            text = AppLang.tr("แก้ชื่อเล่น", "Edit Nickname")
+            text = AppLang.tr("✏️ เปลี่ยนชื่อเล่น", "✏️ Rename Nickname")
             textSize = 18f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -1966,9 +2093,36 @@ class MainActivity : AppCompatActivity() {
             .setView(container)
             .setPositiveButton(AppLang.tr("บันทึก", "Save")) { _, _ ->
                 val newNick = input.text.toString().trim()
-                saveNicknameOverride(contact.peerFingerprint, newNick)
-                refreshContactsAsync()
-                toast(AppLang.tr("บันทึกชื่อเล่นแล้ว", "Nickname saved"))
+                val aliasArg = newNick.ifBlank { null }
+                worker.execute {
+                    val res = TalkEngineManager.renameContact(contact.peerFingerprint, aliasArg)
+                    runOnUiThread {
+                        when (res) {
+                            is NativeTalkBridge.JniResult.Ok -> {
+                                saveNicknameOverride(contact.peerFingerprint, newNick)
+                                val updatedContact = res.data
+                                if (activeDirectChatContact?.peerFingerprint?.equals(
+                                        contact.peerFingerprint,
+                                        ignoreCase = true,
+                                    ) == true
+                                ) {
+                                    activeDirectChatContact = updatedContact
+                                    directChatPeerTitleText.text = resolveContactDisplayName(updatedContact)
+                                }
+                                refreshContactsAsync()
+                                toast(AppLang.tr("บันทึกชื่อเล่นแล้ว", "Nickname saved"))
+                            }
+                            is NativeTalkBridge.JniResult.Err -> {
+                                toast(
+                                    AppLang.tr(
+                                        "บันทึกชื่อเล่นไม่สำเร็จ: ${res.error}",
+                                        "Failed to rename nickname: ${res.error}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             }
             .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
             .create()
@@ -1997,6 +2151,7 @@ class MainActivity : AppCompatActivity() {
                         when (res) {
                             is NativeTalkBridge.JniResult.Ok -> {
                                 saveNicknameOverride(contact.peerFingerprint, "")
+                                PeerPrefs.clearForPeer(applicationContext, contact.peerFingerprint)
                                 toast(AppLang.tr("ลบ $displayName แล้ว", "Removed $displayName"))
                                 refreshContactsAsync()
                             }
@@ -2923,6 +3078,7 @@ class MainActivity : AppCompatActivity() {
                                 renameInput.setText("")
                                 MissedCallStore.clearAll(applicationContext)
                                 CallLogStore.clearAll(applicationContext)
+                                PeerPrefs.clearAll(applicationContext)
                                 refreshMissedCallsBanner()
                                 if (shouldRestartListen) {
                                     if (listenRestartErr == null) {
@@ -4303,6 +4459,7 @@ class MainActivity : AppCompatActivity() {
                             expandedContactFp = null
                             MissedCallStore.clearAll(applicationContext)
                             CallLogStore.clearAll(applicationContext)
+                            PeerPrefs.clearAll(applicationContext)
                             refreshMissedCallsBanner()
                             if (::directChatOverlay.isInitialized) {
                                 directChatOverlay.visibility = View.GONE
@@ -4876,9 +5033,14 @@ class MainActivity : AppCompatActivity() {
             "DirectMessage" -> {
                 val id = ev.optString("id", "")
                 val peerFp = ev.optString("peerFingerprint", "")
+                if (PeerPrefs.isPeerBlocked(applicationContext, peerFp)) {
+                    return
+                }
                 val peerName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val text = ev.optString("text", "")
                 val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
+                val replyToId = if (ev.isNull("replyToId")) null else ev.optString("replyToId", "").takeIf { it.isNotBlank() }
+                val replyToPreview = if (ev.isNull("replyToPreview")) null else ev.optString("replyToPreview", "").takeIf { it.isNotBlank() }
                 if (callOverlay.visibility == View.VISIBLE) {
                     unreadChatCount += 1
                     updateChatToggleButton()
@@ -4895,12 +5057,17 @@ class MainActivity : AppCompatActivity() {
                     sha256 = null,
                     ts = ts,
                     status = "received",
+                    replyToId = replyToId,
+                    replyToPreview = replyToPreview,
                 )
                 handleIncomingDirectRecord(peerFp, peerName, record)
             }
             "DirectFileReceived" -> {
                 val id = ev.optString("id", "")
                 val peerFp = ev.optString("peerFingerprint", "")
+                if (PeerPrefs.isPeerBlocked(applicationContext, peerFp)) {
+                    return
+                }
                 val peerName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val fileName = ev.optString("fileName", "file.bin")
                 val filePath = ev.optString("filePath", "")
@@ -5261,6 +5428,23 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { flushDirectOutboxForActivePeer() }
         }
 
+        directChatSearchToggleBtn = Button(this).apply {
+            text = "🔍"
+            isAllCaps = false
+            textSize = 16f
+            setTextColor(COL_TEXT)
+            background = circleDrawable(COL_SURFACE_ALT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                rightMargin = dp(6)
+            }
+            setOnClickListener { setChatSearchVisible(!isChatSearchOpen) }
+        }
+
         callFromChatBtn = Button(this).apply {
             text = "📞"
             isAllCaps = false
@@ -5285,6 +5469,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(backBtn)
         topBar.addView(titleCol)
         topBar.addView(directChatFlushBtn)
+        topBar.addView(directChatSearchToggleBtn)
         topBar.addView(callFromChatBtn)
 
         directChatMoreBtn = Button(this).apply {
@@ -5304,15 +5489,41 @@ class MainActivity : AppCompatActivity() {
             }
             setOnClickListener { anchor ->
                 val target = activeDirectChatContact ?: return@setOnClickListener
+                val isMuted = PeerPrefs.isPeerMuted(applicationContext, target.peerFingerprint)
+                val isBlocked = PeerPrefs.isPeerBlocked(applicationContext, target.peerFingerprint)
                 val popup = PopupMenu(this@MainActivity, anchor)
-                popup.menu.add(0, 1, 0, AppLang.tr("🔐 ตรวจ Safety Number", "🔐 Verify Safety Number"))
-                popup.menu.add(0, 2, 1, AppLang.tr("⏱️ ตั้งเวลาลบแชทอัตโนมัติ", "⏱️ Disappearing Messages"))
-                popup.menu.add(0, 3, 2, AppLang.tr("🗑️ ล้างประวัติแชท", "🗑️ Clear Chat History"))
+                popup.menu.add(0, 4, 0, AppLang.tr("✏️ เปลี่ยนชื่อเล่น", "✏️ Rename Nickname"))
+                popup.menu.add(
+                    0,
+                    5,
+                    1,
+                    if (isMuted) {
+                        AppLang.tr("🔔 เปิดเสียงแจ้งเตือนเพื่อนนี้", "🔔 Unmute notifications")
+                    } else {
+                        AppLang.tr("🔕 ปิดเสียงแจ้งเตือนเพื่อนนี้", "🔕 Mute notifications")
+                    },
+                )
+                popup.menu.add(
+                    0,
+                    6,
+                    2,
+                    if (isBlocked) {
+                        AppLang.tr("✅ ปลดบล็อกเพื่อนนี้", "✅ Unblock peer")
+                    } else {
+                        AppLang.tr("🚫 บล็อกเพื่อนนี้", "🚫 Block peer")
+                    },
+                )
+                popup.menu.add(0, 1, 3, AppLang.tr("🔐 ตรวจ Safety Number", "🔐 Verify Safety Number"))
+                popup.menu.add(0, 2, 4, AppLang.tr("⏱️ ตั้งเวลาลบแชทอัตโนมัติ", "⏱️ Disappearing Messages"))
+                popup.menu.add(0, 3, 5, AppLang.tr("🗑️ ล้างประวัติแชท", "🗑️ Clear Chat History"))
                 popup.setOnMenuItemClickListener { item ->
                     when (item.itemId) {
                         1 -> showSafetyNumberDialog(target)
                         2 -> showDisappearingMessagesDialog(target)
                         3 -> confirmAndClearPeerChatHistory(target)
+                        4 -> showEditNicknameDialog(target)
+                        5 -> togglePeerMute(target)
+                        6 -> confirmAndToggleBlockPeer(target)
                     }
                     true
                 }
@@ -5331,6 +5542,101 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         )
+
+        // Collapsible Inline Local Search Bar
+        chatSearchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(COL_SURFACE)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        chatSearchInput = makeEditText(AppLang.tr("ค้นหาข้อความในห้องแชท...", "Search in chat...")).apply {
+            textSize = 13.5f
+            maxLines = 1
+            isSingleLine = true
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    chatSearchQuery = s?.toString().orEmpty().trim()
+                    renderDirectChatMessages()
+                }
+            })
+        }
+        chatSearchCountText = TextView(this).apply {
+            text = ""
+            textSize = 11.5f
+            setTextColor(COL_SUBTEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(6) }
+        }
+        val closeSearchBtn = Button(this).apply {
+            text = "✕"
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(COL_SUBTEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            minWidth = dp(32)
+            minimumWidth = dp(32)
+            minHeight = dp(32)
+            minimumHeight = dp(32)
+            setOnClickListener { setChatSearchVisible(false) }
+        }
+        chatSearchBar.addView(chatSearchInput)
+        chatSearchBar.addView(chatSearchCountText)
+        chatSearchBar.addView(closeSearchBtn)
+        root.addView(chatSearchBar)
+
+        // Blocked Peer Warning Banner with 1-tap Unblock
+        directChatBlockedBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(0xFF29151B.toInt(), COL_DANGER, 10)
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                leftMargin = dp(10)
+                rightMargin = dp(10)
+                topMargin = dp(8)
+                bottomMargin = dp(2)
+            }
+        }
+        val blockedWarnTv = TextView(this).apply {
+            text = AppLang.tr(
+                "🚫 คุณกำลังบล็อกเพื่อนคนนี้อยู่ (สายและข้อความถูกปิดกั้น)",
+                "🚫 You blocked this peer (calls & messages are blocked)",
+            )
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_DANGER)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+        }
+        val unblockNowBtn = makeActionButton(AppLang.tr("ปลดบล็อก", "Unblock"), COL_DANGER, Color.WHITE).apply {
+            textSize = 11.5f
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener {
+                val target = activeDirectChatContact ?: return@setOnClickListener
+                confirmAndToggleBlockPeer(target)
+            }
+        }
+        directChatBlockedBanner.addView(blockedWarnTv)
+        directChatBlockedBanner.addView(unblockNowBtn)
+        root.addView(directChatBlockedBanner)
 
         directChatActiveCallBanner = TextView(this).apply {
             text = AppLang.tr(
@@ -5394,10 +5700,55 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // Bottom Smart Composer Bar
-        val bottomBarHost = FrameLayout(this).apply {
+        // Bottom Smart Composer Bar (Reply Preview Bar + Normal Input / Recording Bar)
+        val bottomBarOuter = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(COL_SURFACE)
             setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        replyPreviewBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(COL_SURFACE_ALT, COL_ACCENT, 10)
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(6) }
+        }
+        replyPreviewText = TextView(this).apply {
+            text = ""
+            textSize = 12.5f
+            setTextColor(COL_TEXT)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+        }
+        val cancelReplyBtn = Button(this).apply {
+            text = "✕"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(COL_SUBTEXT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            minWidth = dp(28)
+            minimumWidth = dp(28)
+            minHeight = dp(28)
+            minimumHeight = dp(28)
+            setOnClickListener { setPendingReplyTarget(null) }
+        }
+        replyPreviewBar.addView(replyPreviewText)
+        replyPreviewBar.addView(cancelReplyBtn)
+        bottomBarOuter.addView(replyPreviewBar)
+
+        val bottomBarHost = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -5646,7 +5997,8 @@ class MainActivity : AppCompatActivity() {
 
         bottomBarHost.addView(directChatNormalInputRow)
         bottomBarHost.addView(directChatRecordingBar)
-        root.addView(bottomBarHost)
+        bottomBarOuter.addView(bottomBarHost)
+        root.addView(bottomBarOuter)
 
         // Collapsible Emoji Picker Grid BELOW Composer Bar
         directChatEmojiGrid = LinearLayout(this).apply {
@@ -5793,6 +6145,9 @@ class MainActivity : AppCompatActivity() {
 
         directChatPeerTitleText.text = resolveContactDisplayName(contact)
         updateDirectChatSubBadge(contact.peerFingerprint)
+        syncDirectChatBlockedBanner()
+        setPendingReplyTarget(null)
+        setChatSearchVisible(false)
         setEmojiPickerVisible(false)
         setAttachTrayVisible(false)
         isComposerToolsExpanded = directChatInput.text.isNullOrBlank()
@@ -5829,6 +6184,8 @@ class MainActivity : AppCompatActivity() {
         openedFromActiveCall = false
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
+        setPendingReplyTarget(null)
+        setChatSearchVisible(false)
         setEmojiPickerVisible(false)
         setAttachTrayVisible(false)
         isComposerToolsExpanded = true
@@ -5846,6 +6203,48 @@ class MainActivity : AppCompatActivity() {
             syncCallControlsUi()
         }
         syncAppLockOverlayVisibility(autoPromptBiometric = false)
+    }
+
+    private fun setPendingReplyTarget(target: Pair<String, String>?) {
+        pendingReplyTarget = target
+        if (!::replyPreviewBar.isInitialized) return
+        if (target == null) {
+            replyPreviewBar.visibility = View.GONE
+            replyPreviewText.text = ""
+        } else {
+            replyPreviewText.text = AppLang.tr(
+                "↩ ตอบกลับ: ${target.second}",
+                "↩ Replying to: ${target.second}",
+            )
+            replyPreviewBar.visibility = View.VISIBLE
+        }
+    }
+
+    private fun setChatSearchVisible(visible: Boolean) {
+        isChatSearchOpen = visible
+        if (!::chatSearchBar.isInitialized) return
+        if (visible) {
+            chatSearchBar.visibility = View.VISIBLE
+            chatSearchInput.requestFocus()
+        } else {
+            chatSearchBar.visibility = View.GONE
+            chatSearchQuery = ""
+            if (::chatSearchInput.isInitialized && !chatSearchInput.text.isNullOrEmpty()) {
+                chatSearchInput.setText("")
+            }
+            if (::chatSearchCountText.isInitialized) {
+                chatSearchCountText.text = ""
+            }
+            hideKeyboard(chatSearchInput)
+            renderDirectChatMessages()
+        }
+    }
+
+    private fun syncDirectChatBlockedBanner() {
+        if (!::directChatBlockedBanner.isInitialized) return
+        val fp = activeDirectChatContact?.peerFingerprint.orEmpty()
+        val blocked = fp.isNotEmpty() && PeerPrefs.isPeerBlocked(applicationContext, fp)
+        directChatBlockedBanner.visibility = if (blocked) View.VISIBLE else View.GONE
     }
 
     private fun returnToActiveCallFromChat() {
@@ -6041,15 +6440,39 @@ class MainActivity : AppCompatActivity() {
             emptyList()
         }
         val timelineRecords = (directChatRecords + missedItems + callLogItems).sortedBy { it.ts }
+        val activeQuery = chatSearchQuery.trim()
+        val displayRecords = if (activeQuery.isEmpty()) {
+            if (::chatSearchCountText.isInitialized) {
+                chatSearchCountText.text = ""
+            }
+            timelineRecords
+        } else {
+            val matched = timelineRecords.filter { rec ->
+                rec.text?.contains(activeQuery, ignoreCase = true) == true ||
+                    rec.fileName?.contains(activeQuery, ignoreCase = true) == true ||
+                    rec.replyToPreview?.contains(activeQuery, ignoreCase = true) == true
+            }
+            if (::chatSearchCountText.isInitialized) {
+                chatSearchCountText.text = AppLang.tr(
+                    "พบ ${matched.size} รายการ",
+                    "${matched.size} matches",
+                )
+            }
+            matched
+        }
 
-        if (timelineRecords.isEmpty()) {
+        if (displayRecords.isEmpty()) {
             val emptyBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(16), dp(36), dp(16), dp(36))
             }
             val emptyTitle = TextView(this).apply {
-                text = AppLang.tr("เริ่มแชทแบบเข้ารหัส PQ-Hybrid 1:1", "Start an encrypted 1:1 PQ-Hybrid chat")
+                text = if (activeQuery.isNotEmpty()) {
+                    AppLang.tr("ไม่พบข้อความที่ตรงกับ \"$activeQuery\"", "No messages matching \"$activeQuery\"")
+                } else {
+                    AppLang.tr("เริ่มแชทแบบเข้ารหัส PQ-Hybrid 1:1", "Start an encrypted 1:1 PQ-Hybrid chat")
+                }
                 textSize = 15f
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(COL_TEXT)
@@ -6057,10 +6480,17 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(4))
             }
             val emptySub = TextView(this).apply {
-                text = AppLang.tr(
-                    "พิมพ์ข้อความ หรือกด + / 📷 / 🖼️ / 🎙️ ด้านล่างเพื่อส่งรูป ไฟล์ และข้อความเสียงได้ทันที",
-                    "Type a message or tap + / 📷 / 🖼️ / 🎙️ below to send photos, files, and voice notes",
-                )
+                text = if (activeQuery.isNotEmpty()) {
+                    AppLang.tr(
+                        "ลองค้นหาด้วยคำอื่น หรือกด ✕ เพื่อกลับไปดูข้อความทั้งหมด",
+                        "Try another keyword or tap ✕ to show all messages",
+                    )
+                } else {
+                    AppLang.tr(
+                        "พิมพ์ข้อความ หรือกด + / 📷 / 🖼️ / 🎙️ ด้านล่างเพื่อส่งรูป ไฟล์ และข้อความเสียงได้ทันที",
+                        "Type a message or tap + / 📷 / 🖼️ / 🎙️ below to send photos, files, and voice notes",
+                    )
+                }
                 textSize = 12f
                 setTextColor(COL_SUBTEXT)
                 gravity = Gravity.CENTER
@@ -6076,7 +6506,7 @@ class MainActivity : AppCompatActivity() {
         val msgCal = Calendar.getInstance()
         var lastDayKey: String? = null
 
-        for (rec in timelineRecords) {
+        for (rec in displayRecords) {
             msgCal.timeInMillis = rec.ts * 1000L
             val dayKey = "${msgCal.get(Calendar.YEAR)}-${msgCal.get(Calendar.DAY_OF_YEAR)}"
             if (dayKey != lastDayKey) {
@@ -6345,6 +6775,41 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
+            setOnLongClickListener {
+                showChatRecordActionDialog(rec)
+                true
+            }
+        }
+
+        val quoteSnippet = rec.replyToPreview?.trim().orEmpty()
+        if (quoteSnippet.isNotEmpty()) {
+            val quoteBox = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = cardDrawable(0x33000000, 0x33FFFFFF, 8)
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(6) }
+            }
+            val accentStripe = View(this).apply {
+                setBackgroundColor(COL_ACCENT)
+                layoutParams = LinearLayout.LayoutParams(dp(3), dp(22)).apply {
+                    rightMargin = dp(7)
+                }
+            }
+            val quoteTv = TextView(this).apply {
+                text = "↩ $quoteSnippet"
+                textSize = 12f
+                setTextColor(COL_SUBTEXT)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = (maxBubbleWidth - dp(28)).coerceAtLeast(dp(120))
+            }
+            quoteBox.addView(accentStripe)
+            quoteBox.addView(quoteTv)
+            bubble.addView(quoteBox)
         }
 
         val bodyTv = TextView(this).apply {
@@ -6353,6 +6818,10 @@ class MainActivity : AppCompatActivity() {
             setTextColor(COL_TEXT)
             setTextIsSelectable(true)
             maxWidth = maxBubbleWidth
+            setOnLongClickListener {
+                showChatRecordActionDialog(rec)
+                true
+            }
         }
         bubble.addView(bodyTv)
 
@@ -6415,7 +6884,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 setOnClickListener { openInAppImageViewer(localFile, displayFileName) }
                 setOnLongClickListener {
-                    openOrShareChatFile(rec, shareOnly = true)
+                    showChatRecordActionDialog(rec)
                     true
                 }
             }
@@ -6484,7 +6953,7 @@ class MainActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 )
                 setOnLongClickListener {
-                    openOrShareChatFile(rec, shareOnly = true)
+                    showChatRecordActionDialog(rec)
                     true
                 }
             }
@@ -6601,6 +7070,10 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
             setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
+            setOnLongClickListener {
+                showChatRecordActionDialog(rec)
+                true
+            }
         }
 
         val topRow = LinearLayout(this).apply {
@@ -6677,6 +7150,110 @@ class MainActivity : AppCompatActivity() {
             row.addView(metaCol)
         }
         return row
+    }
+
+    private fun showChatRecordActionDialog(rec: ChatRecordItem) {
+        if (rec.kind != "text" && rec.kind != "file") return
+        val contact = activeDirectChatContact ?: return
+
+        val actionLabels = mutableListOf<String>()
+        val actionIds = mutableListOf<String>()
+
+        actionLabels.add(AppLang.tr("↩ ตอบกลับ", "↩ Reply"))
+        actionIds.add("reply")
+
+        if (rec.kind == "text" && !rec.text.isNullOrBlank()) {
+            actionLabels.add(AppLang.tr("📋 คัดลอกข้อความ", "📋 Copy text"))
+            actionIds.add("copy")
+        }
+        if (rec.kind == "file") {
+            actionLabels.add(AppLang.tr("📤 แชร์ไฟล์", "📤 Share file"))
+            actionIds.add("share")
+        }
+        if (rec.id.isNotBlank()) {
+            actionLabels.add(AppLang.tr("🗑️ ลบข้อความนี้", "🗑️ Delete message"))
+            actionIds.add("delete")
+        }
+
+        AlertDialog.Builder(this)
+            .setItems(actionLabels.toTypedArray()) { _, which ->
+                when (actionIds.getOrNull(which)) {
+                    "reply" -> {
+                        val preview = if (rec.kind == "file") {
+                            "📎 ${rec.fileName?.takeIf { it.isNotBlank() } ?: "file.bin"}"
+                        } else {
+                            rec.text.orEmpty()
+                                .replace('\n', ' ')
+                                .replace('\r', ' ')
+                                .trim()
+                                .take(100)
+                        }
+                        if (rec.id.isNotBlank() && preview.isNotEmpty()) {
+                            setPendingReplyTarget(rec.id to preview)
+                            directChatInput.requestFocus()
+                        }
+                    }
+                    "copy" -> {
+                        val body = rec.text.orEmpty()
+                        if (body.isNotEmpty()) {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("p2pecho message", body))
+                            toast(AppLang.tr("คัดลอกข้อความแล้ว", "Message copied"))
+                        }
+                    }
+                    "share" -> {
+                        openOrShareChatFile(rec, shareOnly = true)
+                    }
+                    "delete" -> {
+                        confirmAndDeleteSingleMessage(contact, rec)
+                    }
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun confirmAndDeleteSingleMessage(contact: ContactSummary, rec: ChatRecordItem) {
+        if (rec.id.isBlank()) return
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🗑️ ลบข้อความนี้?", "🗑️ Delete this message?"))
+            .setMessage(
+                AppLang.tr(
+                    "ต้องการลบรายการนี้ออกจากประวัติแชทบนเครื่องนี้หรือไม่?",
+                    "Delete this item from your local chat history on this device?",
+                )
+            )
+            .setPositiveButton(AppLang.tr("ลบ", "Delete")) { _, _ ->
+                worker.execute {
+                    val res = TalkEngineManager.deleteChatMessage(contact.peerFingerprint, rec.id)
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        when (res) {
+                            is NativeTalkBridge.JniResult.Ok -> {
+                                directChatRecords.removeAll { it.id == rec.id }
+                                if (pendingReplyTarget?.first == rec.id) {
+                                    setPendingReplyTarget(null)
+                                }
+                                renderDirectChatMessages()
+                                if (rec.kind == "file") {
+                                    refreshReceivedStorageStatsAsync()
+                                }
+                                toast(AppLang.tr("ลบข้อความแล้ว", "Message deleted"))
+                            }
+                            is NativeTalkBridge.JniResult.Err -> {
+                                toast(
+                                    AppLang.tr(
+                                        "ลบข้อความไม่สำเร็จ: ${res.error}",
+                                        "Failed to delete message: ${res.error}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
     }
 
     private fun openInAppImageViewer(file: File, displayName: String) {
@@ -7434,12 +8011,24 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val replyTarget = pendingReplyTarget
+        setPendingReplyTarget(null)
         directChatInput.setText("")
         setEmojiPickerVisible(false)
         directChatSendBtn.isEnabled = false
 
         worker.execute {
-            val raw = NativeTalkBridge.nativeSendDirectText(handle, target.name, text)
+            val raw = if (replyTarget != null) {
+                NativeTalkBridge.nativeSendDirectTextReply(
+                    handle,
+                    target.name,
+                    text,
+                    replyTarget.first,
+                    replyTarget.second,
+                )
+            } else {
+                NativeTalkBridge.nativeSendDirectText(handle, target.name, text)
+            }
             val parsed = NativeTalkBridge.parseObjectEnvelope(raw)
             runOnUiThread {
                 directChatSendBtn.isEnabled = true
@@ -8100,6 +8689,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateQuickLockBadgeVisibility() {
+        if (!::quickLockBadge.isInitialized) return
+        quickLockBadge.visibility =
+            if (PrivacyPrefs.isAppLockEnabled(applicationContext)) View.VISIBLE else View.GONE
+    }
+
     private fun updatePrivacySettingsButtonsUi() {
         if (::appLockSettingBtn.isInitialized) {
             appLockSettingBtn.text = formatAppLockButtonLabel()
@@ -8110,6 +8705,7 @@ class MainActivity : AppCompatActivity() {
         if (::stripImageExifSettingBtn.isInitialized) {
             stripImageExifSettingBtn.text = formatStripImageExifButtonLabel()
         }
+        updateQuickLockBadgeVisibility()
     }
 
     private fun toggleStripImageExifSetting() {
@@ -8268,11 +8864,15 @@ class MainActivity : AppCompatActivity() {
     private fun updateDirectChatSubBadge(peerFingerprint: String) {
         if (!::directChatSubBadgeText.isInitialized) return
         val ttl = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, peerFingerprint)
-        directChatSubBadgeText.text = if (ttl > 0L) {
-            "🔒 PQ-Hybrid · ⏱️ ${PrivacyPrefs.ttlLabel(ttl)}"
-        } else {
-            "🔒 PQ-Hybrid"
+        val muted = PeerPrefs.isPeerMuted(applicationContext, peerFingerprint)
+        val parts = mutableListOf("🔒 PQ-Hybrid")
+        if (ttl > 0L) {
+            parts.add("⏱️ ${PrivacyPrefs.ttlLabel(ttl)}")
         }
+        if (muted) {
+            parts.add("🔕")
+        }
+        directChatSubBadgeText.text = parts.joinToString(" · ")
     }
 
     private fun showDisappearingMessagesDialog(contact: ContactSummary) {

@@ -210,7 +210,13 @@ class ImageViewerActivity : AppCompatActivity() {
 
         val closeBtn = makeActionButton(AppLang.tr("← ปิด", "← Close"), COL_SURFACE_ALT, COL_TEXT).apply {
             textSize = 13f
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(38),
+            )
             setOnClickListener { handleCloseRequested() }
         }
 
@@ -231,7 +237,13 @@ class ImageViewerActivity : AppCompatActivity() {
 
         modeToggleBtn = makeActionButton(AppLang.tr("✏️ ขีดเขียน", "✏️ Annotate"), COL_SURFACE_ALT, COL_ACCENT).apply {
             textSize = 13f
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(38),
+            )
             setOnClickListener { setAnnotateMode(!isAnnotateMode) }
         }
 
@@ -287,7 +299,7 @@ class ImageViewerActivity : AppCompatActivity() {
             )
         }
 
-        // 1) View Mode Bottom Bar: [✏️ วาดส่งกลับ] [💾 บันทึก] [📤 แชร์]
+        // 1) View Mode Bottom Bar: [✏️ วาดส่ง] [💾 บันทึก] [📤 แชร์]
         viewModeBottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -297,26 +309,35 @@ class ImageViewerActivity : AppCompatActivity() {
             )
         }
 
-        val annotateReplyBtn = makeActionButton(AppLang.tr("✏️ วาดส่งกลับ", "✏️ Annotate & Reply"), COL_ACCENT, COL_BG).apply {
-            textSize = 13f
-            setPadding(dp(10), dp(11), dp(10), dp(11))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+        val annotateReplyBtn = makeActionButton(AppLang.tr("✏️ วาดส่ง", "✏️ Annotate"), COL_ACCENT, COL_BG).apply {
+            textSize = 12.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
                 .apply { rightMargin = dp(8) }
             setOnClickListener { setAnnotateMode(true) }
         }
 
         saveGalleryBtn = makeActionButton(AppLang.tr("💾 บันทึก", "💾 Save"), COL_SURFACE_ALT, COL_TEXT).apply {
-            textSize = 13f
-            setPadding(dp(10), dp(11), dp(10), dp(11))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            textSize = 12.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
                 .apply { rightMargin = dp(8) }
             setOnClickListener { saveImageToGallery() }
         }
 
         shareImageBtn = makeActionButton(AppLang.tr("📤 แชร์", "📤 Share"), COL_SURFACE_ALT, COL_TEXT).apply {
-            textSize = 13f
-            setPadding(dp(10), dp(11), dp(10), dp(11))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
+            textSize = 12.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
             setOnClickListener { shareCurrentImage() }
         }
 

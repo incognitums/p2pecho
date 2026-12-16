@@ -30,6 +30,11 @@ object PrivacyPrefs {
         lastBackgroundElapsedMs = 0L
     }
 
+    fun lockNow() {
+        isUnlockedSession = false
+        lastBackgroundElapsedMs = SystemClock.elapsedRealtime()
+    }
+
     fun recordBackgrounded() {
         if (lastBackgroundElapsedMs == 0L) {
             lastBackgroundElapsedMs = SystemClock.elapsedRealtime()

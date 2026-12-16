@@ -2,7 +2,7 @@
 //! encrypted at-rest `contacts.json` (`P2PECHO_CT1\x01`) and `chats/<peer_fp>.jsonl` (`ENC1.`).
 
 use p2pecho::{
-    append_record, append_record_with_key, clear_peer_history_with_key,
+    append_record, append_record_with_key, clear_peer_history_with_key, delete_message_with_key,
     list_pending_outbox_with_key, load_history_with_key, prune_expired_messages_with_key,
     update_status_with_key, ChatRecord, ContactRecord, ContactStore, PairingBundle, StorageError,
     StoredIdentity, TalkEngine,
@@ -51,6 +51,8 @@ fn make_msg(id: &str, peer_fp: &str, dir: &str, text: &str, ts: u64, status: &st
         sha256: None,
         ts,
         status: status.to_string(),
+        reply_to_id: None,
+        reply_to_preview: None,
     }
 }
 
@@ -460,6 +462,137 @@ fn test_engine_init_identity_reencrypts_existing_state_safely() {
     .expect("read chat after");
     assert_ne!(raw_contacts_before, raw_contacts_after);
     assert_ne!(raw_chat_before, raw_chat_after);
+
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_delete_single_message_with_key_and_safe_received_file_cleanup() {
+    let dir = temp_enc_dir("single_delete_enc");
+    let recv_dir = dir.join("received_files");
+    let outside_dir = dir.join("outside_keep");
+    fs::create_dir_all(&recv_dir).expect("create received_files");
+    fs::create_dir_all(&outside_dir).expect("create outside_keep");
+
+    let id = StoredIdentity::generate("DeleteTester").expect("gen id");
+    let key = id.derive_storage_key();
+    let peer = make_contact("DeletePeer", None, None);
+    let fp = &peer.peer_fingerprint;
+
+    let safe_file = recv_dir.join("secret_photo.jpg");
+    fs::write(&safe_file, b"encrypted-chat-image").expect("write safe_file");
+
+    let outside_file = outside_dir.join("user_document.pdf");
+    fs::write(&outside_file, b"do-not-touch").expect("write outside_file");
+
+    let m1 = make_msg("del-1", fp, "out", "ข้อความแรกที่ยังอยู่", 1000, "sent");
+    let m2 = ChatRecord {
+        id: "del-2".to_string(),
+        peer_fingerprint: fp.clone(),
+        direction: "in".to_string(),
+        kind: "file".to_string(),
+        text: None,
+        file_name: Some("secret_photo.jpg".to_string()),
+        file_path: Some(safe_file.to_string_lossy().into_owned()),
+        file_size: Some(20),
+        sha256: None,
+        ts: 2000,
+        status: "received".to_string(),
+        reply_to_id: None,
+        reply_to_preview: None,
+    };
+    let m3 = ChatRecord {
+        id: "del-3".to_string(),
+        peer_fingerprint: fp.clone(),
+        direction: "out".to_string(),
+        kind: "file".to_string(),
+        text: None,
+        file_name: Some("user_document.pdf".to_string()),
+        file_path: Some(outside_file.to_string_lossy().into_owned()),
+        file_size: Some(12),
+        sha256: None,
+        ts: 3000,
+        status: "sent".to_string(),
+        reply_to_id: None,
+        reply_to_preview: None,
+    };
+
+    append_record_with_key(&dir, &m1, Some(&*key)).expect("append m1");
+    append_record_with_key(&dir, &m2, Some(&*key)).expect("append m2");
+    append_record_with_key(&dir, &m3, Some(&*key)).expect("append m3");
+
+    // Non-existent message returns Ok(false)
+    assert!(!delete_message_with_key(&dir, fp, "missing-id", Some(&*key)).expect("missing id"));
+
+    // Delete m2 -> deletes safe_file in received_files/, keeps m1 & m3 encrypted as ENC1.
+    assert!(delete_message_with_key(&dir, fp, "del-2", Some(&*key)).expect("delete m2"));
+    assert!(!safe_file.exists(), "received file in received_files/ must be deleted");
+
+    let chat_file = dir.join("chats").join(format!("{}.jsonl", fp));
+    let raw_after = fs::read_to_string(&chat_file).expect("read chat file");
+    let lines: Vec<&str> = raw_after.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        assert!(line.starts_with("ENC1."));
+    }
+    assert!(!raw_after.contains("ข้อความแรกที่ยังอยู่"));
+
+    // Delete m3 -> external path outside received_files/ must NOT be deleted
+    assert!(delete_message_with_key(&dir, fp, "del-3", Some(&*key)).expect("delete m3"));
+    assert!(outside_file.exists(), "external file outside received_files/ must survive");
+
+    // Delete last remaining message m1 -> removes <peer_fp>.jsonl cleanly
+    assert!(delete_message_with_key(&dir, fp, "del-1", Some(&*key)).expect("delete m1"));
+    assert!(!chat_file.exists(), "empty chat file must be removed");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_contact_rename_alias_encrypted_at_rest() {
+    let dir = temp_enc_dir("contact_rename");
+    let engine = TalkEngine::new(dir.clone()).expect("new engine");
+    engine
+        .init_identity("OwnerThai", None)
+        .expect("init identity");
+
+    let peer_id = StoredIdentity::generate("OriginalPeerName").expect("gen peer id");
+    let echo1 = peer_id.pairing_bundle(None).encode().expect("encode echo1");
+    let peer_fp = hex::encode(peer_id.fingerprint());
+
+    engine.pair_add(&echo1, None).expect("pair peer without alias");
+
+    // 1. Set Thai nickname via TalkEngine::rename_contact
+    let renamed_json: Value = serde_json::from_str(
+        &engine
+            .rename_contact(&peer_fp, Some("  พี่สมชาย (ทีมงาน)  "))
+            .expect("rename contact"),
+    )
+    .expect("parse renamed json");
+    assert_eq!(renamed_json["name"], "OriginalPeerName");
+    assert_eq!(renamed_json["alias"], "พี่สมชาย (ทีมงาน)");
+    assert_eq!(renamed_json["peerFingerprint"], peer_fp);
+
+    // Verify contacts.json on disk remains encrypted (P2PECHO_CT1\x01) with zero plaintext leak
+    let raw_contacts = fs::read(dir.join("contacts.json")).expect("read contacts.json");
+    assert!(raw_contacts.starts_with(b"P2PECHO_CT1\x01"));
+    let lossy = String::from_utf8_lossy(&raw_contacts);
+    assert!(!lossy.contains("พี่สมชาย"));
+    assert!(!lossy.contains("OriginalPeerName"));
+
+    // 2. Clear nickname (empty/None) -> alias becomes null, original name preserved
+    let cleared_json: Value = serde_json::from_str(
+        &engine
+            .rename_contact(&peer_fp, Some("   "))
+            .expect("clear alias"),
+    )
+    .expect("parse cleared json");
+    assert_eq!(cleared_json["name"], "OriginalPeerName");
+    assert!(cleared_json["alias"].is_null());
+
+    // 3. Unknown contact returns error
+    assert!(engine.rename_contact("deadbeef", Some("Test")).is_err());
 
     drop(engine);
     let _ = fs::remove_dir_all(&dir);

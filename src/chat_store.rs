@@ -41,6 +41,10 @@ pub struct ChatRecord {
     pub ts: u64,
     /// `"sent"`, `"pending"`, `"received"`, or `"failed"`.
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "reply_to_id")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "reply_to_preview")]
+    pub reply_to_preview: Option<String>,
 }
 
 /// Sanitizes an untrusted filename received from a peer to prevent path traversal (`../`, `\`,
@@ -521,6 +525,75 @@ pub fn clear_peer_history_with_key(
         fs::remove_file(&path)?;
     }
     Ok(removed_count)
+}
+
+/// Deletes a single chat message matching `msg_id` from `<state_dir>/chats/<peer_fp>.jsonl`
+/// (plaintext mode) and safely removes any associated received file inside `<state_dir>/received_files/`.
+pub fn delete_message(
+    state_dir: &Path,
+    peer_fp: &str,
+    msg_id: &str,
+) -> Result<bool, StorageError> {
+    delete_message_with_key(state_dir, peer_fp, msg_id, None)
+}
+
+/// Deletes a single chat message matching `msg_id` from `<state_dir>/chats/<peer_fp>.jsonl`,
+/// safely removes any associated received file inside `<state_dir>/received_files/`, and atomically
+/// rewrites remaining records (encrypted as `ENC1.` when `storage_key` is `Some`).
+pub fn delete_message_with_key(
+    state_dir: &Path,
+    peer_fp: &str,
+    msg_id: &str,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<bool, StorageError> {
+    let safe_fp = sanitize_peer_fp(peer_fp)?;
+    let target_id = msg_id.trim();
+    if target_id.is_empty() {
+        return Ok(false);
+    }
+
+    let path = peer_chat_path(state_dir, &safe_fp)?;
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let records = load_history_with_key(state_dir, &safe_fp, 0, storage_key)?;
+    if records.is_empty() {
+        return Ok(false);
+    }
+
+    let mut kept = Vec::with_capacity(records.len());
+    let mut removed = Vec::new();
+    for rec in records {
+        if rec.id == target_id {
+            removed.push(rec);
+        } else {
+            kept.push(rec);
+        }
+    }
+
+    if removed.is_empty() {
+        return Ok(false);
+    }
+
+    for rec in &removed {
+        if let Some(ref fp) = rec.file_path {
+            remove_safe_received_file(state_dir, fp);
+        }
+    }
+
+    if kept.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        return Ok(true);
+    }
+
+    match storage_key {
+        Some(key) => write_chat_records_encrypted(state_dir, &safe_fp, &kept, key)?,
+        None => write_chat_records_plaintext(state_dir, &safe_fp, &kept)?,
+    }
+    Ok(true)
 }
 
 /// Prunes records older than `max_age_secs` relative to `now_secs` from `<state_dir>/chats/<peer_fp>.jsonl`

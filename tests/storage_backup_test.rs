@@ -64,6 +64,8 @@ fn test_backup_roundtrip_with_chats_and_without_chats() {
         sha256: None,
         ts: 1_700_000_001,
         status: "sent".to_string(),
+        reply_to_id: None,
+        reply_to_preview: None,
     };
     let msg2 = ChatRecord {
         id: "msg-002".to_string(),
@@ -77,6 +79,8 @@ fn test_backup_roundtrip_with_chats_and_without_chats() {
         sha256: None,
         ts: 1_700_000_002,
         status: "received".to_string(),
+        reply_to_id: None,
+        reply_to_preview: None,
     };
     append_record(&src_dir, &msg1).expect("append msg1");
     append_record(&src_dir, &msg2).expect("append msg2");

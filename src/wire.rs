@@ -78,12 +78,17 @@ impl FrameType {
     }
 }
 
-/// Encrypted payload for `FrameType::DirectText` (`0x08`). Supports full UTF-8 (Thai + Emoji).
+/// Encrypted payload for `FrameType::DirectText` (`0x08`). Supports full UTF-8 (Thai + Emoji)
+/// and optional backward-compatible reply/quote metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectTextPayload {
     pub id: String,
     pub text: String,
     pub ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "replyToId")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "replyToPreview")]
+    pub reply_to_preview: Option<String>,
 }
 
 /// Encrypted metadata header payload for `FrameType::FileStart` (`0x09`).

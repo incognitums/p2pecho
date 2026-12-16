@@ -68,6 +68,10 @@ pub enum EngineEvent {
         peer_name: String,
         text: String,
         ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_preview: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     DirectFileReceived {
@@ -379,6 +383,22 @@ impl TalkEngine {
         let summaries: Vec<ContactSummaryJson> =
             records.iter().map(ContactSummaryJson::from).collect();
         serde_json::to_string(&summaries).map_err(|e| e.to_string())
+    }
+
+    /// Updates the local nickname (`alias`) of an existing contact matched by fingerprint or name,
+    /// persisting atomically in encrypted `contacts.json` and returning `ContactSummaryJson`.
+    pub fn rename_contact(
+        &self,
+        peer_fp_or_name: &str,
+        new_alias: Option<&str>,
+    ) -> Result<String, String> {
+        let updated = self
+            .contacts
+            .update_alias(peer_fp_or_name, new_alias.map(str::to_string))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "contact not found".to_string())?;
+        let summary = ContactSummaryJson::from(&updated);
+        serde_json::to_string(&summary).map_err(|e| e.to_string())
     }
 
     /// Removes a paired contact matching `name_or_fp` (by name, alias, or hex fingerprint).
@@ -715,9 +735,23 @@ impl TalkEngine {
     /// with `status = "pending"` in `<state_dir>/chats/<peer_fingerprint>.jsonl` for later
     /// delivery via [`TalkEngine::flush_outbox`], and returns the serialized `ChatRecord` JSON.
     pub fn send_direct_text(&self, contact_name: &str, text: &str) -> Result<String, String> {
+        self.send_direct_text_with_reply(contact_name, text, None, None)
+    }
+
+    /// Sends a direct PQ-Hybrid encrypted UTF-8 text message with optional reply/quote metadata.
+    pub fn send_direct_text_with_reply(
+        &self,
+        contact_name: &str,
+        text: &str,
+        reply_to_id: Option<&str>,
+        reply_to_preview: Option<&str>,
+    ) -> Result<String, String> {
         let id = self.require_identity()?;
         let ep = self.ensure_endpoint(&id)?;
         let contact = self.lookup_contact(contact_name)?;
+
+        let (norm_reply_id, norm_reply_preview) =
+            normalize_reply_metadata(reply_to_id, reply_to_preview);
 
         let msg_id = generate_msg_id();
         let ts = now_unix_secs();
@@ -725,6 +759,8 @@ impl TalkEngine {
             id: msg_id.clone(),
             text: text.to_string(),
             ts,
+            reply_to_id: norm_reply_id.clone(),
+            reply_to_preview: norm_reply_preview.clone(),
         };
 
         let delivery_ok = self.rt.block_on(async {
@@ -767,6 +803,8 @@ impl TalkEngine {
             sha256: None,
             ts,
             status: status.to_string(),
+            reply_to_id: norm_reply_id,
+            reply_to_preview: norm_reply_preview,
         };
 
         let storage_key = self.current_storage_key();
@@ -880,6 +918,8 @@ impl TalkEngine {
             sha256: Some(sha256_hex),
             ts,
             status: status.to_string(),
+            reply_to_id: None,
+            reply_to_preview: None,
         };
         let storage_key = self.current_storage_key();
         chat_store::append_record_with_key(&self.state_dir, &record, storage_key.as_deref())
@@ -913,6 +953,19 @@ impl TalkEngine {
         chat_store::clear_peer_history_with_key(
             &self.state_dir,
             peer_fingerprint,
+            storage_key.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Deletes a single stored chat record matching `msg_id` for `peer_fingerprint` and safely
+    /// deletes any associated received file inside `<state_dir>/received_files/`.
+    pub fn delete_chat_message(&self, peer_fingerprint: &str, msg_id: &str) -> Result<bool, String> {
+        let storage_key = self.current_storage_key();
+        chat_store::delete_message_with_key(
+            &self.state_dir,
+            peer_fingerprint,
+            msg_id,
             storage_key.as_deref(),
         )
         .map_err(|e| e.to_string())
@@ -966,6 +1019,8 @@ impl TalkEngine {
                 id: rec.id.clone(),
                 text: text_body.clone(),
                 ts: rec.ts,
+                reply_to_id: rec.reply_to_id.clone(),
+                reply_to_preview: clamp_reply_preview(rec.reply_to_preview.as_deref()),
             };
 
             let delivered = self.rt.block_on(async {
@@ -1424,6 +1479,38 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_REPLY_PREVIEW_CHARS: usize = 120;
+
+fn clamp_reply_preview(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let single_line: String = text
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let clamped: String = chars.by_ref().take(MAX_REPLY_PREVIEW_CHARS).collect();
+    Some(clamped)
+}
+
+fn normalize_reply_metadata(
+    reply_to_id: Option<&str>,
+    reply_to_preview: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let clean_id = reply_to_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let clean_preview = clamp_reply_preview(reply_to_preview);
+    (clean_id, clean_preview)
+}
+
 fn compute_file_sha256_streaming(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
@@ -1515,6 +1602,11 @@ async fn handle_incoming_direct_session(
                 }
             };
 
+            let (norm_reply_id, norm_reply_preview) = normalize_reply_metadata(
+                payload.reply_to_id.as_deref(),
+                payload.reply_to_preview.as_deref(),
+            );
+
             let record = ChatRecord {
                 id: payload.id.clone(),
                 peer_fingerprint: peer_fp.clone(),
@@ -1527,6 +1619,8 @@ async fn handle_incoming_direct_session(
                 sha256: None,
                 ts: payload.ts,
                 status: "received".to_string(),
+                reply_to_id: norm_reply_id.clone(),
+                reply_to_preview: norm_reply_preview.clone(),
             };
 
             let active_key = storage_key.read().ok().and_then(|g| g.clone());
@@ -1563,6 +1657,8 @@ async fn handle_incoming_direct_session(
                     peer_name,
                     text: payload.text,
                     ts: payload.ts,
+                    reply_to_id: norm_reply_id,
+                    reply_to_preview: norm_reply_preview,
                 },
             );
         }
@@ -1776,6 +1872,8 @@ async fn handle_incoming_direct_session(
                 sha256: Some(actual_sha256.clone()),
                 ts: start.ts,
                 status: "received".to_string(),
+                reply_to_id: None,
+                reply_to_preview: None,
             };
 
             let active_key = storage_key.read().ok().and_then(|g| g.clone());

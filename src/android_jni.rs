@@ -647,3 +647,63 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeGetCu
         Ok(json_ok(serde_json::json!({ "customRelayUrl": active_url })))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSendDirectTextReply(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    contact_name: JString<'_>,
+    text: JString<'_>,
+    reply_to_id: JString<'_>,
+    reply_to_preview: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let contact = read_jstring_req(env, &contact_name, "contactName")?;
+        let msg = read_jstring_req(env, &text, "text")?;
+        let rep_id = read_jstring_opt(env, &reply_to_id)?;
+        let rep_preview = read_jstring_opt(env, &reply_to_preview)?;
+        let raw = engine.send_direct_text_with_reply(
+            &contact,
+            &msg,
+            rep_id.as_deref(),
+            rep_preview.as_deref(),
+        )?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeDeleteChatMessage(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fingerprint: JString<'_>,
+    message_id: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let peer_fp = read_jstring_req(env, &peer_fingerprint, "peerFingerprint")?;
+        let msg_id = read_jstring_req(env, &message_id, "messageId")?;
+        let deleted = engine.delete_chat_message(&peer_fp, &msg_id)?;
+        Ok(json_ok(deleted))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeRenameContact(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fp_or_name: JString<'_>,
+    new_alias: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let query = read_jstring_req(env, &peer_fp_or_name, "peerFpOrName")?;
+        let alias = read_jstring_opt(env, &new_alias)?;
+        let raw = engine.rename_contact(&query, alias.as_deref())?;
+        Ok(json_ok_raw(&raw))
+    })
+}
