@@ -188,7 +188,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var listenStatusBadge: TextView
 
     // Live Network / Relay Health & Debug Log UI
-    private var netTransportLabel: String = "กำลังตรวจ..."
+    private var netTransportLabel: String = AppLang.tr("กำลังตรวจ...", "Checking...")
     private var hasValidatedInternet: Boolean = true
     private var relayConnected: Boolean = false
     private var relayUrlText: String = ""
@@ -254,6 +254,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clearReceivedFilesBtn: Button
     private lateinit var renameInput: EditText
     private lateinit var bootStatusText: TextView
+    private lateinit var langSwitchBadge: TextView
+    private lateinit var languageSettingBtn: Button
     private lateinit var backgroundSetupBanner: LinearLayout
     private lateinit var backgroundSetupBannerTitle: TextView
     private lateinit var backgroundSetupBannerDesc: TextView
@@ -313,7 +315,12 @@ class MainActivity : AppCompatActivity() {
         val micGranted = results[Manifest.permission.RECORD_AUDIO]
             ?: hasMicPermission()
         if (!micGranted) {
-            toast("จำเป็นต้องอนุญาตไมโครโฟนเพื่อใช้สายสนทนา")
+            toast(
+                AppLang.tr(
+                    "จำเป็นต้องอนุญาตไมโครโฟนเพื่อใช้สายสนทนา",
+                    "Microphone permission is required for voice calls",
+                )
+            )
         }
     }
 
@@ -332,19 +339,19 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
-        toast("กำลังถอดรหัส QR จากรูปภาพ...")
+        toast(AppLang.tr("กำลังถอดรหัส QR จากรูปภาพ...", "Decoding QR from image..."))
         worker.execute {
             val decoded = ScanQrActivity.decodeQrFromUri(applicationContext, uri)?.trim()
             runOnUiThread {
                 when {
                     decoded.isNullOrEmpty() -> {
-                        toast("ไม่พบ QR Code ในรูปภาพที่เลือก")
+                        toast(AppLang.tr("ไม่พบ QR Code ในรูปภาพที่เลือก", "No QR Code found in selected image"))
                     }
                     decoded.startsWith(ScanQrActivity.TALK1_PREFIX) -> {
                         handleIncomingEcho1CodeFromPicker(decoded)
                     }
                     else -> {
-                        toast("QR ในรูปไม่ใช่โค้ด ECHO1. ของ p2pecho")
+                        toast(AppLang.tr("QR ในรูปไม่ใช่โค้ด ECHO1. ของ p2pecho", "Selected QR is not a p2pecho ECHO1. code"))
                     }
                 }
             }
@@ -373,7 +380,11 @@ class MainActivity : AppCompatActivity() {
             photoFile.delete()
             return@registerForActivityResult
         }
-        sendDirectLocalTempFile(targetContact, photoFile, "ส่งรูปถ่ายแล้ว")
+        sendDirectLocalTempFile(
+            targetContact,
+            photoFile,
+            AppLang.tr("ส่งรูปถ่ายแล้ว", "Photo sent"),
+        )
     }
 
     private val cameraPermissionForChatLauncher = registerForActivityResult(
@@ -382,7 +393,7 @@ class MainActivity : AppCompatActivity() {
         if (granted) {
             launchDirectChatCamera()
         } else {
-            toast("ต้องอนุญาตสิทธิ์กล้องเพื่อถ่ายรูป")
+            toast(AppLang.tr("ต้องอนุญาตสิทธิ์กล้องเพื่อถ่ายรูป", "Camera permission is required to take photos"))
         }
     }
 
@@ -407,7 +418,7 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             pendingCameraPhotoFile?.delete()
             pendingCameraPhotoFile = null
-            toast("เปิดกล้องไม่สำเร็จ: ${e.message}")
+            toast(AppLang.tr("เปิดกล้องไม่สำเร็จ: ${e.message}", "Failed to open camera: ${e.message}"))
         }
     }
 
@@ -419,10 +430,10 @@ class MainActivity : AppCompatActivity() {
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) {
             tempFile.delete()
-            toast("ระบบยังไม่พร้อมใช้งาน")
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
             return
         }
-        toast("กำลังส่งรูปถ่าย...")
+        toast(AppLang.tr("กำลังส่งรูปถ่าย...", "Sending photo..."))
         worker.execute {
             val raw = try {
                 NativeTalkBridge.nativeSendDirectFile(handle, contact.name, tempFile.absolutePath)
@@ -443,7 +454,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("ส่งรูปไม่สำเร็จ: ${parsed.error}")
+                        toast(AppLang.tr("ส่งรูปไม่สำเร็จ: ${parsed.error}", "Failed to send photo: ${parsed.error}"))
                     }
                 }
             }
@@ -533,8 +544,10 @@ class MainActivity : AppCompatActivity() {
             val elapsedSec = ((SystemClock.elapsedRealtime() - voiceNoteStartedAtElapsedMs) / 1000L)
                 .coerceAtLeast(0L)
             if (::directChatRecordSendPill.isInitialized) {
-                directChatRecordSendPill.text =
-                    "🔴 กำลังอัด ${formatShortDurationSec(elapsedSec)} · แตะเพื่อส่ง"
+                directChatRecordSendPill.text = AppLang.tr(
+                    "🔴 กำลังอัด ${formatShortDurationSec(elapsedSec)} · แตะเพื่อส่ง",
+                    "🔴 Recording ${formatShortDurationSec(elapsedSec)} · Tap to send",
+                )
             }
             mainHandler.postDelayed(this, TIMER_INTERVAL_MS)
         }
@@ -542,6 +555,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLang.init(applicationContext)
         detectedMissedBootThisLaunch = CallForegroundService.wasBootAutoStartMissed(applicationContext)
         CallForegroundService.recordUiSessionBootCount(applicationContext)
         applyLockScreenWakeupFlags()
@@ -554,7 +568,7 @@ class MainActivity : AppCompatActivity() {
 
         TalkEngineManager.onExternalHangupCallback = {
             runOnUiThread {
-                hideCallOverlay("วางสายจากการแจ้งเตือนแล้ว")
+                hideCallOverlay(AppLang.tr("วางสายจากการแจ้งเตือนแล้ว", "Call ended from notification"))
             }
         }
         TalkEngineManager.setOnAudioRouteChangedListener {
@@ -588,8 +602,10 @@ class MainActivity : AppCompatActivity() {
         updateNetworkAndDebugUi()
         refreshBackgroundSetupBanner()
         if (::bootStatusText.isInitialized) {
-            bootStatusText.text =
-                "สถานะบูตล่าสุด: ${CallForegroundService.getLastBootStatus(applicationContext)}"
+            bootStatusText.text = AppLang.tr(
+                "สถานะบูตล่าสุด: ${CallForegroundService.getLastBootStatus(applicationContext)}",
+                "Last boot status: ${CallForegroundService.getLastBootStatus(applicationContext)}",
+            )
         }
         renderContactListFromCache()
         syncCallControlsUi()
@@ -605,7 +621,7 @@ class MainActivity : AppCompatActivity() {
             callOverlay.visibility != View.VISIBLE &&
             (!::directChatOverlay.isInitialized || directChatOverlay.visibility != View.VISIBLE)
         ) {
-            val peer = TalkEngineManager.activePeerName ?: "คู่สาย"
+            val peer = TalkEngineManager.activePeerName ?: AppLang.tr("คู่สาย", "Peer")
             showActiveCallOverlay(peer, isDialing = false)
             startCallTimerIfNeeded()
         }
@@ -649,7 +665,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (callOverlay.visibility == View.VISIBLE) {
-                    toast("กดปุ่มวางสายเพื่อจบการสนทนา")
+                    toast(AppLang.tr("กดปุ่มวางสายเพื่อจบการสนทนา", "Tap Hangup to end the call"))
                     return
                 }
                 if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
@@ -699,7 +715,7 @@ class MainActivity : AppCompatActivity() {
     // Engine Initialization & Auto-Listen
     // -------------------------------------------------------------------------
     private fun initializeEngineAsync() {
-        listenStatusBadge.text = "กำลังเตรียมระบบ..."
+        listenStatusBadge.text = AppLang.tr("กำลังเตรียมระบบ...", "Starting...")
         listenStatusBadge.setTextColor(COL_ACCENT)
         worker.execute {
             val res = TalkEngineManager.ensureInitialized(applicationContext)
@@ -732,7 +748,12 @@ class MainActivity : AppCompatActivity() {
                         refreshContactsAsync()
                         refreshNetworkHealthAsync(forceNotifyChange = false)
                         if (listenError != null) {
-                            toast("เปิดรับสายอัตโนมัติไม่สำเร็จ: $listenError")
+                            toast(
+                                AppLang.tr(
+                                    "เปิดรับสายอัตโนมัติไม่สำเร็จ: $listenError",
+                                    "Auto-standby failed: $listenError",
+                                )
+                            )
                         }
                         if (pendingAutoAcceptIncoming && !TalkEngineManager.inCall) {
                             pendingAutoAcceptIncoming = false
@@ -744,10 +765,10 @@ class MainActivity : AppCompatActivity() {
                 },
                 onFailure = { err ->
                     runOnUiThread {
-                        listenStatusBadge.text = "○ ระบบขัดข้อง"
+                        listenStatusBadge.text = AppLang.tr("○ ระบบขัดข้อง", "○ Engine Error")
                         listenStatusBadge.setTextColor(COL_DANGER)
                         listenStatusBadge.background = pillDrawable(COL_SURFACE_ALT, COL_DANGER)
-                        toast("เริ่มต้นระบบไม่สำเร็จ: ${err.message}")
+                        toast(AppLang.tr("เริ่มต้นระบบไม่สำเร็จ: ${err.message}", "Init failed: ${err.message}"))
                     }
                 }
             )
@@ -757,7 +778,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleListenState(enable: Boolean? = null) {
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) {
-            toast("ระบบยังไม่พร้อมใช้งาน")
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
             return
         }
         val nextEnable = enable ?: !TalkEngineManager.isListening
@@ -786,11 +807,19 @@ class MainActivity : AppCompatActivity() {
                         }
                         updateListenBadgeUi()
                         refreshNetworkHealthAsync(forceNotifyChange = nextEnable)
-                        toast(if (nextEnable) "เปิดโหมดพร้อมรับสายแล้ว" else "ปิดรับสายชั่วคราว")
+                        toast(
+                            if (nextEnable) AppLang.tr("เปิดโหมดพร้อมรับสายแล้ว", "Standby mode enabled")
+                            else AppLang.tr("ปิดรับสายชั่วคราว", "Standby paused"),
+                        )
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         updateListenBadgeUi()
-                        toast("เปลี่ยนสถานะรับสายไม่สำเร็จ: ${parsed.error}")
+                        toast(
+                            AppLang.tr(
+                                "เปลี่ยนสถานะรับสายไม่สำเร็จ: ${parsed.error}",
+                                "Failed to toggle standby: ${parsed.error}",
+                            )
+                        )
                     }
                 }
             }
@@ -800,24 +829,24 @@ class MainActivity : AppCompatActivity() {
     private fun updateListenBadgeUi() {
         if (TalkEngineManager.engineHandle == 0L) return
         if (!TalkEngineManager.isListening) {
-            listenStatusBadge.text = "○ ปิดรับสาย"
+            listenStatusBadge.text = AppLang.tr("○ ปิดรับสาย", "○ Standby Off")
             listenStatusBadge.setTextColor(COL_SUBTEXT)
             listenStatusBadge.background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
             return
         }
         when {
             !hasValidatedInternet -> {
-                listenStatusBadge.text = "○ ไม่มีเน็ต"
+                listenStatusBadge.text = AppLang.tr("○ ไม่มีเน็ต", "○ Offline")
                 listenStatusBadge.setTextColor(COL_DANGER)
                 listenStatusBadge.background = pillDrawable(0xFF2D1219.toInt(), COL_DANGER)
             }
             relayConnected -> {
-                listenStatusBadge.text = "● พร้อมรับสาย"
+                listenStatusBadge.text = AppLang.tr("● พร้อมรับสาย", "● Ready")
                 listenStatusBadge.setTextColor(COL_EMERALD)
                 listenStatusBadge.background = pillDrawable(COL_EMERALD_BG, COL_EMERALD)
             }
             else -> {
-                listenStatusBadge.text = "● กำลังต่อ Relay..."
+                listenStatusBadge.text = AppLang.tr("● กำลังต่อ Relay...", "● Relaying...")
                 listenStatusBadge.setTextColor(COL_AMBER)
                 listenStatusBadge.background = pillDrawable(0xFF2B210B.toInt(), COL_AMBER)
             }
@@ -827,20 +856,20 @@ class MainActivity : AppCompatActivity() {
     private fun queryAndroidNetworkState(): Pair<Boolean, String> {
         return try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return false to "ไม่พบตัวจัดการเน็ต"
-            val net = cm.activeNetwork ?: return false to "ไม่มีเน็ต"
-            val caps = cm.getNetworkCapabilities(net) ?: return false to "ไม่มีเน็ต"
+                ?: return false to AppLang.tr("ไม่พบตัวจัดการเน็ต", "No network manager")
+            val net = cm.activeNetwork ?: return false to AppLang.tr("ไม่มีเน็ต", "Offline")
+            val caps = cm.getNetworkCapabilities(net) ?: return false to AppLang.tr("ไม่มีเน็ต", "Offline")
             val hasNet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             val transport = when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "4G/5G"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "LAN"
-                else -> "อื่นๆ"
+                else -> AppLang.tr("อื่นๆ", "Other")
             }
-            hasNet to (if (hasNet) transport else "ไม่มีเน็ต ($transport)")
+            hasNet to (if (hasNet) transport else AppLang.tr("ไม่มีเน็ต ($transport)", "Offline ($transport)"))
         } catch (_: Exception) {
-            true to "ไม่ทราบ"
+            true to AppLang.tr("ไม่ทราบ", "Unknown")
         }
     }
 
@@ -894,12 +923,18 @@ class MainActivity : AppCompatActivity() {
     private fun updateNetworkAndDebugUi() {
         if (::netHealthStatusText.isInitialized) {
             val relayLabel = when {
-                !hasValidatedInternet -> "ขาดการเชื่อมต่ออินเทอร์เน็ต"
-                relayConnected -> "เชื่อมต่อแล้ว (${relayUrlText.ifBlank { "Home Relay" }})"
-                relayLastError.isNotBlank() -> "ยังไม่ติด ($relayLastError)"
-                else -> "กำลังเชื่อมต่อ Relay..."
+                !hasValidatedInternet -> AppLang.tr("ขาดการเชื่อมต่ออินเทอร์เน็ต", "No internet connection")
+                relayConnected -> AppLang.tr(
+                    "เชื่อมต่อแล้ว (${relayUrlText.ifBlank { "Home Relay" }})",
+                    "Connected (${relayUrlText.ifBlank { "Home Relay" }})",
+                )
+                relayLastError.isNotBlank() -> AppLang.tr("ยังไม่ติด ($relayLastError)", "Disconnected ($relayLastError)")
+                else -> AppLang.tr("กำลังเชื่อมต่อ Relay...", "Connecting to Relay...")
             }
-            netHealthStatusText.text = "เครือข่าย: $netTransportLabel\nRelay: $relayLabel"
+            netHealthStatusText.text = AppLang.tr(
+                "เครือข่าย: $netTransportLabel\nRelay: $relayLabel",
+                "Network: $netTransportLabel\nRelay: $relayLabel",
+            )
             netHealthStatusText.setTextColor(
                 when {
                     !hasValidatedInternet -> COL_DANGER
@@ -912,9 +947,9 @@ class MainActivity : AppCompatActivity() {
             val on = DebugLogStore.enabled
             val count = DebugLogStore.lineCount()
             debugLogToggleBtn.text = if (on) {
-                "🐞 Debug Log: เปิด ($count บรรทัด)"
+                AppLang.tr("🐞 Debug Log: เปิด ($count บรรทัด)", "🐞 Debug Log: ON ($count lines)")
             } else {
-                "🐞 Debug Log: ปิด ($count บรรทัด)"
+                AppLang.tr("🐞 Debug Log: ปิด ($count บรรทัด)", "🐞 Debug Log: OFF ($count lines)")
             }
             debugLogToggleBtn.setTextColor(if (on) COL_EMERALD else COL_SUBTEXT)
             debugLogToggleBtn.background = if (on) {
@@ -950,9 +985,9 @@ class MainActivity : AppCompatActivity() {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(shareIntent, "แชร์ Debug Log"))
+            startActivity(Intent.createChooser(shareIntent, AppLang.tr("แชร์ Debug Log", "Share Debug Log")))
         } catch (e: Exception) {
-            toast("แชร์ Debug Log ไม่สำเร็จ: ${e.message}")
+            toast(AppLang.tr("แชร์ Debug Log ไม่สำเร็จ: ${e.message}", "Failed to share Debug Log: ${e.message}"))
         }
     }
 
@@ -999,15 +1034,29 @@ class MainActivity : AppCompatActivity() {
             setTextColor(COL_TEXT)
         }
         val appSub = TextView(this).apply {
-            text = "โทรและแชทเข้ารหัสควอนตัม 1:1"
+            text = AppLang.tr("โทรและแชทเข้ารหัสควอนตัม 1:1", "PQ-Hybrid 1:1 Calls & Chat")
             textSize = 12f
             setTextColor(COL_SUBTEXT)
         }
         titleCol.addView(appTitle)
         titleCol.addView(appSub)
 
+        langSwitchBadge = TextView(this).apply {
+            text = "🌐 ${AppLang.shortBadge()}"
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener { showLanguagePickerDialog() }
+        }
+
         listenStatusBadge = TextView(this).apply {
-            text = "กำลังเตรียมระบบ..."
+            text = AppLang.tr("กำลังเตรียมระบบ...", "Starting...")
             textSize = 12f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_ACCENT)
@@ -1017,6 +1066,7 @@ class MainActivity : AppCompatActivity() {
         }
         headerRow.addView(brandLogoView)
         headerRow.addView(titleCol)
+        headerRow.addView(langSwitchBadge)
         headerRow.addView(listenStatusBadge)
         mainHomeLayout.addView(headerRow)
 
@@ -1030,8 +1080,8 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(12) }
         }
-        tabBtnContacts = makeTabButton("รายชื่อ") { selectTab(0) }
-        tabBtnMe = makeTabButton("QR ของฉัน") { selectTab(1) }
+        tabBtnContacts = makeTabButton(AppLang.tr("รายชื่อ", "Contacts")) { selectTab(0) }
+        tabBtnMe = makeTabButton(AppLang.tr("QR ของฉัน", "My QR")) { selectTab(1) }
         tabBar.addView(tabBtnContacts)
         tabBar.addView(tabBtnMe)
         mainHomeLayout.addView(tabBar)
@@ -1099,13 +1149,19 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         backgroundSetupBannerTitle = TextView(this).apply {
-            text = "⚠️ ตั้งค่าการทำงานพื้นหลังเพื่อให้รับสายได้ตลอด (แม้ปิดจอ/รีบูต)"
+            text = AppLang.tr(
+                "⚠️ ตั้งค่าการทำงานพื้นหลังเพื่อให้รับสายได้ตลอด (แม้ปิดจอ/รีบูต)",
+                "⚠️ Configure background execution to receive calls reliably",
+            )
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_AMBER)
         }
         backgroundSetupBannerDesc = TextView(this).apply {
-            text = "แตะ \"ตั้งค่า\" เพื่อตรวจสิทธิ์แบตเตอรี่ การแจ้งเตือน และเปิดใช้งานอัตโนมัติ (Auto-launch)"
+            text = AppLang.tr(
+                "แตะ \"ตั้งค่า\" เพื่อตรวจสิทธิ์แบตเตอรี่ การแจ้งเตือน และเปิดใช้งานอัตโนมัติ (Auto-launch)",
+                "Tap \"Setup\" to check battery, notifications, and Auto-launch settings",
+            )
             textSize = 12f
             setTextColor(COL_TEXT)
             layoutParams = LinearLayout.LayoutParams(
@@ -1121,7 +1177,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) }
         }
-        val bannerLaterBtn = makeActionButton("ไว้ทีหลัง", COL_SURFACE_ALT, COL_SUBTEXT).apply {
+        val bannerLaterBtn = makeActionButton(AppLang.tr("ไว้ทีหลัง", "Later"), COL_SURFACE_ALT, COL_SUBTEXT).apply {
             textSize = 12f
             setPadding(dp(10), dp(6), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(
@@ -1133,7 +1189,7 @@ class MainActivity : AppCompatActivity() {
                 backgroundSetupBanner.visibility = View.GONE
             }
         }
-        val bannerSetupBtn = makeActionButton("ตั้งค่า", COL_AMBER, COL_BG).apply {
+        val bannerSetupBtn = makeActionButton(AppLang.tr("ตั้งค่า", "Setup"), COL_AMBER, COL_BG).apply {
             textSize = 12f
             setTypeface(Typeface.DEFAULT_BOLD)
             setPadding(dp(14), dp(6), dp(14), dp(6))
@@ -1152,7 +1208,7 @@ class MainActivity : AppCompatActivity() {
 
         // Prominent "+ เพิ่มเพื่อน" CTA Button
         val addFriendBtn = Button(this).apply {
-            text = "+ เพิ่มเพื่อน"
+            text = AppLang.tr("+ เพิ่มเพื่อน", "+ Add Friend")
             isAllCaps = false
             textSize = 16f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -1167,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(addFriendBtn)
 
-        contactsCountLabel = makeSectionTitle("รายชื่อเพื่อน").apply {
+        contactsCountLabel = makeSectionTitle(AppLang.tr("รายชื่อเพื่อน", "Contacts")).apply {
             setPadding(dp(4), dp(2), dp(4), dp(8))
         }
         col.addView(contactsCountLabel)
@@ -1200,9 +1256,9 @@ class MainActivity : AppCompatActivity() {
                         }
                         cachedContacts = list
                         contactsCountLabel.text = if (list.isEmpty()) {
-                            "รายชื่อเพื่อน"
+                            AppLang.tr("รายชื่อเพื่อน", "Contacts")
                         } else {
-                            "รายชื่อเพื่อน (${list.size})"
+                            AppLang.tr("รายชื่อเพื่อน (${list.size})", "Contacts (${list.size})")
                         }
 
                         if (list.isEmpty()) {
@@ -1213,7 +1269,7 @@ class MainActivity : AppCompatActivity() {
                                 setPadding(dp(20), dp(28), dp(20), dp(28))
                             }
                             val emptyTitle = TextView(this).apply {
-                                text = "ยังไม่มีรายชื่อเพื่อน"
+                                text = AppLang.tr("ยังไม่มีรายชื่อเพื่อน", "No contacts yet")
                                 textSize = 16f
                                 setTypeface(Typeface.DEFAULT_BOLD)
                                 setTextColor(COL_TEXT)
@@ -1221,7 +1277,10 @@ class MainActivity : AppCompatActivity() {
                                 setPadding(0, 0, 0, dp(6))
                             }
                             val emptySub = TextView(this).apply {
-                                text = "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด ECHO1. ของเพื่อน"
+                                text = AppLang.tr(
+                                    "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด ECHO1. ของเพื่อน",
+                                    "Tap '+ Add Friend' above to scan a QR, pick an image, or paste a friend's ECHO1. code",
+                                )
                                 textSize = 13f
                                 setTextColor(COL_SUBTEXT)
                                 gravity = Gravity.CENTER
@@ -1237,7 +1296,12 @@ class MainActivity : AppCompatActivity() {
                         tryOpenPendingDirectChatFromIntent()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("โหลดรายชื่อไม่สำเร็จ: ${res.error}")
+                        toast(
+                            AppLang.tr(
+                                "โหลดรายชื่อไม่สำเร็จ: ${res.error}",
+                                "Failed to load contacts: ${res.error}",
+                            )
+                        )
                     }
                 }
             }
@@ -1248,9 +1312,9 @@ class MainActivity : AppCompatActivity() {
         if (!::contactsListContainer.isInitialized) return
         contactsListContainer.removeAllViews()
         contactsCountLabel.text = if (cachedContacts.isEmpty()) {
-            "รายชื่อเพื่อน"
+            AppLang.tr("รายชื่อเพื่อน", "Contacts")
         } else {
-            "รายชื่อเพื่อน (${cachedContacts.size})"
+            AppLang.tr("รายชื่อเพื่อน (${cachedContacts.size})", "Contacts (${cachedContacts.size})")
         }
         if (cachedContacts.isEmpty()) {
             val emptyCard = LinearLayout(this).apply {
@@ -1260,7 +1324,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(20), dp(28), dp(20), dp(28))
             }
             val emptyTitle = TextView(this).apply {
-                text = "ยังไม่มีรายชื่อเพื่อน"
+                text = AppLang.tr("ยังไม่มีรายชื่อเพื่อน", "No contacts yet")
                 textSize = 16f
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(COL_TEXT)
@@ -1268,7 +1332,10 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(6))
             }
             val emptySub = TextView(this).apply {
-                text = "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด ECHO1. ของเพื่อน"
+                text = AppLang.tr(
+                    "กดปุ่ม '+ เพิ่มเพื่อน' ด้านบนเพื่อสแกน QR เลือกรูป หรือวางโค้ด ECHO1. ของเพื่อน",
+                    "Tap '+ Add Friend' above to scan a QR, pick an image, or paste a friend's ECHO1. code",
+                )
                 textSize = 13f
                 setTextColor(COL_SUBTEXT)
                 gravity = Gravity.CENTER
@@ -1336,7 +1403,7 @@ class MainActivity : AppCompatActivity() {
 
         if (displayName != contact.name && contact.name.isNotBlank()) {
             val origSub = TextView(this).apply {
-                text = "ชื่อเดิม: ${contact.name}"
+                text = AppLang.tr("ชื่อเดิม: ${contact.name}", "Original name: ${contact.name}")
                 textSize = 11f
                 setTextColor(COL_SUBTEXT)
                 maxLines = 2
@@ -1395,7 +1462,11 @@ class MainActivity : AppCompatActivity() {
 
         // Direct 1:1 Chat Button ("💬 แชท" + Unread Badge)
         val chatBtn = Button(this).apply {
-            text = if (unreadCount > 0) "💬 แชท ($unreadCount)" else "💬 แชท"
+            text = if (unreadCount > 0) {
+                AppLang.tr("💬 แชท ($unreadCount)", "💬 Chat ($unreadCount)")
+            } else {
+                AppLang.tr("💬 แชท", "💬 Chat")
+            }
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -1420,7 +1491,7 @@ class MainActivity : AppCompatActivity() {
 
         // Large Green "📞 โทร" Button
         val callBtn = Button(this).apply {
-            text = "📞 โทร"
+            text = AppLang.tr("📞 โทร", "📞 Call")
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -1466,9 +1537,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showContactOverflowMenu(anchor: View, contact: ContactSummary) {
         val popup = PopupMenu(this, anchor)
-        popup.menu.add(0, 1, 0, "แก้ชื่อเล่น")
-        popup.menu.add(0, 2, 1, "คัดลอก Fingerprint")
-        popup.menu.add(0, 3, 2, "ลบรายชื่อ")
+        popup.menu.add(0, 1, 0, AppLang.tr("แก้ชื่อเล่น", "Edit Nickname"))
+        popup.menu.add(0, 2, 1, AppLang.tr("คัดลอก Fingerprint", "Copy Fingerprint"))
+        popup.menu.add(0, 3, 2, AppLang.tr("ลบรายชื่อ", "Remove Contact"))
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showEditNicknameDialog(contact)
@@ -1480,7 +1551,7 @@ class MainActivity : AppCompatActivity() {
                             formatFingerprint(contact.peerFingerprint)
                         )
                     )
-                    toast("คัดลอก Fingerprint แล้ว")
+                    toast(AppLang.tr("คัดลอก Fingerprint แล้ว", "Fingerprint copied"))
                 }
                 3 -> confirmAndRemoveContact(contact)
             }
@@ -1496,19 +1567,21 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(18), dp(20), dp(12))
         }
         val titleTv = TextView(this).apply {
-            text = "แก้ชื่อเล่น"
+            text = AppLang.tr("แก้ชื่อเล่น", "Edit Nickname")
             textSize = 18f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
             setPadding(0, 0, 0, dp(4))
         }
         val subTv = TextView(this).apply {
-            text = "ชื่อจริงของเพื่อน: ${contact.name}"
+            text = AppLang.tr("ชื่อจริงของเพื่อน: ${contact.name}", "Peer's real name: ${contact.name}")
             textSize = 13f
             setTextColor(COL_SUBTEXT)
             setPadding(0, 0, 0, dp(12))
         }
-        val input = makeEditText("พิมพ์ชื่อเล่นใหม่ (เว้นว่างเพื่อใช้ชื่อเดิม)").apply {
+        val input = makeEditText(
+            AppLang.tr("พิมพ์ชื่อเล่นใหม่ (เว้นว่างเพื่อใช้ชื่อเดิม)", "Enter nickname (leave blank for original)"),
+        ).apply {
             setText(resolveContactDisplayName(contact))
             setSelection(text.length)
         }
@@ -1518,13 +1591,13 @@ class MainActivity : AppCompatActivity() {
 
         val dialog = AlertDialog.Builder(this)
             .setView(container)
-            .setPositiveButton("บันทึก") { _, _ ->
+            .setPositiveButton(AppLang.tr("บันทึก", "Save")) { _, _ ->
                 val newNick = input.text.toString().trim()
                 saveNicknameOverride(contact.peerFingerprint, newNick)
                 refreshContactsAsync()
-                toast("บันทึกชื่อเล่นแล้ว")
+                toast(AppLang.tr("บันทึกชื่อเล่นแล้ว", "Nickname saved"))
             }
-            .setNegativeButton("ยกเลิก", null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
             .create()
         dialog.show()
         dialog.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
@@ -1533,9 +1606,14 @@ class MainActivity : AppCompatActivity() {
     private fun confirmAndRemoveContact(contact: ContactSummary) {
         val displayName = resolveContactDisplayName(contact)
         AlertDialog.Builder(this)
-            .setTitle("ลบรายชื่อเพื่อน")
-            .setMessage("ต้องการลบ \"$displayName\" ออกจากรายชื่อหรือไม่?")
-            .setPositiveButton("ลบรายชื่อ") { _, _ ->
+            .setTitle(AppLang.tr("ลบรายชื่อเพื่อน", "Remove Contact"))
+            .setMessage(
+                AppLang.tr(
+                    "ต้องการลบ \"$displayName\" ออกจากรายชื่อหรือไม่?",
+                    "Remove \"$displayName\" from your contacts?",
+                )
+            )
+            .setPositiveButton(AppLang.tr("ลบรายชื่อ", "Remove")) { _, _ ->
                 val handle = TalkEngineManager.engineHandle
                 if (handle == 0L) return@setPositiveButton
                 worker.execute {
@@ -1546,17 +1624,22 @@ class MainActivity : AppCompatActivity() {
                         when (res) {
                             is NativeTalkBridge.JniResult.Ok -> {
                                 saveNicknameOverride(contact.peerFingerprint, "")
-                                toast("ลบ $displayName แล้ว")
+                                toast(AppLang.tr("ลบ $displayName แล้ว", "Removed $displayName"))
                                 refreshContactsAsync()
                             }
                             is NativeTalkBridge.JniResult.Err -> {
-                                toast("ลบรายชื่อไม่สำเร็จ: ${res.error}")
+                                toast(
+                                    AppLang.tr(
+                                        "ลบรายชื่อไม่สำเร็จ: ${res.error}",
+                                        "Failed to remove contact: ${res.error}",
+                                    )
+                                )
                             }
                         }
                     }
                 }
             }
-            .setNegativeButton("ยกเลิก", null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
             .show()
     }
 
@@ -1590,7 +1673,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(12))
         }
         val titleTv = TextView(this).apply {
-            text = "+ เพิ่มเพื่อน"
+            text = AppLang.tr("+ เพิ่มเพื่อน", "+ Add Friend")
             textSize = 19f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -1613,13 +1696,13 @@ class MainActivity : AppCompatActivity() {
         container.addView(headerRow)
 
         // 3 Channel Buttons
-        val cameraBtn = makeChannelOptionButton("📷 สแกน QR ด้วยกล้อง") {
+        val cameraBtn = makeChannelOptionButton(AppLang.tr("📷 สแกน QR ด้วยกล้อง", "📷 Scan QR with Camera")) {
             scanQrLauncher.launch(Intent(this, ScanQrActivity::class.java))
         }
-        val galleryBtn = makeChannelOptionButton("🖼️ เลือกรูป QR จากเครื่อง") {
+        val galleryBtn = makeChannelOptionButton(AppLang.tr("🖼️ เลือกรูป QR จากเครื่อง", "🖼️ Pick QR from Gallery")) {
             pickGalleryQrLauncher.launch("image/*")
         }
-        val pasteBtn = makeChannelOptionButton("📋 วางโค้ด ECHO1.") {
+        val pasteBtn = makeChannelOptionButton(AppLang.tr("📋 วางโค้ด ECHO1.", "📋 Paste ECHO1. Code")) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
             if (!clipText.isNullOrEmpty()) {
@@ -1627,7 +1710,12 @@ class MainActivity : AppCompatActivity() {
                 activeDialogEcho1Input?.setSelection(clipText.length)
             } else {
                 activeDialogEcho1Input?.requestFocus()
-                toast("คลิปบอร์ดว่าง — พิมพ์หรือวางโค้ดในช่องด้านล่างได้")
+                toast(
+                    AppLang.tr(
+                        "คลิปบอร์ดว่าง — พิมพ์หรือวางโค้ดในช่องด้านล่างได้",
+                        "Clipboard is empty — type or paste the code below",
+                    )
+                )
             }
         }
 
@@ -1637,7 +1725,10 @@ class MainActivity : AppCompatActivity() {
 
         // Decoded Peer Preview Banner
         val decodedPreviewTv = TextView(this).apply {
-            text = "เลือกช่องทางด้านบน หรือวางโค้ด ECHO1. ด้านล่าง"
+            text = AppLang.tr(
+                "เลือกช่องทางด้านบน หรือวางโค้ด ECHO1. ด้านล่าง",
+                "Choose an option above or paste an ECHO1. code below",
+            )
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_SUBTEXT)
@@ -1653,7 +1744,7 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(decodedPreviewTv)
 
-        val echo1Input = makeEditText("โค้ด ECHO1.<payload>").apply {
+        val echo1Input = makeEditText(AppLang.tr("โค้ด ECHO1.<payload>", "ECHO1.<payload> code")).apply {
             minLines = 2
             maxLines = 3
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -1664,7 +1755,7 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(echo1Input)
 
-        val aliasInput = makeEditText("ชื่อเล่น (ไม่บังคับ)").apply {
+        val aliasInput = makeEditText(AppLang.tr("ชื่อเล่น (ไม่บังคับ)", "Nickname (optional)")).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1673,7 +1764,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(aliasInput)
 
         val saveFriendBtn = Button(this).apply {
-            text = "บันทึกเพื่อน"
+            text = AppLang.tr("บันทึกเพื่อน", "Save Friend")
             isAllCaps = false
             textSize = 15f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -1690,7 +1781,10 @@ class MainActivity : AppCompatActivity() {
         fun updateEcho1Preview(raw: String) {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) {
-                decodedPreviewTv.text = "เลือกช่องทางด้านบน หรือวางโค้ด ECHO1. ด้านล่าง"
+                decodedPreviewTv.text = AppLang.tr(
+                    "เลือกช่องทางด้านบน หรือวางโค้ด ECHO1. ด้านล่าง",
+                    "Choose an option above or paste an ECHO1. code below",
+                )
                 decodedPreviewTv.setTextColor(COL_SUBTEXT)
                 decodedPreviewTv.background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 10)
                 return
@@ -1702,15 +1796,24 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     parsed.fingerprintHex
                 }
-                decodedPreviewTv.text = "✓ พบเพื่อน: ${parsed.name} (FP: $fpShort)"
+                decodedPreviewTv.text = AppLang.tr(
+                    "✓ พบเพื่อน: ${parsed.name} (FP: $fpShort)",
+                    "✓ Found peer: ${parsed.name} (FP: $fpShort)",
+                )
                 decodedPreviewTv.setTextColor(COL_EMERALD)
                 decodedPreviewTv.background = cardDrawable(COL_EMERALD_BG, COL_EMERALD, 10)
             } else if (trimmed.startsWith(ScanQrActivity.TALK1_PREFIX)) {
-                decodedPreviewTv.text = "⚠️ รูปแบบโค้ด ECHO1. ไม่สมบูรณ์"
+                decodedPreviewTv.text = AppLang.tr(
+                    "⚠️ รูปแบบโค้ด ECHO1. ไม่สมบูรณ์",
+                    "⚠️ Incomplete ECHO1. code format",
+                )
                 decodedPreviewTv.setTextColor(COL_AMBER)
                 decodedPreviewTv.background = cardDrawable(COL_SURFACE_ALT, COL_AMBER, 10)
             } else {
-                decodedPreviewTv.text = "⚠️ โค้ดต้องขึ้นต้นด้วย ECHO1."
+                decodedPreviewTv.text = AppLang.tr(
+                    "⚠️ โค้ดต้องขึ้นต้นด้วย ECHO1.",
+                    "⚠️ Code must start with ECHO1.",
+                )
                 decodedPreviewTv.setTextColor(COL_DANGER)
                 decodedPreviewTv.background = cardDrawable(COL_SURFACE_ALT, COL_DANGER, 10)
             }
@@ -1739,12 +1842,17 @@ class MainActivity : AppCompatActivity() {
             val code = echo1Input.text.toString().trim()
             val alias = aliasInput.text.toString().trim().ifEmpty { null }
             if (code.isEmpty()) {
-                toast("กรุณาสแกน QR หรือวางโค้ด ECHO1. ก่อน")
+                toast(
+                    AppLang.tr(
+                        "กรุณาสแกน QR หรือวางโค้ด ECHO1. ก่อน",
+                        "Please scan a QR or paste an ECHO1. code first",
+                    )
+                )
                 return@setOnClickListener
             }
             val handle = TalkEngineManager.engineHandle
             if (handle == 0L) {
-                toast("ระบบยังไม่พร้อมใช้งาน")
+                toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
                 return@setOnClickListener
             }
             saveFriendBtn.isEnabled = false
@@ -1761,11 +1869,11 @@ class MainActivity : AppCompatActivity() {
                                 saveNicknameOverride(added.peerFingerprint, alias)
                             }
                             dialog.dismiss()
-                            toast("เพิ่มเพื่อน ${added.effectiveName} แล้ว")
+                            toast(AppLang.tr("เพิ่มเพื่อน ${added.effectiveName} แล้ว", "Added ${added.effectiveName}"))
                             refreshContactsAsync()
                         }
                         is NativeTalkBridge.JniResult.Err -> {
-                            toast("เพิ่มเพื่อนไม่สำเร็จ: ${res.error}")
+                            toast(AppLang.tr("เพิ่มเพื่อนไม่สำเร็จ: ${res.error}", "Failed to add friend: ${res.error}"))
                         }
                     }
                 }
@@ -1870,7 +1978,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val yourNameLabel = TextView(this).apply {
-            text = "ชื่อของคุณ"
+            text = AppLang.tr("ชื่อของคุณ", "Your Name")
             textSize = 12f
             setTextColor(COL_SUBTEXT)
             gravity = Gravity.CENTER
@@ -1878,7 +1986,7 @@ class MainActivity : AppCompatActivity() {
         mainQrCard.addView(yourNameLabel)
 
         meNameText = TextView(this).apply {
-            text = "กำลังโหลด..."
+            text = AppLang.tr("กำลังโหลด...", "Loading...")
             textSize = 22f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -1898,13 +2006,16 @@ class MainActivity : AppCompatActivity() {
         }
         meQrImageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "QR Code ของฉัน (ECHO1.)"
+            contentDescription = AppLang.tr("QR Code ของฉัน (ECHO1.)", "My QR Code (ECHO1.)")
         }
         qrFrame.addView(meQrImageView)
         mainQrCard.addView(qrFrame)
 
         val scanHint = TextView(this).apply {
-            text = "ให้เพื่อนสแกน QR นี้ หรือส่งโค้ดเพื่อเชื่อมต่อแบบเข้ารหัส"
+            text = AppLang.tr(
+                "ให้เพื่อนสแกน QR นี้ หรือส่งโค้ดเพื่อเชื่อมต่อแบบเข้ารหัส",
+                "Have your friend scan this QR or share your code for encrypted pairing",
+            )
             textSize = 12f
             setTextColor(COL_SUBTEXT)
             gravity = Gravity.CENTER
@@ -1920,7 +2031,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
-        val copyBtn = makeActionButton("📋 คัดลอกโค้ด", COL_ACCENT, COL_BG).apply {
+        val copyBtn = makeActionButton(AppLang.tr("📋 คัดลอกโค้ด", "📋 Copy Code"), COL_ACCENT, COL_BG).apply {
             textSize = 14f
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1929,10 +2040,10 @@ class MainActivity : AppCompatActivity() {
                 val code = currentIdentity?.echo1 ?: return@setOnClickListener
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("p2pecho pairing code", code))
-                toast("คัดลอกโค้ด ECHO1. แล้ว")
+                toast(AppLang.tr("คัดลอกโค้ด ECHO1. แล้ว", "ECHO1. code copied"))
             }
         }
-        val shareBtn = makeActionButton("📤 แชร์", COL_SURFACE_ALT, COL_TEXT).apply {
+        val shareBtn = makeActionButton(AppLang.tr("📤 แชร์", "📤 Share"), COL_SURFACE_ALT, COL_TEXT).apply {
             textSize = 14f
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1943,7 +2054,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(Intent.EXTRA_SUBJECT, "p2pecho PQ-Hybrid Pairing Code")
                     putExtra(Intent.EXTRA_TEXT, code)
                 }
-                startActivity(Intent.createChooser(sendIntent, "แชร์โค้ด ECHO1."))
+                startActivity(Intent.createChooser(sendIntent, AppLang.tr("แชร์โค้ด ECHO1.", "Share ECHO1. Code")))
             }
         }
         btnRow.addView(copyBtn)
@@ -1959,7 +2070,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(2), 0, dp(2))
         }
         val advTitle = TextView(this).apply {
-            text = "⚙️ ข้อมูลขั้นสูง (Advanced)"
+            text = AppLang.tr("⚙️ ข้อมูลขั้นสูง (Advanced)", "⚙️ Advanced Settings")
             textSize = 14f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -2003,7 +2114,7 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(meEndpointText)
 
-        advancedContentContainer.addView(makeFieldLabel("โค้ด ECHO1. ตัวเต็ม"))
+        advancedContentContainer.addView(makeFieldLabel(AppLang.tr("โค้ด ECHO1. ตัวเต็ม", "Full ECHO1. Code")))
         meEcho1CodeText = TextView(this).apply {
             text = "ECHO1.--"
             textSize = 11f
@@ -2022,7 +2133,9 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(meEcho1CodeText)
 
-        advancedContentContainer.addView(makeFieldLabel("เปลี่ยนชื่อแสดงผล / สร้างกุญแจใหม่"))
+        advancedContentContainer.addView(
+            makeFieldLabel(AppLang.tr("เปลี่ยนชื่อแสดงผล / สร้างกุญแจใหม่", "Change Display Name / Regenerate Key"))
+        )
         val renameRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2031,11 +2144,11 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(4) }
         }
-        renameInput = makeEditText("ชื่อใหม่ (เช่น Sutipong)").apply {
+        renameInput = makeEditText(AppLang.tr("ชื่อใหม่ (เช่น Sutipong)", "New name (e.g. Alice)")).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { rightMargin = dp(8) }
         }
-        val regenBtn = makeActionButton("สร้าง ID ใหม่", COL_SURFACE_ALT, COL_AMBER).apply {
+        val regenBtn = makeActionButton(AppLang.tr("สร้าง ID ใหม่", "Regenerate ID"), COL_SURFACE_ALT, COL_AMBER).apply {
             setOnClickListener { confirmAndRegenerateIdentity() }
         }
         renameRow.addView(renameInput)
@@ -2043,7 +2156,7 @@ class MainActivity : AppCompatActivity() {
         advancedContentContainer.addView(renameRow)
 
         val batteryOptBtn = makeActionButton(
-            "🔋 ตั้งค่าทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)",
+            AppLang.tr("🔋 ตั้งค่าทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)", "🔋 Background & Battery Setup"),
             COL_SURFACE_ALT,
             COL_ACCENT,
         ).apply {
@@ -2059,7 +2172,11 @@ class MainActivity : AppCompatActivity() {
 
         val initialAutoStart = CallForegroundService.isAutoStartEnabled(applicationContext)
         val autoStartToggleBtn = makeActionButton(
-            if (initialAutoStart) "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: เปิด" else "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: ปิด",
+            if (initialAutoStart) {
+                AppLang.tr("🚀 เปิดรับสายอัตโนมัติหลังรีบูต: เปิด", "🚀 Auto-start after reboot: ON")
+            } else {
+                AppLang.tr("🚀 เปิดรับสายอัตโนมัติหลังรีบูต: ปิด", "🚀 Auto-start after reboot: OFF")
+            },
             COL_SURFACE_ALT,
             if (initialAutoStart) COL_EMERALD else COL_MUTED,
         ).apply {
@@ -2072,19 +2189,26 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val next = !CallForegroundService.isAutoStartEnabled(applicationContext)
                 CallForegroundService.setAutoStartEnabled(applicationContext, next)
-                text = if (next) "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: เปิด" else "🚀 เปิดรับสายอัตโนมัติหลังรีบูต: ปิด"
+                text = if (next) {
+                    AppLang.tr("🚀 เปิดรับสายอัตโนมัติหลังรีบูต: เปิด", "🚀 Auto-start after reboot: ON")
+                } else {
+                    AppLang.tr("🚀 เปิดรับสายอัตโนมัติหลังรีบูต: ปิด", "🚀 Auto-start after reboot: OFF")
+                }
                 setTextColor(if (next) COL_EMERALD else COL_MUTED)
                 DebugLogStore.log("BOOT", "autoStart=$next")
                 toast(
-                    if (next) "เปิดรับสายอัตโนมัติหลังรีบูตแล้ว"
-                    else "ปิดรับสายอัตโนมัติหลังรีบูตแล้ว",
+                    if (next) AppLang.tr("เปิดรับสายอัตโนมัติหลังรีบูตแล้ว", "Auto-start after reboot enabled")
+                    else AppLang.tr("ปิดรับสายอัตโนมัติหลังรีบูตแล้ว", "Auto-start after reboot disabled"),
                 )
             }
         }
         advancedContentContainer.addView(autoStartToggleBtn)
 
         bootStatusText = TextView(this).apply {
-            text = "สถานะบูตล่าสุด: ${CallForegroundService.getLastBootStatus(applicationContext)}"
+            text = AppLang.tr(
+                "สถานะบูตล่าสุด: ${CallForegroundService.getLastBootStatus(applicationContext)}",
+                "Last boot status: ${CallForegroundService.getLastBootStatus(applicationContext)}",
+            )
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(COL_SUBTEXT)
@@ -2095,14 +2219,32 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(bootStatusText)
 
+        languageSettingBtn = makeActionButton(
+            AppLang.tr(
+                "🌐 ภาษา: ${AppLang.modeDisplayLabel(applicationContext)}",
+                "🌐 Language: ${AppLang.modeDisplayLabel(applicationContext)}",
+            ),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+            setOnClickListener { showLanguagePickerDialog() }
+        }
+        advancedContentContainer.addView(languageSettingBtn)
+
         // L4: Storage usage & cleanup for received_files
         advancedContentContainer.addView(
-            makeFieldLabel("พื้นที่จัดเก็บไฟล์ที่รับมา (received_files)").apply {
+            makeFieldLabel(AppLang.tr("พื้นที่จัดเก็บไฟล์ที่รับมา (received_files)", "Received Files Storage (received_files)")).apply {
                 setPadding(0, dp(14), 0, dp(4))
             }
         )
         receivedStorageStatsText = TextView(this).apply {
-            text = "กำลังคำนวณพื้นที่ไฟล์ที่รับมา..."
+            text = AppLang.tr("กำลังคำนวณพื้นที่ไฟล์ที่รับมา...", "Calculating received files storage...")
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(COL_TEXT)
@@ -2116,7 +2258,7 @@ class MainActivity : AppCompatActivity() {
         advancedContentContainer.addView(receivedStorageStatsText)
 
         clearReceivedFilesBtn = makeActionButton(
-            "🧹 ล้างไฟล์ที่รับมา",
+            AppLang.tr("🧹 ล้างไฟล์ที่รับมา", "🧹 Clear Received Files"),
             COL_SURFACE_ALT,
             COL_DANGER,
         ).apply {
@@ -2132,12 +2274,12 @@ class MainActivity : AppCompatActivity() {
 
         // Network Health Status & Manual Refresh
         advancedContentContainer.addView(
-            makeFieldLabel("สถานะเครือข่าย & Relay (Self-Check)").apply {
+            makeFieldLabel(AppLang.tr("สถานะเครือข่าย & Relay (Self-Check)", "Network & Relay Status (Self-Check)")).apply {
                 setPadding(0, dp(14), 0, dp(4))
             }
         )
         netHealthStatusText = TextView(this).apply {
-            text = "เครือข่าย: กำลังตรวจ...\nRelay: กำลังตรวจ..."
+            text = AppLang.tr("เครือข่าย: กำลังตรวจ...\nRelay: กำลังตรวจ...", "Network: Checking...\nRelay: Checking...")
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(COL_SUBTEXT)
@@ -2151,7 +2293,7 @@ class MainActivity : AppCompatActivity() {
         advancedContentContainer.addView(netHealthStatusText)
 
         val refreshNetBtn = makeActionButton(
-            "🔄 รีเฟรชเครือข่าย & ส่งคิว",
+            AppLang.tr("🔄 รีเฟรชเครือข่าย & ส่งคิว", "🔄 Refresh Network & Flush Outbox"),
             COL_SURFACE_ALT,
             COL_ACCENT,
         ).apply {
@@ -2162,7 +2304,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
             setOnClickListener {
-                toast("กำลังรีเฟรชการเชื่อมต่อ...")
+                toast(AppLang.tr("กำลังรีเฟรชการเชื่อมต่อ...", "Refreshing connection..."))
                 refreshNetworkHealthAsync(forceNotifyChange = true)
             }
         }
@@ -2170,12 +2312,12 @@ class MainActivity : AppCompatActivity() {
 
         // Toggleable & Shareable Debug Log
         advancedContentContainer.addView(
-            makeFieldLabel("บันทึกการเชื่อมต่อ (Debug Log)").apply {
+            makeFieldLabel(AppLang.tr("บันทึกการเชื่อมต่อ (Debug Log)", "Connection Diagnostics (Debug Log)")).apply {
                 setPadding(0, dp(14), 0, dp(4))
             }
         )
         debugLogToggleBtn = makeActionButton(
-            "🐞 Debug Log: ปิด (0 บรรทัด)",
+            AppLang.tr("🐞 Debug Log: ปิด (0 บรรทัด)", "🐞 Debug Log: OFF (0 lines)"),
             COL_SURFACE_ALT,
             COL_SUBTEXT,
         ).apply {
@@ -2189,7 +2331,7 @@ class MainActivity : AppCompatActivity() {
                 val nextOn = !DebugLogStore.enabled
                 DebugLogStore.setEnabled(applicationContext, nextOn)
                 updateNetworkAndDebugUi()
-                toast(if (nextOn) "เปิด Debug Log แล้ว" else "ปิด Debug Log แล้ว")
+                toast(if (nextOn) AppLang.tr("เปิด Debug Log แล้ว", "Debug Log enabled") else AppLang.tr("ปิด Debug Log แล้ว", "Debug Log disabled"))
             }
         }
         advancedContentContainer.addView(debugLogToggleBtn)
@@ -2202,7 +2344,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         debugLogShareBtn = makeActionButton(
-            "📤 แชร์ Log",
+            AppLang.tr("📤 แชร์ Log", "📤 Share Log"),
             COL_SURFACE_ALT,
             COL_ACCENT,
         ).apply {
@@ -2216,7 +2358,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { shareDebugLogFile() }
         }
         debugLogClearBtn = makeActionButton(
-            "🗑️ ล้าง Log",
+            AppLang.tr("🗑️ ล้าง Log", "🗑️ Clear Log"),
             COL_SURFACE_ALT,
             COL_SUBTEXT,
         ).apply {
@@ -2230,7 +2372,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 DebugLogStore.clear()
                 updateNetworkAndDebugUi()
-                toast("ล้าง Debug Log แล้ว")
+                toast(AppLang.tr("ล้าง Debug Log แล้ว", "Debug Log cleared"))
             }
         }
         debugActionsRow.addView(debugLogShareBtn)
@@ -2258,15 +2400,18 @@ class MainActivity : AppCompatActivity() {
         val newName = renameInput.text.toString().trim()
             .ifEmpty { currentIdentity?.displayName.orEmpty().trim() }
         if (newName.isEmpty()) {
-            toast("กรุณากรอกชื่อแสดงผลก่อน")
+            toast(AppLang.tr("กรุณากรอกชื่อแสดงผลก่อน", "Please enter a display name first"))
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("ยืนยันการสร้าง ID ใหม่?")
+            .setTitle(AppLang.tr("ยืนยันการสร้าง ID ใหม่?", "Regenerate PQ-Hybrid ID?"))
             .setMessage(
-                "ระบบจะสร้างกุญแจ PQ-Hybrid ชุดใหม่ในชื่อ \"$newName\" ซึ่งจะแทนที่ ID เดิมทั้งหมด และเพื่อนที่เคยเพิ่มไว้จะต้องสแกน QR ของคุณใหม่"
+                AppLang.tr(
+                    "ระบบจะสร้างกุญแจ PQ-Hybrid ชุดใหม่ในชื่อ \"$newName\" ซึ่งจะแทนที่ ID เดิมทั้งหมด และเพื่อนที่เคยเพิ่มไว้จะต้องสแกน QR ของคุณใหม่",
+                    "A new PQ-Hybrid keypair will be generated for \"$newName\", replacing your current ID. Existing contacts will need to re-scan your new QR code.",
+                )
             )
-            .setPositiveButton("สร้าง ID ใหม่") { _, _ ->
+            .setPositiveButton(AppLang.tr("สร้าง ID ใหม่", "Regenerate ID")) { _, _ ->
                 val handle = TalkEngineManager.engineHandle
                 if (handle == 0L) return@setPositiveButton
                 val shouldRestartListen = TalkEngineManager.isListening
@@ -2295,27 +2440,32 @@ class MainActivity : AppCompatActivity() {
                                         TalkEngineManager.isListening = true
                                         CallForegroundService.startStandby(applicationContext)
                                         updateListenBadgeUi()
-                                        toast("สร้าง PQ-Hybrid ID ใหม่และเริ่มรับสายแล้ว")
+                                        toast(AppLang.tr("สร้าง PQ-Hybrid ID ใหม่และเริ่มรับสายแล้ว", "New PQ-Hybrid ID created and standby started"))
                                     } else {
                                         TalkEngineManager.isListening = false
                                         CallForegroundService.stopStandby(applicationContext)
                                         updateListenBadgeUi()
-                                        toast("สร้าง ID ใหม่แล้ว แต่เปิดรับสายไม่สำเร็จ: $listenRestartErr")
+                                        toast(
+                                            AppLang.tr(
+                                                "สร้าง ID ใหม่แล้ว แต่เปิดรับสายไม่สำเร็จ: $listenRestartErr",
+                                                "ID regenerated, but standby failed: $listenRestartErr",
+                                            )
+                                        )
                                     }
                                 } else {
                                     TalkEngineManager.isListening = false
                                     updateListenBadgeUi()
-                                    toast("สร้าง PQ-Hybrid ID ใหม่เรียบร้อย")
+                                    toast(AppLang.tr("สร้าง PQ-Hybrid ID ใหม่เรียบร้อย", "New PQ-Hybrid ID generated"))
                                 }
                             }
                             is NativeTalkBridge.JniResult.Err -> {
-                                toast("สร้าง ID ไม่สำเร็จ: ${res.error}")
+                                toast(AppLang.tr("สร้าง ID ไม่สำเร็จ: ${res.error}", "Failed to regenerate ID: ${res.error}"))
                             }
                         }
                     }
                 }
             }
-            .setNegativeButton("ยกเลิก", null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
             .show()
     }
 
@@ -2393,7 +2543,7 @@ class MainActivity : AppCompatActivity() {
         incomingOverlayPane.addView(incomingCryptoBadge)
 
         val incomingLabel = TextView(this).apply {
-            text = "สายเรียกเข้า"
+            text = AppLang.tr("สายเรียกเข้า", "Incoming Call")
             textSize = 15f
             setTextColor(COL_SUBTEXT)
             setPadding(0, dp(24), 0, dp(16))
@@ -2414,7 +2564,7 @@ class MainActivity : AppCompatActivity() {
         incomingOverlayPane.addView(incomingAvatarText)
 
         incomingCallerText = TextView(this).apply {
-            text = "สายเข้า"
+            text = AppLang.tr("สายเข้า", "Caller")
             textSize = 28f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -2451,7 +2601,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         val rejectBtn = Button(this).apply {
-            text = "วางสาย"
+            text = AppLang.tr("วางสาย", "Decline")
             isAllCaps = false
             textSize = 17f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -2463,7 +2613,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { rejectIncomingCall() }
         }
         val acceptBtn = Button(this).apply {
-            text = "รับสาย"
+            text = AppLang.tr("รับสาย", "Answer")
             isAllCaps = false
             textSize = 17f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -2512,7 +2662,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { rightMargin = dp(8) }
         }
-        rekeyButton = makeActionButton("🔄 หมุนคีย์", COL_SURFACE_ALT, COL_ACCENT).apply {
+        rekeyButton = makeActionButton(AppLang.tr("🔄 หมุนคีย์", "🔄 Rekey"), COL_SURFACE_ALT, COL_ACCENT).apply {
             textSize = 12f
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { triggerRekey() }
@@ -2539,7 +2689,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         callPeerText = TextView(this).apply {
-            text = "คู่สาย"
+            text = AppLang.tr("คู่สาย", "Peer")
             textSize = 26f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -2596,7 +2746,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(18) }
         }
 
-        val (muteCol, muteBtn, muteLbl) = makeCircularCallAction("🎤", "ปิดไมค์")
+        val (muteCol, muteBtn, muteLbl) = makeCircularCallAction("🎤", AppLang.tr("ปิดไมค์", "Mute"))
         muteButton = muteBtn
         muteLabelText = muteLbl
         muteButton.setOnClickListener {
@@ -2608,7 +2758,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val (spkCol, spkBtn, spkLbl) = makeCircularCallAction("🔊", "ลำโพง")
+        val (spkCol, spkBtn, spkLbl) = makeCircularCallAction("🔊", AppLang.tr("ลำโพง", "Speaker"))
         speakerButton = spkBtn
         speakerLabelText = spkLbl
         speakerButton.setOnClickListener {
@@ -2622,7 +2772,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val (chatCol, chatBtn, chatLbl) = makeCircularCallAction("💬", "แชท")
+        val (chatCol, chatBtn, chatLbl) = makeCircularCallAction("💬", AppLang.tr("แชท", "Chat"))
         chatToggleButton = chatBtn
         chatLabelText = chatLbl
         chatToggleButton.setOnClickListener {
@@ -2654,7 +2804,7 @@ class MainActivity : AppCompatActivity() {
                 hangupRequested = true
                 stopRingtoneAndRingback()
                 TalkEngineManager.stopCallMedia(applicationContext)
-                hideCallOverlay("วางสายแล้ว")
+                hideCallOverlay(AppLang.tr("วางสายแล้ว", "Call ended"))
                 controlExecutor.execute {
                     val handle = TalkEngineManager.engineHandle
                     if (handle != 0L) {
@@ -2664,7 +2814,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val hangupLbl = TextView(this).apply {
-            text = "วางสาย"
+            text = AppLang.tr("วางสาย", "Hangup")
             textSize = 12f
             setTextColor(COL_SUBTEXT)
             gravity = Gravity.CENTER
@@ -2693,7 +2843,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         callWaitingTitleText = TextView(this).apply {
-            text = "📞 สายซ้อนจาก คู่สาย"
+            text = AppLang.tr("📞 สายซ้อนจาก คู่สาย", "📞 Call waiting from Peer")
             textSize = 14f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -2713,7 +2863,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val rejectWaitingBtn = Button(this).apply {
-            text = "ปฏิเสธ"
+            text = AppLang.tr("ปฏิเสธ", "Decline")
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -2730,7 +2880,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val acceptSwitchBtn = Button(this).apply {
-            text = "วางสายเดิมและรับ"
+            text = AppLang.tr("วางสายเดิมและรับ", "End & Accept")
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -2760,7 +2910,10 @@ class MainActivity : AppCompatActivity() {
             returnToActiveCallFromChat()
         }
         if (::callWaitingTitleText.isInitialized) {
-            callWaitingTitleText.text = "📞 สายซ้อนจาก $displayName"
+            callWaitingTitleText.text = AppLang.tr(
+                "📞 สายซ้อนจาก $displayName",
+                "📞 Call waiting from $displayName",
+            )
         }
         if (::callWaitingBanner.isInitialized) {
             callWaitingBanner.visibility = View.VISIBLE
@@ -2884,7 +3037,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openChatFromActiveCall() {
         if (!TalkEngineManager.inCall) {
-            toast("กรุณารอเชื่อมต่อสายก่อนเปิดแชท")
+            toast(AppLang.tr("กรุณารอเชื่อมต่อสายก่อนเปิดแชท", "Wait for call connection before opening chat"))
             return
         }
         val contact = findActiveCallContact()
@@ -2894,7 +3047,7 @@ class MainActivity : AppCompatActivity() {
             openDirectChat(contact, openedFromActiveCall = true)
         } else {
             refreshContactsAsync()
-            toast("ไม่พบข้อมูลคู่สายในรายชื่อ")
+            toast(AppLang.tr("ไม่พบข้อมูลคู่สายในรายชื่อ", "Peer not found in contacts"))
         }
     }
 
@@ -2903,13 +3056,13 @@ class MainActivity : AppCompatActivity() {
             chatToggleButton.text = "$unreadChatCount"
             chatToggleButton.background = circleButtonDrawable(COL_EMERALD, COL_EMERALD)
             chatToggleButton.setTextColor(COL_BG)
-            chatLabelText.text = "แชทใหม่"
+            chatLabelText.text = AppLang.tr("แชทใหม่", "New Chat")
             chatLabelText.setTextColor(COL_EMERALD)
         } else {
             chatToggleButton.text = "💬"
             chatToggleButton.background = circleButtonDrawable(COL_SURFACE_ALT, COL_BORDER)
             chatToggleButton.setTextColor(COL_TEXT)
-            chatLabelText.text = "แชท"
+            chatLabelText.text = AppLang.tr("แชท", "Chat")
             chatLabelText.setTextColor(COL_SUBTEXT)
         }
     }
@@ -2929,7 +3082,7 @@ class MainActivity : AppCompatActivity() {
         } else if (fingerprint.isNotBlank()) {
             "FP: $fingerprint"
         } else {
-            "ยืนยันตัวตน PQ-Hybrid"
+            AppLang.tr("ยืนยันตัวตน PQ-Hybrid", "PQ-Hybrid Verified")
         }
 
         incomingOverlayPane.visibility = View.VISIBLE
@@ -2948,8 +3101,8 @@ class MainActivity : AppCompatActivity() {
 
         if (isDialing) {
             stopCallTimer()
-            callTimerText.text = "กำลังโทรออก..."
-            callStatusBadge.text = "🔒 PQ · กำลังเชื่อมต่อ..."
+            callTimerText.text = AppLang.tr("กำลังโทรออก...", "Dialing...")
+            callStatusBadge.text = AppLang.tr("🔒 PQ · กำลังเชื่อมต่อ...", "🔒 PQ · Connecting...")
             unreadChatCount = 0
         }
         syncCallControlsUi()
@@ -3118,12 +3271,17 @@ class MainActivity : AppCompatActivity() {
         cancelVoiceNoteRecording(silent = true)
         if (!hasMicPermission()) {
             requestRequiredPermissions()
-            toast("กรุณาอนุญาตไมโครโฟนแล้วกดโทรอีกครั้ง")
+            toast(
+                AppLang.tr(
+                    "กรุณาอนุญาตไมโครโฟนแล้วกดโทรอีกครั้ง",
+                    "Please allow microphone permission and tap Call again",
+                )
+            )
             return
         }
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) {
-            toast("ระบบยังไม่พร้อมใช้งาน")
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
             return
         }
 
@@ -3155,7 +3313,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         DebugLogStore.log("CALL", "Dial failed to $displayName: ${res.error}")
-                        hideCallOverlay("โทรไม่สำเร็จ: ${res.error}")
+                        hideCallOverlay(AppLang.tr("โทรไม่สำเร็จ: ${res.error}", "Call failed: ${res.error}"))
                     }
                 }
             }
@@ -3177,12 +3335,19 @@ class MainActivity : AppCompatActivity() {
                 TalkEngineManager.resumeCallAudio()
                 startCallTimerIfNeeded()
             }
-            toast("กรุณาอนุญาตไมโครโฟนก่อนรับสาย")
+            toast(
+                AppLang.tr(
+                    "กรุณาอนุญาตไมโครโฟนก่อนรับสาย",
+                    "Please allow microphone permission before answering",
+                )
+            )
             return
         }
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
-        val caller = pendingIncomingCaller ?: TalkEngineManager.pendingIncomingCaller ?: "คู่สาย"
+        val caller = pendingIncomingCaller
+            ?: TalkEngineManager.pendingIncomingCaller
+            ?: AppLang.tr("คู่สาย", "Peer")
         val acceptedFp = (pendingIncomingFingerprint ?: TalkEngineManager.pendingIncomingFingerprint).orEmpty()
         hangupRequested = false
 
@@ -3221,9 +3386,16 @@ class MainActivity : AppCompatActivity() {
                         if (isCallWaitingSwitch && TalkEngineManager.inCall) {
                             TalkEngineManager.resumeCallAudio()
                             startCallTimerIfNeeded()
-                            toast("สายซ้อนวางสายไปแล้ว — กลับสู่สายเดิม")
+                            toast(
+                                AppLang.tr(
+                                    "สายซ้อนวางสายไปแล้ว — กลับสู่สายเดิม",
+                                    "Waiting caller hung up — returned to active call",
+                                )
+                            )
                         } else {
-                            hideCallOverlay("รับสายไม่สำเร็จ: ${res.error}")
+                            hideCallOverlay(
+                                AppLang.tr("รับสายไม่สำเร็จ: ${res.error}", "Answer failed: ${res.error}")
+                            )
                         }
                     }
                 }
@@ -3238,7 +3410,7 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.pendingIncomingFingerprint = null
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
-        hideCallOverlay("ปฏิเสธสายแล้ว")
+        hideCallOverlay(AppLang.tr("ปฏิเสธสายแล้ว", "Call declined"))
         controlExecutor.execute {
             NativeTalkBridge.nativeRejectIncoming(handle, "declined")
         }
@@ -3259,10 +3431,10 @@ class MainActivity : AppCompatActivity() {
                         val epoch = res.data.optInt("epoch", currentEpoch + 1)
                         currentEpoch = epoch
                         updateCallStatusBadge()
-                        toast("หมุนคีย์สำเร็จ · E$epoch")
+                        toast(AppLang.tr("หมุนคีย์สำเร็จ · E$epoch", "Rekeyed · E$epoch"))
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("หมุนคีย์ไม่สำเร็จ: ${res.error}")
+                        toast(AppLang.tr("หมุนคีย์ไม่สำเร็จ: ${res.error}", "Rekey failed: ${res.error}"))
                     }
                 }
             }
@@ -3329,6 +3501,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showLanguagePickerDialog() {
+        val modes = arrayOf(AppLang.MODE_AUTO, AppLang.MODE_TH, AppLang.MODE_EN)
+        val labels = arrayOf(
+            AppLang.tr("อัตโนมัติตามเครื่อง (Auto)", "System Default (Auto)"),
+            "ไทย (TH)",
+            "English (EN)",
+        )
+        val currentMode = AppLang.getMode(applicationContext)
+        val checkedIdx = modes.indexOf(currentMode).coerceAtLeast(0)
+
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("เลือกภาษา / Language", "Language / เลือกภาษา"))
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val selected = modes[which]
+                dialog.dismiss()
+                if (selected == currentMode) return@setSingleChoiceItems
+                AppLang.setMode(applicationContext, selected)
+                CallForegroundService.refreshStandbyNotification(applicationContext)
+                if (TalkEngineManager.inCall) {
+                    if (::langSwitchBadge.isInitialized) {
+                        langSwitchBadge.text = "🌐 ${AppLang.shortBadge()}"
+                    }
+                    if (::languageSettingBtn.isInitialized) {
+                        languageSettingBtn.text = AppLang.tr(
+                            "🌐 ภาษา: ${AppLang.modeDisplayLabel(applicationContext)}",
+                            "🌐 Language: ${AppLang.modeDisplayLabel(applicationContext)}",
+                        )
+                    }
+                    toast(
+                        AppLang.tr(
+                            "เปลี่ยนภาษาแล้ว จะอัปเดตเต็มหน้าจอหลังวางสาย",
+                            "Language updated; full UI refreshes after call ends",
+                        )
+                    )
+                } else {
+                    recreate()
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
     private fun isRestrictiveOemManufacturer(): Boolean {
         val mfr = Build.MANUFACTURER.orEmpty().lowercase(Locale.US)
         val brand = Build.BRAND.orEmpty().lowercase(Locale.US)
@@ -3366,20 +3580,28 @@ class MainActivity : AppCompatActivity() {
 
         backgroundSetupBanner.visibility = View.VISIBLE
         backgroundSetupBannerTitle.text = if (detectedMissedBootThisLaunch) {
-            "⚠️ รีบูตล่าสุด p2pecho ไม่เปิดอัตโนมัติ — แตะเพื่อตั้งค่า Auto-launch"
+            AppLang.tr(
+                "⚠️ รีบูตล่าสุด p2pecho ไม่เปิดอัตโนมัติ — แตะเพื่อตั้งค่า Auto-launch",
+                "⚠️ p2pecho did not auto-start after reboot — tap to configure Auto-launch",
+            )
         } else {
-            "⚠️ ตั้งค่าการทำงานพื้นหลังเพื่อให้รับสายได้ตลอด (แม้ปิดจอ/รีบูต)"
+            AppLang.tr(
+                "⚠️ ตั้งค่าการทำงานพื้นหลังเพื่อให้รับสายได้ตลอด (แม้ปิดจอ/รีบูต)",
+                "⚠️ Configure background execution to receive calls reliably",
+            )
         }
 
         val missingParts = mutableListOf<String>()
-        if (batteryMissing) missingParts.add("ไม่จำกัดแบตเตอรี่")
-        if (notifMissing) missingParts.add("สิทธิ์แจ้งเตือน")
+        if (batteryMissing) missingParts.add(AppLang.tr("ไม่จำกัดแบตเตอรี่", "Unrestricted battery"))
+        if (notifMissing) missingParts.add(AppLang.tr("สิทธิ์แจ้งเตือน", "Notification permission"))
         if (oemPending || detectedMissedBootThisLaunch) {
-            val mfrLabel = Build.MANUFACTURER?.takeIf { it.isNotBlank() } ?: "รุ่นมือถือ"
+            val mfrLabel = Build.MANUFACTURER?.takeIf { it.isNotBlank() } ?: AppLang.tr("รุ่นมือถือ", "Device")
             missingParts.add("Auto-launch ($mfrLabel)")
         }
-        backgroundSetupBannerDesc.text =
-            "รายการที่ควรเปิด: ${missingParts.joinToString(" · ")}"
+        backgroundSetupBannerDesc.text = AppLang.tr(
+            "รายการที่ควรเปิด: ${missingParts.joinToString(" · ")}",
+            "Recommended: ${missingParts.joinToString(" · ")}",
+        )
     }
 
     private fun getOemAutostartGuidePair(): Pair<String, String> {
@@ -3391,26 +3613,41 @@ class MainActivity : AppCompatActivity() {
                 mfr.contains("oppo") || brand.contains("oppo") ||
                 mfr.contains("oneplus") || brand.contains("oneplus") -> {
                 "Realme / OPPO / OnePlus (ColorOS · $model)" to
-                    "ข้อมูลแอป → การใช้แบตเตอรี่ (Battery usage) → เปิด \"Allow background activity\" และ \"Allow auto launch\""
+                    AppLang.tr(
+                        "ข้อมูลแอป → การใช้แบตเตอรี่ (Battery usage) → เปิด \"Allow background activity\" และ \"Allow auto launch\"",
+                        "App info → Battery usage → Enable \"Allow background activity\" and \"Allow auto launch\"",
+                    )
             }
             mfr.contains("xiaomi") || brand.contains("xiaomi") ||
                 mfr.contains("redmi") || brand.contains("redmi") ||
                 mfr.contains("poco") || brand.contains("poco") -> {
                 "Xiaomi / Redmi / Poco (MIUI / HyperOS · $model)" to
-                    "ข้อมูลแอป → เปิดใช้งานอัตโนมัติ (Autostart) และ ประหยัดแบตเตอรี่ → ไม่มีข้อจำกัด"
+                    AppLang.tr(
+                        "ข้อมูลแอป → เปิดใช้งานอัตโนมัติ (Autostart) และ ประหยัดแบตเตอรี่ → ไม่มีข้อจำกัด",
+                        "App info → Autostart (ON) and Battery saver → No restrictions",
+                    )
             }
             mfr.contains("vivo") || brand.contains("vivo") ||
                 mfr.contains("iqoo") || brand.contains("iqoo") -> {
                 "Vivo / iQOO ($model)" to
-                    "ข้อมูลแอป → แบตเตอรี่ → อนุญาตการใช้พลังงานพื้นหลังสูง และเปิด Autostart"
+                    AppLang.tr(
+                        "ข้อมูลแอป → แบตเตอรี่ → อนุญาตการใช้พลังงานพื้นหลังสูง และเปิด Autostart",
+                        "App info → Battery → Allow high background power usage and enable Autostart",
+                    )
             }
             mfr.contains("samsung") || brand.contains("samsung") -> {
                 "Samsung (One UI · $model)" to
-                    "ข้อมูลแอป → แบตเตอรี่ → ไม่จำกัด (Unrestricted) และนำออกจาก Deep sleeping apps"
+                    AppLang.tr(
+                        "ข้อมูลแอป → แบตเตอรี่ → ไม่จำกัด (Unrestricted) และนำออกจาก Deep sleeping apps",
+                        "App info → Battery → Unrestricted and remove from Deep sleeping apps",
+                    )
             }
             else -> {
-                "รุ่นอื่นๆ ($model)" to
-                    "ข้อมูลแอป → แบตเตอรี่ → ไม่จำกัด (Unrestricted)"
+                AppLang.tr("รุ่นอื่นๆ ($model)", "Other devices ($model)") to
+                    AppLang.tr(
+                        "ข้อมูลแอป → แบตเตอรี่ → ไม่จำกัด (Unrestricted)",
+                        "App info → Battery → Unrestricted",
+                    )
             }
         }
     }
@@ -3463,11 +3700,17 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             makeChecklistCard(
                 if (batteryOk) "✅" else "⚠️",
-                "1. ไม่จำกัดแบตเตอรี่ (Battery Optimization)",
+                AppLang.tr("1. ไม่จำกัดแบตเตอรี่ (Battery Optimization)", "1. Unrestricted Battery (Battery Optimization)"),
                 if (batteryOk) {
-                    "อนุญาตให้ทำงานพื้นหลังแบบไม่จำกัดแบตเตอรี่แล้ว"
+                    AppLang.tr(
+                        "อนุญาตให้ทำงานพื้นหลังแบบไม่จำกัดแบตเตอรี่แล้ว",
+                        "Background execution is unrestricted",
+                    )
                 } else {
-                    "ยังถูกจำกัดแบตเตอรี่ — ระบบอาจหยุดการทำงานเมื่อล็อกหน้าจอ"
+                    AppLang.tr(
+                        "ยังถูกจำกัดแบตเตอรี่ — ระบบอาจหยุดการทำงานเมื่อล็อกหน้าจอ",
+                        "Battery restricted — OS may stop standby when screen locks",
+                    )
                 },
                 batteryOk,
             )
@@ -3475,11 +3718,17 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             makeChecklistCard(
                 if (notifOk) "✅" else "⚠️",
-                "2. สิทธิ์การแจ้งเตือนสายเข้า (Notifications)",
+                AppLang.tr("2. สิทธิ์การแจ้งเตือนสายเข้า (Notifications)", "2. Call & Message Notifications"),
                 if (notifOk) {
-                    "เปิดสิทธิ์การแจ้งเตือนสายเรียกเข้าและข้อความแล้ว"
+                    AppLang.tr(
+                        "เปิดสิทธิ์การแจ้งเตือนสายเรียกเข้าและข้อความแล้ว",
+                        "Incoming call and message notifications are enabled",
+                    )
                 } else {
-                    "ปิดการแจ้งเตือนอยู่ — จะไม่เห็นสายเรียกเข้าและแถบสถานะ Standby"
+                    AppLang.tr(
+                        "ปิดการแจ้งเตือนอยู่ — จะไม่เห็นสายเรียกเข้าและแถบสถานะ Standby",
+                        "Notifications disabled — incoming calls and standby alerts will not appear",
+                    )
                 },
                 notifOk,
             )
@@ -3487,7 +3736,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             makeChecklistCard(
                 if (oemOk) "✅" else "⚠️",
-                "3. เปิดใช้งานอัตโนมัติเฉพาะรุ่น · $oemHeading",
+                AppLang.tr("3. เปิดใช้งานอัตโนมัติเฉพาะรุ่น · $oemHeading", "3. Device Auto-Launch · $oemHeading"),
                 oemSteps,
                 oemOk,
             )
@@ -3496,7 +3745,7 @@ class MainActivity : AppCompatActivity() {
         var dialogRef: AlertDialog? = null
 
         val batteryBtn = makeActionButton(
-            "🔋 ตั้งค่าไม่จำกัดแบตเตอรี่",
+            AppLang.tr("🔋 ตั้งค่าไม่จำกัดแบตเตอรี่", "🔋 Configure Unrestricted Battery"),
             COL_SURFACE_ALT,
             COL_ACCENT,
         ).apply {
@@ -3512,7 +3761,7 @@ class MainActivity : AppCompatActivity() {
 
         if (!notifOk) {
             val notifBtn = makeActionButton(
-                "🔔 เปิดตั้งค่าการแจ้งเตือน",
+                AppLang.tr("🔔 เปิดตั้งค่าการแจ้งเตือน", "🔔 Open Notification Settings"),
                 COL_SURFACE_ALT,
                 COL_AMBER,
             ).apply {
@@ -3545,7 +3794,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val appInfoBtn = makeActionButton(
-            "⚙️ เปิดหน้าข้อมูลแอป (App Info)",
+            AppLang.tr("⚙️ เปิดหน้าข้อมูลแอป (App Info)", "⚙️ Open App Info"),
             COL_SURFACE_ALT,
             COL_TEXT,
         ).apply {
@@ -3564,14 +3813,14 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                 } catch (_: Exception) {
-                    toast("ไม่สามารถเปิดหน้าข้อมูลแอปได้")
+                    toast(AppLang.tr("ไม่สามารถเปิดหน้าข้อมูลแอปได้", "Unable to open App Info"))
                 }
             }
         }
         body.addView(appInfoBtn)
 
         val confirmBtn = makeActionButton(
-            "✅ ตั้งค่าเรียบร้อยแล้ว",
+            AppLang.tr("✅ ตั้งค่าเรียบร้อยแล้ว", "✅ Setup Completed"),
             COL_EMERALD,
             COL_BG,
         ).apply {
@@ -3587,16 +3836,16 @@ class MainActivity : AppCompatActivity() {
                 detectedMissedBootThisLaunch = false
                 dialogRef?.dismiss()
                 refreshBackgroundSetupBanner()
-                toast("บันทึกสถานะการตั้งค่าพื้นหลังแล้ว")
+                toast(AppLang.tr("บันทึกสถานะการตั้งค่าพื้นหลังแล้ว", "Background setup status saved"))
             }
         }
         body.addView(confirmBtn)
 
         scroll.addView(body)
         dialogRef = AlertDialog.Builder(this)
-            .setTitle("ตั้งค่ารับสายพื้นหลัง & Auto-launch")
+            .setTitle(AppLang.tr("ตั้งค่ารับสายพื้นหลัง & Auto-launch", "Background Standby & Auto-Launch"))
             .setView(scroll)
-            .setNegativeButton("ปิด", null)
+            .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
             .create()
         dialogRef.show()
     }
@@ -3612,7 +3861,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun openBatteryOptimizationSettings() {
         if (isIgnoringBatteryOptimizations()) {
-            toast("✅ ตั้งค่าไม่จำกัดแบตเตอรี่ไว้แล้ว (เปิดหน้าข้อมูลแอปเพื่อตรวจ Autostart)")
+            toast(
+                AppLang.tr(
+                    "✅ ตั้งค่าไม่จำกัดแบตเตอรี่ไว้แล้ว (เปิดหน้าข้อมูลแอปเพื่อตรวจ Autostart)",
+                    "✅ Unrestricted battery already enabled (opening App Info to check Autostart)",
+                )
+            )
             try {
                 startActivity(
                     Intent(
@@ -3644,7 +3898,12 @@ class MainActivity : AppCompatActivity() {
                 )
                 startActivity(fallback)
             } catch (_: Exception) {
-                toast("ไม่สามารถเปิดหน้าตั้งค่าแบตเตอรี่อัตโนมัติได้ กรุณาตั้งค่าในเมนู แอป > แบตเตอรี่ > ไม่จำกัด")
+                toast(
+                    AppLang.tr(
+                        "ไม่สามารถเปิดหน้าตั้งค่าแบตเตอรี่อัตโนมัติได้ กรุณาตั้งค่าในเมนู แอป > แบตเตอรี่ > ไม่จำกัด",
+                        "Unable to open battery settings automatically. Please set App > Battery > Unrestricted manually.",
+                    )
+                )
             }
         }
     }
@@ -3674,7 +3933,7 @@ class MainActivity : AppCompatActivity() {
                 CallForegroundService.dismissIncomingCallAlert(applicationContext)
                 hideCallWaitingBanner()
                 if (hangupRequested) return
-                val rawPeerName = ev.optString("peerName", "คู่สาย")
+                val rawPeerName = ev.optString("peerName", AppLang.tr("คู่สาย", "Peer"))
                 val resolvedFp = ev.optString("fingerprint", "")
                     .ifBlank {
                         pendingIncomingFingerprint
@@ -3723,12 +3982,12 @@ class MainActivity : AppCompatActivity() {
             }
             "Chat" -> {
                 val text = ev.optString("text", "")
-                toast("ข้อความจากเวอร์ชันเก่า: $text")
+                toast(AppLang.tr("ข้อความจากเวอร์ชันเก่า: $text", "Legacy message: $text"))
             }
             "DirectMessage" -> {
                 val id = ev.optString("id", "")
                 val peerFp = ev.optString("peerFingerprint", "")
-                val peerName = ev.optString("peerName", "เพื่อน")
+                val peerName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val text = ev.optString("text", "")
                 val ts = ev.optLong("ts", System.currentTimeMillis() / 1000L)
                 if (callOverlay.visibility == View.VISIBLE) {
@@ -3753,7 +4012,7 @@ class MainActivity : AppCompatActivity() {
             "DirectFileReceived" -> {
                 val id = ev.optString("id", "")
                 val peerFp = ev.optString("peerFingerprint", "")
-                val peerName = ev.optString("peerName", "เพื่อน")
+                val peerName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val fileName = ev.optString("fileName", "file.bin")
                 val filePath = ev.optString("filePath", "")
                 val fileSize = ev.optLong("fileSize", 0L)
@@ -3781,7 +4040,12 @@ class MainActivity : AppCompatActivity() {
             "Rekeyed" -> {
                 currentEpoch = ev.optInt("epoch", currentEpoch + 1)
                 updateCallStatusBadge()
-                toast("คู่สายหมุนคีย์ PQ-Hybrid แล้ว (Epoch $currentEpoch)")
+                toast(
+                    AppLang.tr(
+                        "คู่สายหมุนคีย์ PQ-Hybrid แล้ว (Epoch $currentEpoch)",
+                        "Peer rotated PQ-Hybrid keys (Epoch $currentEpoch)",
+                    )
+                )
                 TalkEngineManager.activePeerName?.let { peer ->
                     CallForegroundService.updateCall(
                         applicationContext,
@@ -3792,7 +4056,10 @@ class MainActivity : AppCompatActivity() {
             }
             "Muted" -> {
                 val peerMuted = ev.optBoolean("muted", false)
-                toast(if (peerMuted) "คู่สายปิดไมโครโฟน" else "คู่สายเปิดไมโครโฟน")
+                toast(
+                    if (peerMuted) AppLang.tr("คู่สายปิดไมโครโฟน", "Peer muted microphone")
+                    else AppLang.tr("คู่สายเปิดไมโครโฟน", "Peer unmuted microphone"),
+                )
             }
             "Hangup" -> {
                 CallForegroundService.dismissIncomingCallAlert(applicationContext)
@@ -3802,12 +4069,16 @@ class MainActivity : AppCompatActivity() {
                     TalkEngineManager.stopCallMedia(applicationContext)
                 }
                 val reason = ev.optString("reason", "")
-                val msg = if (reason.isNotBlank()) "จบการสนทนา ($reason)" else "จบการสนทนา"
+                val msg = if (reason.isNotBlank()) {
+                    AppLang.tr("จบการสนทนา ($reason)", "Call ended ($reason)")
+                } else {
+                    AppLang.tr("จบการสนทนา", "Call ended")
+                }
                 hideCallOverlay(msg)
             }
             "Error" -> {
-                val msg = ev.optString("message", "เกิดข้อผิดพลาด")
-                toast("แจ้งเตือนระบบ: $msg")
+                val msg = ev.optString("message", AppLang.tr("เกิดข้อผิดพลาด", "Unknown error"))
+                toast(AppLang.tr("แจ้งเตือนระบบ: $msg", "System alert: $msg"))
             }
         }
     }
@@ -3834,7 +4105,11 @@ class MainActivity : AppCompatActivity() {
             if (muted) COL_AMBER else COL_BORDER,
         )
         muteButton.setTextColor(if (muted) COL_BG else COL_TEXT)
-        muteLabelText.text = if (muted) "ปิดไมค์อยู่" else "ปิดไมค์"
+        muteLabelText.text = if (muted) {
+            AppLang.tr("ปิดไมค์อยู่", "Muted")
+        } else {
+            AppLang.tr("ปิดไมค์", "Mute")
+        }
         muteLabelText.setTextColor(if (muted) COL_AMBER else COL_SUBTEXT)
 
         val spk = TalkEngineManager.isSpeakerphoneOn()
@@ -3859,14 +4134,14 @@ class MainActivity : AppCompatActivity() {
             "${opt.icon} ${opt.label}$mark"
         }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("เลือกอุปกรณ์เสียงและไมค์")
+            .setTitle(AppLang.tr("เลือกอุปกรณ์เสียงและไมค์", "Select Audio Output & Mic"))
             .setItems(labels) { _, which ->
                 val chosen = routes.getOrNull(which) ?: return@setItems
                 TalkEngineManager.selectAudioRoute(chosen)
                 syncCallControlsUi()
-                toast("สลับเสียง/ไมค์ไปที่ ${chosen.label}")
+                toast(AppLang.tr("สลับเสียง/ไมค์ไปที่ ${chosen.label}", "Audio switched to ${chosen.label}"))
             }
-            .setNegativeButton("ปิด", null)
+            .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
             .show()
     }
 
@@ -3882,7 +4157,10 @@ class MainActivity : AppCompatActivity() {
                 "p2pecho Direct Messages & Files",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่"
+                description = AppLang.tr(
+                    "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่",
+                    "Alerts for new encrypted 1:1 PQ-Hybrid messages and files",
+                )
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 220, 120, 220)
                 setShowBadge(true)
@@ -3975,7 +4253,7 @@ class MainActivity : AppCompatActivity() {
                 }
         }
         directChatPeerTitleText = TextView(this).apply {
-            text = "เพื่อน"
+            text = AppLang.tr("เพื่อน", "Friend")
             textSize = 16f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -3993,7 +4271,7 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(directChatPeerTitleText)
         titleCol.addView(directChatSubBadgeText)
 
-        directChatFlushBtn = makeActionButton("🔄 ส่งคิว", COL_SURFACE_ALT, COL_AMBER).apply {
+        directChatFlushBtn = makeActionButton(AppLang.tr("🔄 ส่งคิว", "🔄 Flush"), COL_SURFACE_ALT, COL_AMBER).apply {
             textSize = 11f
             setPadding(dp(9), dp(6), dp(9), dp(6))
             visibility = View.GONE
@@ -4042,7 +4320,10 @@ class MainActivity : AppCompatActivity() {
         )
 
         directChatActiveCallBanner = TextView(this).apply {
-            text = "📞 กำลังสนทนากับ คู่สาย · 00:00 · แตะเพื่อกลับหน้าโทร"
+            text = AppLang.tr(
+                "📞 กำลังสนทนากับ คู่สาย · 00:00 · แตะเพื่อกลับหน้าโทร",
+                "📞 In call with Peer · 00:00 · Tap to return",
+            )
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_EMERALD)
@@ -4208,7 +4489,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         directChatInput = EditText(this).apply {
-            hint = "พิมพ์ข้อความ..."
+            hint = AppLang.tr("พิมพ์ข้อความ...", "Type a message...")
             textSize = 15f
             setTextColor(COL_TEXT)
             setHintTextColor(COL_SUBTEXT)
@@ -4324,7 +4605,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         directChatRecordSendPill = Button(this).apply {
-            text = "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง"
+            text = AppLang.tr(
+                "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง",
+                "🔴 Recording 00:00 · Tap to send",
+            )
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -4338,7 +4622,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { finishAndSendVoiceNote() }
         }
 
-        directChatRecordCancelBtn = makeActionButton("✕ ยกเลิก", COL_SURFACE_ALT, COL_SUBTEXT).apply {
+        directChatRecordCancelBtn = makeActionButton(AppLang.tr("✕ ยกเลิก", "✕ Cancel"), COL_SURFACE_ALT, COL_SUBTEXT).apply {
             textSize = 13f
             setPadding(dp(12), dp(10), dp(12), dp(10))
             setOnClickListener { cancelVoiceNoteRecording(silent = false) }
@@ -4422,25 +4706,25 @@ class MainActivity : AppCompatActivity() {
             )
         }
         directChatAttachTray.addView(
-            buildTrayActionTile("🖼️\nรูปภาพ") {
+            buildTrayActionTile(AppLang.tr("🖼️\nรูปภาพ", "🖼️\nPhoto")) {
                 setAttachTrayVisible(false)
                 pickDirectFileLauncher.launch("image/*")
             }
         )
         directChatAttachTray.addView(
-            buildTrayActionTile("📷\nถ่ายรูป") {
+            buildTrayActionTile(AppLang.tr("📷\nถ่ายรูป", "📷\nCamera")) {
                 setAttachTrayVisible(false)
                 requestCameraAndTakeDirectPhoto()
             }
         )
         directChatAttachTray.addView(
-            buildTrayActionTile("📁\nไฟล์") {
+            buildTrayActionTile(AppLang.tr("📁\nไฟล์", "📁\nFile")) {
                 setAttachTrayVisible(false)
                 pickDirectFileLauncher.launch("*/*")
             }
         )
         directChatAttachTray.addView(
-            buildTrayActionTile("🎙️\nอัดเสียง", isLast = true) {
+            buildTrayActionTile(AppLang.tr("🎙️\nอัดเสียง", "🎙️\nVoice"), isLast = true) {
                 setAttachTrayVisible(false)
                 startVoiceNoteRecording()
             }
@@ -4546,14 +4830,17 @@ class MainActivity : AppCompatActivity() {
         val peer = TalkEngineManager.activePeerName
             ?.takeIf { it.isNotBlank() }
             ?: activeDirectChatContact?.let { resolveContactDisplayName(it) }
-            ?: "คู่สาย"
+            ?: AppLang.tr("คู่สาย", "Peer")
         val elapsedSec = if (isCallTimerRunning && callConnectedAtElapsedMs > 0L) {
             ((SystemClock.elapsedRealtime() - callConnectedAtElapsedMs) / 1000L).coerceAtLeast(0L)
         } else {
             0L
         }
         val durationStr = formatCallDuration(elapsedSec)
-        directChatActiveCallBanner.text = "📞 กำลังสนทนากับ $peer · $durationStr · แตะเพื่อกลับหน้าโทร"
+        directChatActiveCallBanner.text = AppLang.tr(
+            "📞 กำลังสนทนากับ $peer · $durationStr · แตะเพื่อกลับหน้าโทร",
+            "📞 In call with $peer · $durationStr · Tap to return",
+        )
         directChatActiveCallBanner.visibility = View.VISIBLE
     }
 
@@ -4656,7 +4943,7 @@ class MainActivity : AppCompatActivity() {
                         renderDirectChatMessages()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("โหลดประวัติแชทไม่สำเร็จ: ${parsed.error}")
+                        toast(AppLang.tr("โหลดประวัติแชทไม่สำเร็จ: ${parsed.error}", "Failed to load chat history: ${parsed.error}"))
                     }
                 }
             }
@@ -4671,7 +4958,7 @@ class MainActivity : AppCompatActivity() {
         val pendingCount = directChatRecords.count { it.direction == "out" && it.status == "pending" }
         directChatFlushBtn.visibility = if (pendingCount > 0) View.VISIBLE else View.GONE
         if (pendingCount > 0) {
-            directChatFlushBtn.text = "🔄 ส่งคิว ($pendingCount)"
+            directChatFlushBtn.text = AppLang.tr("🔄 ส่งคิว ($pendingCount)", "🔄 Flush ($pendingCount)")
         }
 
         if (directChatRecords.isEmpty()) {
@@ -4681,7 +4968,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(16), dp(36), dp(16), dp(36))
             }
             val emptyTitle = TextView(this).apply {
-                text = "เริ่มแชทแบบเข้ารหัส PQ-Hybrid 1:1"
+                text = AppLang.tr("เริ่มแชทแบบเข้ารหัส PQ-Hybrid 1:1", "Start an encrypted 1:1 PQ-Hybrid chat")
                 textSize = 15f
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(COL_TEXT)
@@ -4689,7 +4976,10 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(4))
             }
             val emptySub = TextView(this).apply {
-                text = "พิมพ์ข้อความ หรือกด + / 📷 / 🖼️ / 🎙️ ด้านล่างเพื่อส่งรูป ไฟล์ และข้อความเสียงได้ทันที"
+                text = AppLang.tr(
+                    "พิมพ์ข้อความ หรือกด + / 📷 / 🖼️ / 🎙️ ด้านล่างเพื่อส่งรูป ไฟล์ และข้อความเสียงได้ทันที",
+                    "Type a message or tap + / 📷 / 🖼️ / 🎙️ below to send photos, files, and voice notes",
+                )
                 textSize = 12f
                 setTextColor(COL_SUBTEXT)
                 gravity = Gravity.CENTER
@@ -4712,13 +5002,15 @@ class MainActivity : AppCompatActivity() {
                 lastDayKey = dayKey
                 val label = when {
                     msgCal.get(Calendar.YEAR) == todayCal.get(Calendar.YEAR) &&
-                        msgCal.get(Calendar.DAY_OF_YEAR) == todayCal.get(Calendar.DAY_OF_YEAR) -> "วันนี้"
+                        msgCal.get(Calendar.DAY_OF_YEAR) == todayCal.get(Calendar.DAY_OF_YEAR) ->
+                        AppLang.tr("วันนี้", "Today")
                     msgCal.get(Calendar.YEAR) == yesterdayCal.get(Calendar.YEAR) &&
-                        msgCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR) -> "เมื่อวาน"
+                        msgCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR) ->
+                        AppLang.tr("เมื่อวาน", "Yesterday")
                     msgCal.get(Calendar.YEAR) == todayCal.get(Calendar.YEAR) ->
-                        SimpleDateFormat("d MMM", Locale("th", "TH")).format(msgCal.time)
+                        SimpleDateFormat("d MMM", if (AppLang.isThai()) Locale("th", "TH") else Locale.US).format(msgCal.time)
                     else ->
-                        SimpleDateFormat("d MMM yyyy", Locale("th", "TH")).format(msgCal.time)
+                        SimpleDateFormat("d MMM yyyy", if (AppLang.isThai()) Locale("th", "TH") else Locale.US).format(msgCal.time)
                 }
                 directChatMessagesContainer.addView(buildDateSeparatorPill(label))
             }
@@ -4757,10 +5049,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatRecordStatusLabel(status: String): Pair<String, Int> = when (status.lowercase(Locale.US)) {
-        "sent" -> "✓ ส่งแล้ว" to COL_EMERALD
-        "pending" -> "⏳ รอส่ง" to COL_AMBER
-        "failed" -> "✗ ล้มเหลว" to COL_DANGER
-        "received" -> "✓ รับแล้ว" to COL_EMERALD
+        "sent" -> AppLang.tr("✓ ส่งแล้ว", "✓ Sent") to COL_EMERALD
+        "pending" -> AppLang.tr("⏳ รอส่ง", "⏳ Queued") to COL_AMBER
+        "failed" -> AppLang.tr("✗ ล้มเหลว", "✗ Failed") to COL_DANGER
+        "received" -> AppLang.tr("✓ รับแล้ว", "✓ Received") to COL_EMERALD
         else -> status to COL_SUBTEXT
     }
 
@@ -4807,9 +5099,9 @@ class MainActivity : AppCompatActivity() {
             }
             if (isMine) {
                 val (statusText, statusColor) = when (rec.status.lowercase(Locale.US)) {
-                    "sent" -> "ส่งแล้ว" to COL_SUBTEXT
-                    "pending" -> "รอส่ง" to COL_AMBER
-                    "failed" -> "ล้มเหลว" to COL_DANGER
+                    "sent" -> AppLang.tr("ส่งแล้ว", "Sent") to COL_SUBTEXT
+                    "pending" -> AppLang.tr("รอส่ง", "Queued") to COL_AMBER
+                    "failed" -> AppLang.tr("ล้มเหลว", "Failed") to COL_DANGER
                     else -> rec.status to COL_SUBTEXT
                 }
                 addView(
@@ -4915,7 +5207,7 @@ class MainActivity : AppCompatActivity() {
                 maxHeight = dp(280)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setBackgroundColor(COL_SURFACE)
-                contentDescription = "รูปภาพ $displayFileName"
+                contentDescription = AppLang.tr("รูปภาพ $displayFileName", "Image $displayFileName")
                 clipToOutline = true
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
@@ -5004,7 +5296,7 @@ class MainActivity : AppCompatActivity() {
 
             val isVoiceNote = displayFileName.startsWith("voice_", ignoreCase = true)
             val titleTv = TextView(this).apply {
-                text = if (isVoiceNote) "🎙️ ข้อความเสียง" else "🎵 $displayFileName"
+                text = if (isVoiceNote) AppLang.tr("🎙️ ข้อความเสียง", "🎙️ Voice Note") else "🎵 $displayFileName"
                 textSize = 13f
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(COL_TEXT)
@@ -5019,7 +5311,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
 
-            val playPauseBtn = makeActionButton("▶ เล่น", COL_EMERALD, COL_BG).apply {
+            val playPauseBtn = makeActionButton(AppLang.tr("▶ เล่น", "▶ Play"), COL_EMERALD, COL_BG).apply {
                 textSize = 11f
                 setPadding(dp(10), dp(5), dp(10), dp(5))
                 layoutParams = LinearLayout.LayoutParams(
@@ -5163,7 +5455,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val openBtn = makeActionButton("เปิดดู", COL_ACCENT, COL_BG).apply {
+        val openBtn = makeActionButton(AppLang.tr("เปิดดู", "Open"), COL_ACCENT, COL_BG).apply {
             textSize = 11f
             setPadding(dp(11), dp(5), dp(11), dp(5))
             layoutParams = LinearLayout.LayoutParams(
@@ -5172,7 +5464,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { rightMargin = dp(6) }
             setOnClickListener { openOrShareChatFile(rec, shareOnly = false) }
         }
-        val shareBtn = makeActionButton("แชร์ต่อ", COL_SURFACE, COL_TEXT).apply {
+        val shareBtn = makeActionButton(AppLang.tr("แชร์ต่อ", "Share"), COL_SURFACE, COL_TEXT).apply {
             textSize = 11f
             setPadding(dp(11), dp(5), dp(11), dp(5))
             setOnClickListener { openOrShareChatFile(rec, shareOnly = true) }
@@ -5194,7 +5486,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openInAppImageViewer(file: File, displayName: String) {
         if (!file.exists() || !file.isFile) {
-            toast("ไม่พบไฟล์รูปภาพในเครื่อง")
+            toast(AppLang.tr("ไม่พบไฟล์รูปภาพในเครื่อง", "Image file not found on device"))
             return
         }
         stopAndReleaseAudioPlayer()
@@ -5210,16 +5502,16 @@ class MainActivity : AppCompatActivity() {
         val handle = TalkEngineManager.engineHandle
         if (!tempFile.exists() || !tempFile.isFile || tempFile.length() <= 0L) {
             tempFile.delete()
-            toast("ไม่พบไฟล์รูปภาพที่วาดไว้")
+            toast(AppLang.tr("ไม่พบไฟล์รูปภาพที่วาดไว้", "Annotated image file not found"))
             return
         }
         if (target == null || handle == 0L) {
             tempFile.delete()
-            toast("ไม่พบห้องแชทที่เปิดอยู่")
+            toast(AppLang.tr("ไม่พบห้องแชทที่เปิดอยู่", "No active chat room"))
             return
         }
 
-        toast("กำลังส่งรูปที่วาดกลับ...")
+        toast(AppLang.tr("กำลังส่งรูปที่วาดกลับ...", "Sending annotated image..."))
         worker.execute {
             val raw = try {
                 NativeTalkBridge.nativeSendDirectFile(handle, target.name, tempFile.absolutePath)
@@ -5230,7 +5522,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
-                        toast("ส่งรูปที่วาดกลับแล้ว")
+                        toast(AppLang.tr("ส่งรูปที่วาดกลับแล้ว", "Annotated image sent"))
                         if (activeDirectChatContact?.peerFingerprint?.equals(
                                 target.peerFingerprint,
                                 ignoreCase = true,
@@ -5240,7 +5532,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("ส่งรูปไม่สำเร็จ: ${parsed.error}")
+                        toast(AppLang.tr("ส่งรูปไม่สำเร็จ: ${parsed.error}", "Failed to send photo: ${parsed.error}"))
                     }
                 }
             }
@@ -5387,11 +5679,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleAudioPlayback(audioKey: String, file: File) {
         if (TalkEngineManager.inCall) {
-            toast("ไม่สามารถอัดหรือเล่นข้อความเสียงระหว่างกำลังโทรได้")
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถอัดหรือเล่นข้อความเสียงระหว่างกำลังโทรได้",
+                    "Cannot record or play voice notes during an active call",
+                )
+            )
             return
         }
         if (!file.exists() || !file.isFile) {
-            toast("ไม่พบไฟล์เสียงในเครื่อง")
+            toast(AppLang.tr("ไม่พบไฟล์เสียงในเครื่อง", "Audio file not found on device"))
             return
         }
 
@@ -5443,7 +5740,7 @@ class MainActivity : AppCompatActivity() {
             }
             player.setOnErrorListener { _, _, _ ->
                 stopAndReleaseAudioPlayer()
-                toast("เกิดข้อผิดพลาดระหว่างเล่นไฟล์เสียง")
+                toast(AppLang.tr("เกิดข้อผิดพลาดระหว่างเล่นไฟล์เสียง", "Error playing audio file"))
                 true
             }
 
@@ -5459,7 +5756,7 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post(audioProgressRunnable)
         } catch (e: Exception) {
             stopAndReleaseAudioPlayer()
-            toast("ไม่สามารถเล่นไฟล์เสียงนี้ได้: ${e.message}")
+            toast(AppLang.tr("ไม่สามารถเล่นไฟล์เสียงนี้ได้: ${e.message}", "Unable to play audio file: ${e.message}"))
         }
     }
 
@@ -5508,11 +5805,11 @@ class MainActivity : AppCompatActivity() {
     ) {
         val binding = audioRowBindings[audioKey] ?: return
         if (playing) {
-            binding.playButton.text = "⏸ หยุด"
+            binding.playButton.text = AppLang.tr("⏸ หยุด", "⏸ Pause")
             binding.playButton.background = pillDrawable(COL_AMBER, COL_AMBER)
             binding.playButton.setTextColor(COL_BG)
         } else {
-            binding.playButton.text = "▶ เล่น"
+            binding.playButton.text = AppLang.tr("▶ เล่น", "▶ Play")
             binding.playButton.background = pillDrawable(COL_EMERALD, COL_EMERALD)
             binding.playButton.setTextColor(COL_BG)
         }
@@ -5551,16 +5848,26 @@ class MainActivity : AppCompatActivity() {
         }
         val target = activeDirectChatContact ?: return
         if (TalkEngineManager.engineHandle == 0L) {
-            toast("ระบบยังไม่พร้อมใช้งาน")
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
             return
         }
         if (TalkEngineManager.inCall) {
-            toast("ไม่สามารถอัดหรือเล่นข้อความเสียงระหว่างกำลังโทรได้")
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถอัดหรือเล่นข้อความเสียงระหว่างกำลังโทรได้",
+                    "Cannot record or play voice notes during an active call",
+                )
+            )
             return
         }
         if (!hasMicPermission()) {
             requestRequiredPermissions()
-            toast("กรุณาอนุญาตไมโครโฟนเพื่อบันทึกข้อความเสียง")
+            toast(
+                AppLang.tr(
+                    "กรุณาอนุญาตไมโครโฟนเพื่อบันทึกข้อความเสียง",
+                    "Please allow microphone permission to record voice notes",
+                )
+            )
             return
         }
 
@@ -5579,7 +5886,12 @@ class MainActivity : AppCompatActivity() {
                 MediaRecorder()
             }
         } catch (e: Exception) {
-            toast("ไม่สามารถเตรียมตัวบันทึกเสียงได้: ${e.message}")
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถเตรียมตัวบันทึกเสียงได้: ${e.message}",
+                    "Failed to prepare voice recorder: ${e.message}",
+                )
+            )
             return
         }
 
@@ -5599,7 +5911,12 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
             outFile.delete()
-            toast("เริ่มบันทึกเสียงไม่สำเร็จ: ${e.message}")
+            toast(
+                AppLang.tr(
+                    "เริ่มบันทึกเสียงไม่สำเร็จ: ${e.message}",
+                    "Failed to start voice recording: ${e.message}",
+                )
+            )
             return
         }
 
@@ -5610,7 +5927,10 @@ class MainActivity : AppCompatActivity() {
 
         directChatNormalInputRow.visibility = View.GONE
         directChatRecordingBar.visibility = View.VISIBLE
-        directChatRecordSendPill.text = "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง"
+        directChatRecordSendPill.text = AppLang.tr(
+            "🔴 กำลังอัด 00:00 · แตะเพื่อส่ง",
+            "🔴 Recording 00:00 · Tap to send",
+        )
         mainHandler.removeCallbacks(voiceNoteTimerRunnable)
         mainHandler.postDelayed(voiceNoteTimerRunnable, TIMER_INTERVAL_MS)
         // Keep target referenced cleanly
@@ -5648,7 +5968,7 @@ class MainActivity : AppCompatActivity() {
         val handle = TalkEngineManager.engineHandle
         if (recordedFile == null || !recordedFile.exists() || recordedFile.length() <= 0L) {
             recordedFile?.delete()
-            toast("บันทึกเสียงสั้นเกินไป")
+            toast(AppLang.tr("บันทึกเสียงสั้นเกินไป", "Voice recording is too short"))
             return
         }
         if (target == null || handle == 0L) {
@@ -5657,7 +5977,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         directChatVoiceBtn.isEnabled = false
-        toast("กำลังส่งข้อความเสียง...")
+        toast(AppLang.tr("กำลังส่งข้อความเสียง...", "Sending voice note..."))
 
         worker.execute {
             val raw = try {
@@ -5671,7 +5991,7 @@ class MainActivity : AppCompatActivity() {
                 directChatVoiceBtn.isEnabled = true
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
-                        toast("ส่งข้อความเสียงแล้ว")
+                        toast(AppLang.tr("ส่งข้อความเสียงแล้ว", "Voice note sent"))
                         if (activeDirectChatContact?.peerFingerprint?.equals(
                                 target.peerFingerprint,
                                 ignoreCase = true,
@@ -5681,7 +6001,12 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("ส่งข้อความเสียงไม่สำเร็จ: ${parsed.error}")
+                        toast(
+                            AppLang.tr(
+                                "ส่งข้อความเสียงไม่สำเร็จ: ${parsed.error}",
+                                "Failed to send voice note: ${parsed.error}",
+                            )
+                        )
                     }
                 }
             }
@@ -5718,7 +6043,7 @@ class MainActivity : AppCompatActivity() {
             directChatNormalInputRow.visibility = View.VISIBLE
         }
         if (wasRecording && !silent) {
-            toast("ยกเลิกการบันทึกเสียงแล้ว")
+            toast(AppLang.tr("ยกเลิกการบันทึกเสียงแล้ว", "Voice recording cancelled"))
         }
     }
 
@@ -5753,8 +6078,10 @@ class MainActivity : AppCompatActivity() {
             val (fileCount, totalBytes) = computeReceivedFilesStats()
             runOnUiThread {
                 if (isDestroyed || !::receivedStorageStatsText.isInitialized) return@runOnUiThread
-                receivedStorageStatsText.text =
-                    "ไฟล์ที่รับมา: $fileCount ไฟล์ (${formatMegabytes(totalBytes)})"
+                receivedStorageStatsText.text = AppLang.tr(
+                    "ไฟล์ที่รับมา: $fileCount ไฟล์ (${formatMegabytes(totalBytes)})",
+                    "Received files: $fileCount files (${formatMegabytes(totalBytes)})",
+                )
                 if (::clearReceivedFilesBtn.isInitialized) {
                     clearReceivedFilesBtn.isEnabled = fileCount > 0
                 }
@@ -5768,19 +6095,22 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 if (fileCount == 0) {
-                    toast("ไม่มีไฟล์ที่รับมาให้ล้าง")
+                    toast(AppLang.tr("ไม่มีไฟล์ที่รับมาให้ล้าง", "No received files to clear"))
                     refreshReceivedStorageStatsAsync()
                     return@runOnUiThread
                 }
                 AlertDialog.Builder(this)
-                    .setTitle("ยืนยันการล้างไฟล์ที่รับมา?")
+                    .setTitle(AppLang.tr("ยืนยันการล้างไฟล์ที่รับมา?", "Clear received files?"))
                     .setMessage(
-                        "ต้องการลบไฟล์ทั้งหมดใน received_files ($fileCount ไฟล์, ${formatMegabytes(totalBytes)}) หรือไม่?\n\nประวัติแชท รายชื่อเพื่อน และกุญแจตัวตนจะยังคงอยู่ครบถ้วน"
+                        AppLang.tr(
+                            "ต้องการลบไฟล์ทั้งหมดใน received_files ($fileCount ไฟล์, ${formatMegabytes(totalBytes)}) หรือไม่?\n\nประวัติแชท รายชื่อเพื่อน และกุญแจตัวตนจะยังคงอยู่ครบถ้วน",
+                            "Delete all files in received_files ($fileCount files, ${formatMegabytes(totalBytes)})?\n\nChat history, contacts, and your identity keys remain intact.",
+                        )
                     )
-                    .setPositiveButton("ล้างไฟล์") { _, _ ->
+                    .setPositiveButton(AppLang.tr("ล้างไฟล์", "Clear Files")) { _, _ ->
                         executeClearReceivedFilesAsync()
                     }
-                    .setNegativeButton("ยกเลิก", null)
+                    .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
                     .show()
             }
         }
@@ -5817,8 +6147,10 @@ class MainActivity : AppCompatActivity() {
                 imagePreviewCache.evictAll()
                 audioDurationCache.clear()
                 if (::receivedStorageStatsText.isInitialized) {
-                    receivedStorageStatsText.text =
-                        "ไฟล์ที่รับมา: $remainingCount ไฟล์ (${formatMegabytes(remainingBytes)})"
+                    receivedStorageStatsText.text = AppLang.tr(
+                        "ไฟล์ที่รับมา: $remainingCount ไฟล์ (${formatMegabytes(remainingBytes)})",
+                        "Received files: $remainingCount files (${formatMegabytes(remainingBytes)})",
+                    )
                 }
                 if (::clearReceivedFilesBtn.isInitialized) {
                     clearReceivedFilesBtn.isEnabled = remainingCount > 0
@@ -5826,7 +6158,12 @@ class MainActivity : AppCompatActivity() {
                 if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
                     renderDirectChatMessages()
                 }
-                toast("ล้างไฟล์ที่รับมาแล้ว ($deletedFiles ไฟล์)")
+                toast(
+                    AppLang.tr(
+                        "ล้างไฟล์ที่รับมาแล้ว ($deletedFiles ไฟล์)",
+                        "Cleared $deletedFiles received file(s)",
+                    )
+                )
             }
         }
     }
@@ -5834,12 +6171,17 @@ class MainActivity : AppCompatActivity() {
     private fun openOrShareChatFile(rec: ChatRecordItem, shareOnly: Boolean) {
         val rawPath = rec.filePath?.trim().orEmpty()
         if (rawPath.isEmpty()) {
-            toast("ไม่พบเส้นทางไฟล์ในเครื่อง")
+            toast(AppLang.tr("ไม่พบเส้นทางไฟล์ในเครื่อง", "File path not found on device"))
             return
         }
         val file = File(rawPath)
         if (!file.exists() || !file.isFile) {
-            toast("ไม่พบไฟล์ในเครื่อง (อาจถูกย้ายหรือลบแล้ว)")
+            toast(
+                AppLang.tr(
+                    "ไม่พบไฟล์ในเครื่อง (อาจถูกย้ายหรือลบแล้ว)",
+                    "File not found on device (may have been moved or deleted)",
+                )
+            )
             return
         }
 
@@ -5864,16 +6206,26 @@ class MainActivity : AppCompatActivity() {
                     putExtra(Intent.EXTRA_SUBJECT, displayName)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                startActivity(Intent.createChooser(shareIntent, "แชร์ไฟล์ $displayName"))
+                startActivity(
+                    Intent.createChooser(
+                        shareIntent,
+                        AppLang.tr("แชร์ไฟล์ $displayName", "Share file $displayName"),
+                    )
+                )
             } else {
                 val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, mimeType)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                startActivity(Intent.createChooser(viewIntent, "เปิดไฟล์ $displayName"))
+                startActivity(
+                    Intent.createChooser(
+                        viewIntent,
+                        AppLang.tr("เปิดไฟล์ $displayName", "Open file $displayName"),
+                    )
+                )
             }
         } catch (e: Exception) {
-            toast("ไม่สามารถเปิดไฟล์นี้ได้: ${e.message}")
+            toast(AppLang.tr("ไม่สามารถเปิดไฟล์นี้ได้: ${e.message}", "Unable to open file: ${e.message}"))
         }
     }
 
@@ -5883,7 +6235,7 @@ class MainActivity : AppCompatActivity() {
         if (text.isEmpty()) return
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) {
-            toast("ระบบยังไม่พร้อมใช้งาน")
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
             return
         }
 
@@ -5909,12 +6261,22 @@ class MainActivity : AppCompatActivity() {
                             renderDirectChatMessages()
                         }
                         if (rec.status == "pending") {
-                            toast("เพื่อนออฟไลน์ — บันทึกข้อความลงคิวรอส่งแล้ว")
+                            toast(
+                                AppLang.tr(
+                                    "เพื่อนออฟไลน์ — บันทึกข้อความลงคิวรอส่งแล้ว",
+                                    "Peer offline — message queued for delivery",
+                                )
+                            )
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         DebugLogStore.log("CHAT", "sendDirectText error: ${parsed.error}")
-                        toast("ส่งข้อความไม่สำเร็จ: ${parsed.error}")
+                        toast(
+                            AppLang.tr(
+                                "ส่งข้อความไม่สำเร็จ: ${parsed.error}",
+                                "Failed to send message: ${parsed.error}",
+                            )
+                        )
                     }
                 }
             }
@@ -5944,10 +6306,10 @@ class MainActivity : AppCompatActivity() {
     private fun sendPickedDirectFile(contact: ContactSummary, uri: Uri) {
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) {
-            toast("ระบบยังไม่พร้อมใช้งาน")
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
             return
         }
-        toast("กำลังเตรียมและส่งไฟล์...")
+        toast(AppLang.tr("กำลังเตรียมและส่งไฟล์...", "Preparing and sending file..."))
         directChatAttachBtn.isEnabled = false
 
         worker.execute {
@@ -5967,10 +6329,10 @@ class MainActivity : AppCompatActivity() {
                         output.flush()
                     }
                 } ?: run {
-                    copyError = "ไม่สามารถอ่านไฟล์จากตัวเลือกได้"
+                    copyError = AppLang.tr("ไม่สามารถอ่านไฟล์จากตัวเลือกได้", "Unable to read picked file")
                 }
             } catch (e: Exception) {
-                copyError = e.message ?: "คัดลอกไฟล์ชั่วคราวไม่สำเร็จ"
+                copyError = e.message ?: AppLang.tr("คัดลอกไฟล์ชั่วคราวไม่สำเร็จ", "Failed to copy temporary file")
             }
 
             if (copyError != null || !tempFile.exists()) {
@@ -5978,7 +6340,13 @@ class MainActivity : AppCompatActivity() {
                 tempDir.delete()
                 runOnUiThread {
                     directChatAttachBtn.isEnabled = true
-                    toast("แนบไฟล์ไม่สำเร็จ: ${copyError ?: "ไม่พบไฟล์"}")
+                    val errFallback = AppLang.tr("ไม่พบไฟล์", "file not found")
+                    toast(
+                        AppLang.tr(
+                            "แนบไฟล์ไม่สำเร็จ: ${copyError ?: errFallback}",
+                            "Failed to attach file: ${copyError ?: errFallback}",
+                        )
+                    )
                 }
                 return@execute
             }
@@ -5996,7 +6364,7 @@ class MainActivity : AppCompatActivity() {
                 when (parsed) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         DebugLogStore.log("FILE", "sendPickedDirectFile ok ($originalName)")
-                        toast("ส่งไฟล์ \"$originalName\" สำเร็จ")
+                        toast(AppLang.tr("ส่งไฟล์ \"$originalName\" สำเร็จ", "Sent \"$originalName\""))
                         if (activeDirectChatContact?.peerFingerprint?.equals(
                                 contact.peerFingerprint,
                                 ignoreCase = true,
@@ -6007,7 +6375,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         DebugLogStore.log("FILE", "sendPickedDirectFile error: ${parsed.error}")
-                        toast("ส่งไฟล์ไม่สำเร็จ: ${parsed.error}")
+                        toast(AppLang.tr("ส่งไฟล์ไม่สำเร็จ: ${parsed.error}", "Failed to send file: ${parsed.error}"))
                     }
                 }
             }
@@ -6029,9 +6397,19 @@ class MainActivity : AppCompatActivity() {
                     is NativeTalkBridge.JniResult.Ok -> {
                         val sentCount = parsed.data.optInt("sentCount", 0)
                         if (sentCount > 0) {
-                            toast("ส่งข้อความค้างส่งสำเร็จ $sentCount รายการ")
+                            toast(
+                                AppLang.tr(
+                                    "ส่งข้อความค้างส่งสำเร็จ $sentCount รายการ",
+                                    "Sent $sentCount queued message(s)",
+                                )
+                            )
                         } else {
-                            toast("เพื่อนยังออฟไลน์ หรือไม่มีข้อความค้างส่ง")
+                            toast(
+                                AppLang.tr(
+                                    "เพื่อนยังออฟไลน์ หรือไม่มีข้อความค้างส่ง",
+                                    "Peer is still offline or no queued messages",
+                                )
+                            )
                         }
                         if (activeDirectChatContact?.peerFingerprint?.equals(
                                 target.peerFingerprint,
@@ -6042,7 +6420,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     is NativeTalkBridge.JniResult.Err -> {
-                        toast("ส่งคิวไม่สำเร็จ: ${parsed.error}")
+                        toast(AppLang.tr("ส่งคิวไม่สำเร็จ: ${parsed.error}", "Failed to flush queue: ${parsed.error}"))
                     }
                 }
             }
@@ -6077,9 +6455,12 @@ class MainActivity : AppCompatActivity() {
 
         val displayPeer = resolveCallerDisplayName(fallbackPeerName, peerFingerprint)
         val bodyPreview = if (record.kind == "file") {
-            "📎 ส่งไฟล์: ${record.fileName ?: "file.bin"} (${formatFileSizeHuman(record.fileSize)})"
+            AppLang.tr(
+                "📎 ส่งไฟล์: ${record.fileName ?: "file.bin"} (${formatFileSizeHuman(record.fileSize)})",
+                "📎 Sent file: ${record.fileName ?: "file.bin"} (${formatFileSizeHuman(record.fileSize)})",
+            )
         } else {
-            record.text.orEmpty().ifBlank { "ข้อความใหม่" }
+            record.text.orEmpty().ifBlank { AppLang.tr("ข้อความใหม่", "New message") }
         }
         postIncomingDirectNotification(peerFingerprint, displayPeer, bodyPreview)
     }
@@ -6164,7 +6545,7 @@ class MainActivity : AppCompatActivity() {
             it.name.equals(callerName, ignoreCase = true) ||
                 it.effectiveName.equals(callerName, ignoreCase = true)
         }?.let { return resolveContactDisplayName(it) }
-        return callerName.ifBlank { "คู่สาย" }
+        return callerName.ifBlank { AppLang.tr("คู่สาย", "Peer") }
     }
 
     private fun extractInitial(name: String): String {
