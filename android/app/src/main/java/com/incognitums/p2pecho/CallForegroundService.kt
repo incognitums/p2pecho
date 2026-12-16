@@ -53,10 +53,14 @@ class CallForegroundService : Service() {
         private const val CALL_CHANNEL_ID = "p2pecho_call_channel"
         const val INCOMING_CALL_CHANNEL_ID = "p2pecho_incoming_call"
         const val MESSAGE_CHANNEL_ID = "p2pecho_messages"
+        const val MISSED_CALL_CHANNEL_ID = "p2pecho_missed_call"
 
         private const val FOREGROUND_NOTIF_ID = 3001
         const val INCOMING_CALL_NOTIF_ID = 3002
         private const val BOOT_FALLBACK_NOTIF_ID = 3004
+
+        private fun missedCallNotifId(peerFp: String): Int =
+            3200 + (peerFp.lowercase(Locale.US).hashCode() and 0x1FF)
 
         private const val POLL_INTERVAL_MS = 200L
 
@@ -458,6 +462,20 @@ class CallForegroundService : Service() {
                 setShowBadge(true)
             }
             nm.createNotificationChannel(msgChannel)
+
+            // 5) Missed Call Channel
+            val missedCallChannel = NotificationChannel(
+                MISSED_CALL_CHANNEL_ID,
+                AppLang.tr("สายที่ไม่ได้รับ", "Missed Calls"),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = AppLang.tr(
+                    "แจ้งเตือนเมื่อมีสายเรียกเข้าหรือสายซ้อนที่ไม่ได้รับ",
+                    "Notifications for missed incoming or call-waiting calls",
+                )
+                setShowBadge(true)
+            }
+            nm.createNotificationChannel(missedCallChannel)
         }
 
         fun startIncomingAlert(context: Context) {
@@ -738,6 +756,103 @@ class CallForegroundService : Service() {
             } catch (_: SecurityException) {
             }
         }
+
+        fun dismissMissedCallNotification(context: Context, peerFp: String) {
+            val cleanFp = peerFp.trim()
+            if (cleanFp.isEmpty()) return
+            try {
+                NotificationManagerCompat.from(context.applicationContext)
+                    .cancel(missedCallNotifId(cleanFp))
+            } catch (_: Exception) {
+            }
+        }
+
+        fun showMissedCallNotification(
+            context: Context,
+            callerName: String,
+            peerFp: String,
+        ) {
+            val appCtx = context.applicationContext
+            ensureNotificationChannels(appCtx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+            }
+
+            val resolvedName = callerName.trim().ifBlank { AppLang.tr("คู่สาย", "Peer") }
+            val cleanFp = peerFp.trim()
+            val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+            val title = AppLang.tr(
+                "📞 สายที่ไม่ได้รับจาก $resolvedName",
+                "📞 Missed call from $resolvedName",
+            )
+            val body = AppLang.tr(
+                "แตะเพื่อเปิดแชท หรือกดโทรกลับได้ทันที · $timeStr",
+                "Tap to open chat or call back · $timeStr",
+            )
+
+            val openChatIntent = Intent(appCtx, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_OPEN_CHAT
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_FP, cleanFp)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_NAME, resolvedName)
+            }
+            val baseReqCode = missedCallNotifId(cleanFp)
+            val contentPending = PendingIntent.getActivity(
+                appCtx,
+                baseReqCode + 10_000,
+                openChatIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val callbackIntent = Intent(appCtx, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_CALLBACK_PEER
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_FP, cleanFp)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_NAME, resolvedName)
+            }
+            val callbackPending = PendingIntent.getActivity(
+                appCtx,
+                baseReqCode + 20_000,
+                callbackIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val notif = NotificationCompat.Builder(appCtx, MISSED_CALL_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+                .setAutoCancel(true)
+                .setContentIntent(contentPending)
+                .addAction(
+                    android.R.drawable.sym_action_call,
+                    AppLang.tr("📞 โทรกลับ", "📞 Call Back"),
+                    callbackPending,
+                )
+                .addAction(
+                    android.R.drawable.stat_notify_chat,
+                    AppLang.tr("💬 แชท", "💬 Message"),
+                    contentPending,
+                )
+                .build()
+
+            try {
+                NotificationManagerCompat.from(appCtx).notify(baseReqCode, notif)
+            } catch (_: SecurityException) {
+            }
+        }
     }
 
     private var callWakeLock: PowerManager.WakeLock? = null
@@ -819,6 +934,7 @@ class CallForegroundService : Service() {
             }
 
             ACTION_REJECT_INCOMING -> {
+                TalkEngineManager.markLocalRejectInitiated()
                 dismissIncomingCallAlert(applicationContext)
                 TalkEngineManager.pendingIncomingCaller = null
                 TalkEngineManager.pendingIncomingFingerprint = null
@@ -1197,7 +1313,7 @@ class CallForegroundService : Service() {
             .setContentIntent(contentPending)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "Hangup",
+                AppLang.tr("วางสาย", "Hangup"),
                 hangupPending,
             )
             .build()

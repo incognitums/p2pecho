@@ -619,3 +619,31 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePrune
         Ok(json_ok(serde_json::json!({ "prunedCount": pruned_count })))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSetCustomRelayUrl(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    url_or_null: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let url_opt = read_jstring_opt(env, &url_or_null)?;
+        let active_url = engine.set_custom_relay_url(url_opt.as_deref())?;
+        Ok(json_ok(serde_json::json!({ "customRelayUrl": active_url })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeGetCustomRelayUrl(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let active_url = engine.get_custom_relay_url();
+        Ok(json_ok(serde_json::json!({ "customRelayUrl": active_url })))
+    })
+}

@@ -11,7 +11,7 @@ use crate::pq_crypto::{
 use crate::wire::{read_frame, write_frame, FrameType, WireError};
 use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -126,6 +126,39 @@ pub struct TalkEndpoint {
     endpoint: Endpoint,
 }
 
+/// Validates and normalizes a custom `iroh-relay` HTTP/HTTPS URL.
+pub fn normalize_custom_relay_url(raw: &str) -> Result<RelayUrl, TransportError> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return Err(TransportError::Bind("custom relay URL must not be empty".to_string()));
+    }
+    let has_http = cleaned.starts_with("http://");
+    let has_https = cleaned.starts_with("https://");
+    if !has_http && !has_https {
+        return Err(TransportError::Bind(
+            "custom relay URL must use http:// or https:// scheme".to_string(),
+        ));
+    }
+    let after_scheme = if has_https {
+        &cleaned["https://".len()..]
+    } else {
+        &cleaned["http://".len()..]
+    };
+    let host_part = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host_part.is_empty() {
+        return Err(TransportError::Bind(
+            "custom relay URL must include a non-empty host".to_string(),
+        ));
+    }
+    cleaned
+        .parse::<RelayUrl>()
+        .map_err(|e| TransportError::Bind(format!("invalid custom relay URL '{}': {}", cleaned, e)))
+}
+
 impl TalkEndpoint {
     /// Binds a new `iroh::Endpoint` with a fresh random `SecretKey` and `P2PECHO_ALPN`.
     pub async fn bind() -> Result<Self, TransportError> {
@@ -136,7 +169,24 @@ impl TalkEndpoint {
 
     /// Binds a new `iroh::Endpoint` with an explicit `SecretKey` and `P2PECHO_ALPN`.
     pub async fn bind_with_secret_key(secret_key: SecretKey) -> Result<Self, TransportError> {
-        let endpoint = Endpoint::builder(presets::N0)
+        Self::bind_with_secret_key_and_relay(secret_key, None).await
+    }
+
+    /// Binds a new `iroh::Endpoint` with an explicit `SecretKey`, optional custom `iroh-relay`
+    /// URL (`http://` or `https://`), and `P2PECHO_ALPN`.
+    pub async fn bind_with_secret_key_and_relay(
+        secret_key: SecretKey,
+        custom_relay_url: Option<&str>,
+    ) -> Result<Self, TransportError> {
+        let custom_url: Option<RelayUrl> = match custom_relay_url {
+            Some(raw) if !raw.trim().is_empty() => Some(normalize_custom_relay_url(raw)?),
+            _ => None,
+        };
+        let mut builder = Endpoint::builder(presets::N0);
+        if let Some(relay_url) = custom_url {
+            builder = builder.relay_mode(RelayMode::custom([relay_url]));
+        }
+        let endpoint = builder
             .secret_key(secret_key)
             .alpns(vec![P2PECHO_ALPN.to_vec()])
             .transport_config(tuned_quic_transport_config())

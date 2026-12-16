@@ -138,6 +138,12 @@ object NativeTalkBridge {
         maxAgeSecs: Long,
     ): String
 
+    @JvmStatic
+    external fun nativeSetCustomRelayUrl(handle: Long, urlOrNull: String?): String
+
+    @JvmStatic
+    external fun nativeGetCustomRelayUrl(handle: Long): String
+
     sealed class JniResult<out T> {
         data class Ok<T>(val data: T) : JniResult<T>()
         data class Err(val error: String) : JniResult<Nothing>()
@@ -284,6 +290,15 @@ object TalkEngineManager {
 
     @Volatile
     var pendingIncomingFingerprint: String? = null
+
+    @Volatile
+    var pendingCallWaitingCaller: String? = null
+
+    @Volatile
+    var pendingCallWaitingFingerprint: String? = null
+
+    @Volatile
+    private var localRejectInProgress: Boolean = false
 
     @Volatile
     var onExternalHangupCallback: (() -> Unit)? = null
@@ -453,9 +468,24 @@ object TalkEngineManager {
         }
     }
 
+    fun markLocalRejectInitiated() {
+        localRejectInProgress = true
+    }
+
+    fun clearLocalRejectInitiated() {
+        localRejectInProgress = false
+    }
+
+    fun consumeLocalRejectInitiated(): Boolean {
+        val prev = localRejectInProgress
+        localRejectInProgress = false
+        return prev
+    }
+
     private fun handleBackgroundOrLockedEvent(appCtx: Context, ev: JSONObject) {
         when (ev.optString("type", "")) {
             "IncomingCall" -> {
+                localRejectInProgress = false
                 val rawCaller = ev.optString("callerName", "Unknown")
                 val fp = ev.optString("fingerprint", "")
                 val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp)
@@ -464,9 +494,12 @@ object TalkEngineManager {
                 CallForegroundService.handleBackgroundIncomingCall(appCtx, displayName, fp)
             }
             "CallWaiting" -> {
+                localRejectInProgress = false
                 val rawCaller = ev.optString("callerName", "Unknown")
                 val fp = ev.optString("fingerprint", "")
                 val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp)
+                pendingCallWaitingCaller = displayName
+                pendingCallWaitingFingerprint = fp
                 CallForegroundService.handleBackgroundCallWaiting(appCtx, displayName, fp)
                 val activeListener = onUiEventListener
                 if (activeListener != null) {
@@ -476,7 +509,17 @@ object TalkEngineManager {
                 }
             }
             "CallWaitingEnded" -> {
+                val reason = ev.optString("reason", "")
+                val waitingCaller = pendingCallWaitingCaller
+                val waitingFp = pendingCallWaitingFingerprint.orEmpty()
+                pendingCallWaitingCaller = null
+                pendingCallWaitingFingerprint = null
                 CallForegroundService.dismissCallWaitingAlert(appCtx)
+                if (reason == "caller cancelled" && !localRejectInProgress) {
+                    val missedName = resolvePeerDisplayName(appCtx, waitingCaller.orEmpty(), waitingFp)
+                    CallForegroundService.showMissedCallNotification(appCtx, missedName, waitingFp)
+                }
+                localRejectInProgress = false
                 val activeListener = onUiEventListener
                 if (activeListener != null) {
                     mainHandler.post { activeListener.invoke(ev) }
@@ -518,10 +561,19 @@ object TalkEngineManager {
                 )
             }
             "Hangup" -> {
+                val hadPendingIncoming =
+                    !pendingIncomingCaller.isNullOrBlank() || !pendingIncomingFingerprint.isNullOrBlank()
+                val missedRawCaller = pendingIncomingCaller.orEmpty()
+                val missedFp = pendingIncomingFingerprint.orEmpty()
                 pendingIncomingCaller = null
                 pendingIncomingFingerprint = null
                 CallForegroundService.dismissIncomingCallAlert(appCtx)
                 CallForegroundService.dismissCallWaitingAlert(appCtx)
+                if (!inCall && hadPendingIncoming && !localRejectInProgress) {
+                    val missedName = resolvePeerDisplayName(appCtx, missedRawCaller, missedFp)
+                    CallForegroundService.showMissedCallNotification(appCtx, missedName, missedFp)
+                }
+                localRejectInProgress = false
                 if (inCall) {
                     stopCallMedia(appCtx)
                 }
@@ -533,8 +585,11 @@ object TalkEngineManager {
                 }
             }
             "Connected" -> {
+                localRejectInProgress = false
                 pendingIncomingCaller = null
                 pendingIncomingFingerprint = null
+                pendingCallWaitingCaller = null
+                pendingCallWaitingFingerprint = null
                 CallForegroundService.dismissIncomingCallAlert(appCtx)
                 val rawPeerName = ev.optString("peerName", AppLang.tr("คู่สาย", "Peer"))
                 val peerName = resolvePeerDisplayName(appCtx, rawPeerName, "")
@@ -758,6 +813,46 @@ object TalkEngineManager {
         ) {
             is NativeTalkBridge.JniResult.Ok ->
                 NativeTalkBridge.JniResult.Ok(parsed.data.optInt("prunedCount", 0))
+            is NativeTalkBridge.JniResult.Err -> parsed
+        }
+    }
+
+    fun getCustomRelayUrl(): NativeTalkBridge.JniResult<String?> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return when (
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeGetCustomRelayUrl(handle)
+            )
+        ) {
+            is NativeTalkBridge.JniResult.Ok -> {
+                val url = if (parsed.data.isNull("customRelayUrl")) {
+                    null
+                } else {
+                    parsed.data.optString("customRelayUrl", "").takeIf { it.isNotBlank() }
+                }
+                NativeTalkBridge.JniResult.Ok(url)
+            }
+            is NativeTalkBridge.JniResult.Err -> parsed
+        }
+    }
+
+    fun setCustomRelayUrl(urlOrNull: String?): NativeTalkBridge.JniResult<String?> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return when (
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeSetCustomRelayUrl(handle, urlOrNull)
+            )
+        ) {
+            is NativeTalkBridge.JniResult.Ok -> {
+                val url = if (parsed.data.isNull("customRelayUrl")) {
+                    null
+                } else {
+                    parsed.data.optString("customRelayUrl", "").takeIf { it.isNotBlank() }
+                }
+                NativeTalkBridge.JniResult.Ok(url)
+            }
             is NativeTalkBridge.JniResult.Err -> parsed
         }
     }

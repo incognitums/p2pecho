@@ -36,7 +36,8 @@
   - **Boot & Package-Update Auto-Start (`BootReceiver`):** Resumes standby listening after reboot/app update (Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network recovery, and `BOOT_COUNT` missed-boot detection).
   - **In-App Background & Auto-Launch Guide:** Detects unconfigured OEM power controls (Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, Samsung) and shows an actionable setup checklist.
   - **Bilingual EN / TH UI (`AppLang`):** Supports `Auto` (system locale), `English (EN)`, and `ไทย (TH)` with a 1-tap `🌐` switcher across all screens, dialogs, and notifications.
-  - **Live Network/Relay Badge & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`) and privacy-safe 500-line diagnostics log.
+  - **Live Network/Relay Badge, Custom Relay & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`), self-hosted custom `iroh-relay` URL configuration (`relay_config.json`), opt-in manual GitHub release check, and privacy-safe 500-line diagnostics log.
+- **Missed Call Notifications with Quick Actions:** Missed incoming and cancelled call-waiting notifications with `📞 Call Back` and `💬 Message` quick actions while suppressing missed-call alerts on local declines.
 - **Signed Release APKs & Automated CI:**
   - R8-minified ~6.2 MB release APKs with reproducible GitHub Actions builds, `SHA256SUMS.txt`, and `apksigner` verification ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
 - **Zero-Server `ECHO1.` Pairing:**
@@ -66,6 +67,16 @@
 3. Grant **Microphone** and **Notifications**, then tap the in-app **Background & Auto-Launch** banner (`Setup`) to allow unrestricted battery and **Auto-launch / Background activity** (especially on Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, and Samsung).
 4. Tap **`🌐 TH` / `🌐 EN`** in the top bar anytime to switch between **Auto**, **English**, and **Thai**.
 5. **Pair & Call:** Device A opens **My QR** → Device B opens **Contacts → `+ Add Friend`** → scan QR or paste `ECHO1.` code, then call (`📞`), chat (`💬`), or send files directly 1:1.
+
+### Obtainium Auto-Update & In-App Check
+- For automated Android release tracking on your device, import [`docs/obtainium-p2pecho.json`](docs/obtainium-p2pecho.json) into [Obtainium](https://github.com/ImranR98/Obtainium) or point Obtainium at `https://github.com/incognitums/p2pecho` (filtering release assets matching `p2pecho-android-.*-arm64-v8a-release\.apk`).
+- You can also trigger a manual release check anytime inside **My QR → Advanced Settings → Check for Updates (GitHub)**. The app never queries GitHub automatically on startup or in the background; always verify `SHA256SUMS.txt` and the `apksigner` SHA-256 certificate fingerprint before installing.
+
+### Phase 2B / `v0.3.0-dev` Capabilities in Progress
+- **Encrypted Backup (`.p2pecho-backup`):** Export and restore identity keys, contacts, and optional chat history (`scrypt` + `AES-256-GCM`).
+- **Biometric / PIN App Lock & Screen Security:** Optional lock screen authentication and `FLAG_SECURE` window protection.
+- **Disappearing Messages & Safety Number:** Per-contact message retention pruning and out-of-band fingerprint/safety-number verification.
+- **Custom `iroh-relay` URL & Missed Call Notifications:** Self-hosted `iroh-relay` endpoint selection (`http://` / `https://`) and missed-call notifications with call-back/message quick actions.
 
 ---
 

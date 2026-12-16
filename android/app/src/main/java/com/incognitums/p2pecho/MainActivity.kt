@@ -103,6 +103,8 @@ class MainActivity : AppCompatActivity() {
         private const val IMAGE_CACHE_BYTES = 8 * 1024 * 1024
         private const val PREFS_NICKNAMES = "p2pecho_contact_nicknames"
         private const val MESSAGE_CHANNEL_ID = "p2pecho_messages"
+        const val ACTION_OPEN_CHAT = "com.incognitums.p2pecho.ACTION_OPEN_CHAT"
+        const val ACTION_CALLBACK_PEER = "com.incognitums.p2pecho.ACTION_CALLBACK_PEER"
         const val EXTRA_OPEN_CHAT_PEER_FP = "open_chat_peer_fp"
         const val EXTRA_OPEN_CHAT_PEER_NAME = "open_chat_peer_name"
         const val EXTRA_INCOMING_CALL = "incoming_call"
@@ -242,6 +244,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingCameraPhotoFile: File? = null
     private var pendingOpenChatPeerFp: String? = null
     private var pendingOpenChatPeerName: String? = null
+    private var pendingCallbackPeerFp: String? = null
+    private var pendingCallbackPeerName: String? = null
 
     // Active Add-Friend Dialog references (so Camera / Gallery callbacks update it live)
     private var activeAddFriendDialog: AlertDialog? = null
@@ -258,6 +262,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var meEcho1CodeText: TextView
     private lateinit var receivedStorageStatsText: TextView
     private lateinit var clearReceivedFilesBtn: Button
+    private lateinit var customRelayBtn: Button
+    private lateinit var checkUpdateBtn: Button
     private lateinit var renameInput: EditText
     private lateinit var bootStatusText: TextView
     private lateinit var langSwitchBadge: TextView
@@ -762,7 +768,7 @@ class MainActivity : AppCompatActivity() {
         captureChatIntentExtras(intent)
         captureIncomingCallIntentExtras(intent)
         syncAppLockOverlayVisibility(autoPromptBiometric = false)
-        tryOpenPendingDirectChatFromIntent()
+        tryConsumePendingNavigationIntents()
     }
 
     override fun onResume() {
@@ -805,6 +811,7 @@ class MainActivity : AppCompatActivity() {
         }
         syncDirectChatCallStateUi()
         syncAppLockOverlayVisibility(autoPromptBiometric = true)
+        tryConsumePendingNavigationIntents()
         pruneAllDisappearingChatsAsync()
     }
 
@@ -936,6 +943,7 @@ class MainActivity : AppCompatActivity() {
                         updateListenBadgeUi()
                         updateNetworkAndDebugUi()
                         refreshContactsAsync()
+                        refreshCustomRelayLabelAsync()
                         refreshNetworkHealthAsync(forceNotifyChange = false)
                         if (listenError != null) {
                             toast(
@@ -1487,7 +1495,7 @@ class MainActivity : AppCompatActivity() {
                                 contactsListContainer.addView(buildContactCard(contact))
                             }
                         }
-                        tryOpenPendingDirectChatFromIntent()
+                        tryConsumePendingNavigationIntents()
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         toast(
@@ -2538,6 +2546,38 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(clearReceivedFilesBtn)
 
+        // Custom iroh-relay URL configuration
+        customRelayBtn = makeActionButton(
+            formatCustomRelayButtonLabel(null),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+            setOnClickListener { showCustomRelayDialog() }
+        }
+        advancedContentContainer.addView(customRelayBtn)
+
+        // Opt-in GitHub Release update check (only runs when user explicitly taps this button)
+        checkUpdateBtn = makeActionButton(
+            AppLang.tr("🔄 ตรวจเวอร์ชันล่าสุด (GitHub)", "🔄 Check for Updates (GitHub)"),
+            COL_SURFACE_ALT,
+            COL_EMERALD,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { checkForLatestReleaseOnGitHub() }
+        }
+        advancedContentContainer.addView(checkUpdateBtn)
+
         // Network Health Status & Manual Refresh
         advancedContentContainer.addView(
             makeFieldLabel(AppLang.tr("สถานะเครือข่าย & Relay (Self-Check)", "Network & Relay Status (Self-Check)")).apply {
@@ -3220,6 +3260,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rejectCallWaiting() {
+        TalkEngineManager.markLocalRejectInitiated()
         hideCallWaitingBanner()
         val handle = TalkEngineManager.engineHandle
         if (handle == 0L) return
@@ -3559,6 +3600,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val displayName = resolveContactDisplayName(contact)
+        CallForegroundService.dismissMissedCallNotification(applicationContext, contact.peerFingerprint)
         activeCallPeerFingerprint = contact.peerFingerprint
         hangupRequested = false
         showActiveCallOverlay(displayName, isDialing = true)
@@ -3677,6 +3719,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rejectIncomingCall() {
+        TalkEngineManager.markLocalRejectInitiated()
         stopRingtoneAndRingback()
         CallForegroundService.dismissIncomingCallAlert(applicationContext)
         TalkEngineManager.pendingIncomingCaller = null
@@ -4532,19 +4575,36 @@ class MainActivity : AppCompatActivity() {
     private fun handleEngineEventOnUi(ev: JSONObject) {
         when (ev.optString("type", "")) {
             "IncomingCall" -> {
+                TalkEngineManager.clearLocalRejectInitiated()
                 val caller = ev.optString("callerName", "Unknown")
                 val fp = ev.optString("fingerprint", "")
                 showIncomingOverlay(caller, fp)
             }
             "CallWaiting" -> {
+                TalkEngineManager.clearLocalRejectInitiated()
                 val caller = ev.optString("callerName", "Unknown")
                 val fp = ev.optString("fingerprint", "")
                 showCallWaitingBanner(caller, fp)
             }
             "CallWaitingEnded" -> {
+                val reason = ev.optString("reason", "")
+                val waitingCaller = pendingCallWaitingCaller ?: TalkEngineManager.pendingCallWaitingCaller
+                val waitingFp = pendingCallWaitingFingerprint
+                    ?: TalkEngineManager.pendingCallWaitingFingerprint.orEmpty()
+                TalkEngineManager.pendingCallWaitingCaller = null
+                TalkEngineManager.pendingCallWaitingFingerprint = null
                 hideCallWaitingBanner()
+                val wasLocalReject = TalkEngineManager.consumeLocalRejectInitiated()
+                if (reason.equals("caller cancelled", ignoreCase = true) &&
+                    !wasLocalReject &&
+                    (!waitingCaller.isNullOrBlank() || waitingFp.isNotBlank())
+                ) {
+                    val missedName = resolveCallerDisplayName(waitingCaller.orEmpty(), waitingFp)
+                    CallForegroundService.showMissedCallNotification(applicationContext, missedName, waitingFp)
+                }
             }
             "Connected" -> {
+                TalkEngineManager.clearLocalRejectInitiated()
                 stopAndReleaseAudioPlayer()
                 cancelVoiceNoteRecording(silent = true)
                 stopRingtoneAndRingback()
@@ -4680,9 +4740,23 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             "Hangup" -> {
+                val hadPendingIncoming =
+                    !pendingIncomingCaller.isNullOrBlank() ||
+                        !pendingIncomingFingerprint.isNullOrBlank() ||
+                        !TalkEngineManager.pendingIncomingCaller.isNullOrBlank() ||
+                        !TalkEngineManager.pendingIncomingFingerprint.isNullOrBlank()
+                val missedRawCaller = pendingIncomingCaller
+                    ?: TalkEngineManager.pendingIncomingCaller.orEmpty()
+                val missedFp = pendingIncomingFingerprint
+                    ?: TalkEngineManager.pendingIncomingFingerprint.orEmpty()
+                val wasLocalReject = TalkEngineManager.consumeLocalRejectInitiated()
                 CallForegroundService.dismissIncomingCallAlert(applicationContext)
                 TalkEngineManager.pendingIncomingCaller = null
                 TalkEngineManager.pendingIncomingFingerprint = null
+                if (!TalkEngineManager.inCall && hadPendingIncoming && !wasLocalReject) {
+                    val missedName = resolveCallerDisplayName(missedRawCaller, missedFp)
+                    CallForegroundService.showMissedCallNotification(applicationContext, missedName, missedFp)
+                }
                 if (TalkEngineManager.inCall) {
                     TalkEngineManager.stopCallMedia(applicationContext)
                 }
@@ -4789,20 +4863,89 @@ class MainActivity : AppCompatActivity() {
 
     private fun captureChatIntentExtras(intent: Intent?) {
         if (intent == null) return
+        val action = intent.action
         val fp = intent.getStringExtra(EXTRA_OPEN_CHAT_PEER_FP)?.trim()
         val name = intent.getStringExtra(EXTRA_OPEN_CHAT_PEER_NAME)?.trim()
+        if (action == ACTION_CALLBACK_PEER && (!fp.isNullOrEmpty() || !name.isNullOrEmpty())) {
+            pendingCallbackPeerFp = fp
+            pendingCallbackPeerName = name
+            intent.removeExtra(EXTRA_OPEN_CHAT_PEER_FP)
+            intent.removeExtra(EXTRA_OPEN_CHAT_PEER_NAME)
+            if (intent.action == ACTION_CALLBACK_PEER) {
+                intent.action = null
+            }
+            return
+        }
         if (!fp.isNullOrEmpty() || !name.isNullOrEmpty()) {
             pendingOpenChatPeerFp = fp
             pendingOpenChatPeerName = name
             intent.removeExtra(EXTRA_OPEN_CHAT_PEER_FP)
             intent.removeExtra(EXTRA_OPEN_CHAT_PEER_NAME)
+            if (intent.action == ACTION_OPEN_CHAT) {
+                intent.action = null
+            }
+        }
+    }
+
+    private fun isAppCurrentlyLocked(): Boolean =
+        ::appLockOverlay.isInitialized && appLockOverlay.visibility == View.VISIBLE
+
+    private fun tryConsumePendingNavigationIntents() {
+        if (isAppCurrentlyLocked()) return
+        tryOpenPendingDirectChatFromIntent()
+        tryOpenPendingCallbackFromIntent()
+    }
+
+    private fun tryOpenPendingCallbackFromIntent() {
+        if (isAppCurrentlyLocked()) return
+        val targetFp = pendingCallbackPeerFp
+        val targetName = pendingCallbackPeerName
+        if (targetFp.isNullOrEmpty() && targetName.isNullOrEmpty()) return
+
+        if (!targetFp.isNullOrEmpty()) {
+            CallForegroundService.dismissMissedCallNotification(applicationContext, targetFp)
+        }
+
+        val matched = when {
+            !targetFp.isNullOrEmpty() -> cachedContacts.firstOrNull {
+                it.peerFingerprint.equals(targetFp, ignoreCase = true)
+            }
+            !targetName.isNullOrEmpty() -> cachedContacts.firstOrNull {
+                it.name.equals(targetName, ignoreCase = true) ||
+                    it.effectiveName.equals(targetName, ignoreCase = true)
+            }
+            else -> null
+        }
+
+        if (matched != null) {
+            pendingCallbackPeerFp = null
+            pendingCallbackPeerName = null
+            dialContact(matched)
+        } else if (!targetName.isNullOrEmpty() && TalkEngineManager.engineHandle != 0L) {
+            pendingCallbackPeerFp = null
+            pendingCallbackPeerName = null
+            dialContact(
+                ContactSummary(
+                    name = targetName,
+                    alias = null,
+                    peerFingerprint = targetFp.orEmpty(),
+                    endpointId = "",
+                    directAddr = null,
+                    addedAt = 0L,
+                )
+            )
         }
     }
 
     private fun tryOpenPendingDirectChatFromIntent() {
+        if (isAppCurrentlyLocked()) return
         val targetFp = pendingOpenChatPeerFp
         val targetName = pendingOpenChatPeerName
         if (targetFp.isNullOrEmpty() && targetName.isNullOrEmpty()) return
+
+        if (!targetFp.isNullOrEmpty()) {
+            CallForegroundService.dismissMissedCallNotification(applicationContext, targetFp)
+        }
 
         val matched = when {
             !targetFp.isNullOrEmpty() -> cachedContacts.firstOrNull {
@@ -5419,6 +5562,7 @@ class MainActivity : AppCompatActivity() {
         this.openedFromActiveCall = openedFromActiveCall
         activeDirectChatContact = contact
         val key = contact.peerFingerprint.lowercase(Locale.US)
+        CallForegroundService.dismissMissedCallNotification(applicationContext, contact.peerFingerprint)
         if (TalkEngineManager.clearUnread(contact.peerFingerprint)) {
             renderContactListFromCache()
         }
@@ -7409,7 +7553,10 @@ class MainActivity : AppCompatActivity() {
             authenticateWithBiometricOrCredential {
                 PrivacyPrefs.markUnlocked()
                 syncAppLockOverlayVisibility(autoPromptBiometric = false)
+                tryConsumePendingNavigationIntents()
             }
+        } else if (!shouldLock) {
+            tryConsumePendingNavigationIntents()
         }
     }
 
@@ -7823,6 +7970,309 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
             .show()
+    }
+
+    private fun formatCustomRelayButtonLabel(relayUrl: String?): String {
+        val clean = relayUrl?.trim().orEmpty()
+        if (clean.isEmpty()) {
+            return AppLang.tr(
+                "🌐 Relay Server: ค่าเริ่มต้น (n0)",
+                "🌐 Relay Server: Default (n0)",
+            )
+        }
+        val hostLabel = try {
+            val uri = Uri.parse(clean)
+            val h = uri.host?.takeIf { it.isNotBlank() }
+            val p = if (uri.port > 0) ":${uri.port}" else ""
+            if (h != null) "$h$p" else clean
+        } catch (_: Exception) {
+            clean
+        }
+        return AppLang.tr(
+            "🌐 Relay: $hostLabel",
+            "🌐 Relay: $hostLabel",
+        )
+    }
+
+    private fun refreshCustomRelayLabelAsync() {
+        if (!::customRelayBtn.isInitialized) return
+        if (TalkEngineManager.engineHandle == 0L) return
+        controlExecutor.execute {
+            val res = TalkEngineManager.getCustomRelayUrl()
+            if (res is NativeTalkBridge.JniResult.Ok) {
+                runOnUiThread {
+                    if (!isDestroyed && ::customRelayBtn.isInitialized) {
+                        customRelayBtn.text = formatCustomRelayButtonLabel(res.data)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showCustomRelayDialog() {
+        if (TalkEngineManager.inCall) {
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถเปลี่ยน Relay Server ระหว่างที่กำลังสนทนาอยู่ได้",
+                    "Cannot change Relay Server during an active call",
+                )
+            )
+            return
+        }
+        if (TalkEngineManager.engineHandle == 0L) {
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
+            return
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COL_SURFACE)
+            setPadding(dp(20), dp(18), dp(20), dp(12))
+        }
+        val titleTv = TextView(this).apply {
+            text = AppLang.tr("ตั้งค่า Custom iroh-relay", "Custom iroh-relay Server")
+            textSize = 18f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            setPadding(0, 0, 0, dp(6))
+        }
+        val descTv = TextView(this).apply {
+            text = AppLang.tr(
+                "สำหรับผู้ที่รัน iroh-relay ของตัวเองเพื่อลดการพึ่งพา public relay ของ n0 (รองรับ http:// หรือ https:// เว้นว่างเพื่อกลับเป็นค่าเริ่มต้น n0)",
+                "For self-hosted iroh-relay instances to reduce reliance on n0 public relays (http:// or https://; leave blank for default n0)",
+            )
+            textSize = 12f
+            setTextColor(COL_SUBTEXT)
+            setPadding(0, 0, 0, dp(12))
+        }
+        val urlInput = makeEditText("https://relay.example.com").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        container.addView(titleTv)
+        container.addView(descTv)
+        container.addView(urlInput)
+
+        controlExecutor.execute {
+            val current = TalkEngineManager.getCustomRelayUrl()
+            val initialUrl = if (current is NativeTalkBridge.JniResult.Ok) current.data.orEmpty() else ""
+            runOnUiThread {
+                if (!isDestroyed) {
+                    urlInput.setText(initialUrl)
+                    urlInput.setSelection(initialUrl.length)
+                }
+            }
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .setPositiveButton(
+                AppLang.tr("บันทึกและเชื่อมต่อใหม่", "Save & Reconnect"),
+            ) { _, _ ->
+                val rawInput = urlInput.text.toString().trim()
+                applyCustomRelayUrlAsync(if (rawInput.isEmpty()) null else rawInput)
+            }
+            .setNeutralButton(
+                AppLang.tr("รีเซ็ตเป็นค่าเริ่มต้น (n0)", "Reset to Default (n0)"),
+            ) { _, _ ->
+                applyCustomRelayUrlAsync(null)
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+    }
+
+    private fun applyCustomRelayUrlAsync(urlOrNull: String?) {
+        toast(
+            AppLang.tr(
+                "กำลังอัปเดต Relay Server...",
+                "Updating Relay Server...",
+            )
+        )
+        worker.execute {
+            val res = TalkEngineManager.setCustomRelayUrl(urlOrNull)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                when (res) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        val activeUrl = res.data
+                        if (::customRelayBtn.isInitialized) {
+                            customRelayBtn.text = formatCustomRelayButtonLabel(activeUrl)
+                        }
+                        DebugLogStore.log("RELAY", "customRelayUrl=${activeUrl ?: "default(n0)"}")
+                        toast(
+                            if (activeUrl != null) {
+                                AppLang.tr(
+                                    "บันทึก Relay Server แล้ว: $activeUrl",
+                                    "Relay Server updated: $activeUrl",
+                                )
+                            } else {
+                                AppLang.tr(
+                                    "รีเซ็ตกลับเป็น Relay ค่าเริ่มต้น (n0) แล้ว",
+                                    "Reset to default Relay Server (n0)",
+                                )
+                            }
+                        )
+                        refreshNetworkHealthAsync(forceNotifyChange = true)
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        toast(
+                            AppLang.tr(
+                                "ตั้งค่า Relay ไม่สำเร็จ: ${res.error}",
+                                "Failed to set Relay URL: ${res.error}",
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseSemverParts(rawVersion: String?): List<Int> {
+        if (rawVersion.isNullOrBlank()) return emptyList()
+        val cleaned = rawVersion.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore('-')
+            .substringBefore('+')
+        if (cleaned.isBlank()) return emptyList()
+        return cleaned.split('.').mapNotNull { part ->
+            val digits = part.takeWhile { it.isDigit() }
+            digits.toIntOrNull()
+        }
+    }
+
+    private fun isRemoteVersionNewer(remoteTag: String?, localVersion: String?): Boolean {
+        val rParts = parseSemverParts(remoteTag)
+        val lParts = parseSemverParts(localVersion)
+        if (rParts.isEmpty() || lParts.isEmpty()) return false
+        val maxLen = maxOf(rParts.size, lParts.size)
+        for (i in 0 until maxLen) {
+            val rVal = rParts.getOrElse(i) { 0 }
+            val lVal = lParts.getOrElse(i) { 0 }
+            if (rVal > lVal) return true
+            if (rVal < lVal) return false
+        }
+        return false
+    }
+
+    private fun checkForLatestReleaseOnGitHub() {
+        val localVersion = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0L),
+                ).versionName.orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+            }
+        } catch (_: Exception) {
+            ""
+        }
+
+        toast(
+            AppLang.tr(
+                "กำลังตรวจสอบ Release ล่าสุดจาก GitHub...",
+                "Checking latest release on GitHub...",
+            )
+        )
+        worker.execute {
+            val apiUrlStr = "https://api.github.com/repos/incognitums/p2pecho/releases/latest"
+            val result = try {
+                val url = java.net.URL(apiUrlStr)
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "p2pecho-android")
+                }
+                try {
+                    val code = conn.responseCode
+                    val bodyStream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val bodyText = bodyStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    if (code !in 200..299) {
+                        Result.failure(
+                            IllegalStateException(
+                                AppLang.tr(
+                                    "GitHub API ตอบกลับ HTTP $code",
+                                    "GitHub API returned HTTP $code",
+                                )
+                            )
+                        )
+                    } else {
+                        val json = JSONObject(bodyText)
+                        val tagName = json.optString("tag_name", "").trim()
+                        val htmlUrl = json.optString(
+                            "html_url",
+                            "https://github.com/incognitums/p2pecho/releases/latest",
+                        ).trim()
+                        Result.success(Pair(tagName, htmlUrl))
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                result.fold(
+                    onSuccess = { (tagName, htmlUrl) ->
+                        val hasUpdate = isRemoteVersionNewer(tagName, localVersion)
+                        val localLabel = localVersion.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
+                        val remoteLabel = tagName.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
+                        val title = if (hasUpdate) {
+                            AppLang.tr(
+                                "🆕 พบเวอร์ชันใหม่: $remoteLabel",
+                                "🆕 Update Available: $remoteLabel",
+                            )
+                        } else {
+                            AppLang.tr(
+                                "✅ คุณใช้เวอร์ชันล่าสุดแล้ว ($localLabel)",
+                                "✅ You are up to date ($localLabel)",
+                            )
+                        }
+                        val message = AppLang.tr(
+                            "เวอร์ชันปัจจุบัน: $localLabel\nเวอร์ชันล่าสุดบน GitHub: $remoteLabel\n\nคำแนะนำความปลอดภัย: ก่อนติดตั้ง APK ให้ตรวจ SHA256SUMS.txt และตรวจสอบ apksigner SHA-256 certificate fingerprint ให้ตรงกับกุญแจปล่อยอย่างเป็นทางการเสมอ",
+                            "Installed version: $localLabel\nLatest GitHub release: $remoteLabel\n\nSecurity note: Always verify SHA256SUMS.txt and check the apksigner SHA-256 certificate fingerprint against the official release key before installing an APK.",
+                        )
+                        val builder = AlertDialog.Builder(this)
+                            .setTitle(title)
+                            .setMessage(message)
+                            .setPositiveButton(
+                                AppLang.tr("เปิดหน้า Release", "Open Release Page"),
+                            ) { _, _ ->
+                                try {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(htmlUrl)))
+                                } catch (e: Exception) {
+                                    toast(
+                                        AppLang.tr(
+                                            "เปิดเบราว์เซอร์ไม่สำเร็จ: ${e.message}",
+                                            "Unable to open browser: ${e.message}",
+                                        )
+                                    )
+                                }
+                            }
+                            .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
+                        val dialog = builder.create()
+                        dialog.show()
+                        dialog.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+                    },
+                    onFailure = { err ->
+                        toast(
+                            AppLang.tr(
+                                "ตรวจเวอร์ชันไม่สำเร็จ: ${err.message}",
+                                "Update check failed: ${err.message}",
+                            )
+                        )
+                    },
+                )
+            }
+        }
     }
 
     private fun pruneAllDisappearingChatsAsync() {

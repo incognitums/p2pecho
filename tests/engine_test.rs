@@ -504,3 +504,76 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     drop(charlie);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_custom_relay_url_validation_and_persistence() {
+    let dir = temp_engine_dir("custom_relay");
+    let config_path = dir.join("relay_config.json");
+
+    let engine = TalkEngine::new(dir.clone()).expect("create engine");
+    assert_eq!(engine.get_custom_relay_url(), None);
+
+    let init_status: Value =
+        serde_json::from_str(&engine.network_status_json()).expect("parse network_status_json");
+    assert!(init_status["customRelayUrl"].is_null());
+
+    // Invalid URLs must fail and must NOT create or overwrite relay_config.json
+    for bad in ["not-a-url", "ftp://bad.example", "https://", "javascript:alert(1)"] {
+        let err = engine
+            .set_custom_relay_url(Some(bad))
+            .expect_err(&format!("expected invalid URL '{}' to fail", bad));
+        assert!(!err.is_empty());
+        assert!(
+            !config_path.exists(),
+            "relay_config.json must not exist after invalid URL '{}'",
+            bad
+        );
+        assert_eq!(engine.get_custom_relay_url(), None);
+    }
+
+    // Valid custom HTTPS relay URL persists across TalkEngine::new
+    let saved = engine
+        .set_custom_relay_url(Some("https://relay.example.com"))
+        .expect("set valid custom relay URL");
+    assert!(saved.is_some());
+    assert!(
+        saved.as_deref().unwrap().starts_with("https://relay.example.com"),
+        "unexpected normalized URL: {:?}",
+        saved
+    );
+    assert!(config_path.exists(), "relay_config.json must be persisted");
+    assert_eq!(engine.get_custom_relay_url(), saved);
+
+    let net_after_set: Value =
+        serde_json::from_str(&engine.network_status_json()).expect("parse network_status_json");
+    assert_eq!(net_after_set["customRelayUrl"], Value::String(saved.clone().unwrap()));
+
+    drop(engine);
+
+    let reopened = TalkEngine::new(dir.clone()).expect("reopen engine from same state_dir");
+    assert_eq!(reopened.get_custom_relay_url(), saved);
+    let net_reopened: Value =
+        serde_json::from_str(&reopened.network_status_json()).expect("parse reopened status");
+    assert_eq!(net_reopened["customRelayUrl"], Value::String(saved.unwrap()));
+
+    // Empty string or None resets back to default n0 (None)
+    let reset_empty = reopened
+        .set_custom_relay_url(Some("   "))
+        .expect("reset custom relay with blank string");
+    assert_eq!(reset_empty, None);
+    assert_eq!(reopened.get_custom_relay_url(), None);
+
+    reopened
+        .set_custom_relay_url(Some("https://relay2.example.com"))
+        .expect("set second relay");
+    assert!(reopened.get_custom_relay_url().is_some());
+
+    let reset_none = reopened
+        .set_custom_relay_url(None)
+        .expect("reset custom relay with None");
+    assert_eq!(reset_none, None);
+    assert_eq!(reopened.get_custom_relay_url(), None);
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}

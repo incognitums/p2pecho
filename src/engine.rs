@@ -139,6 +139,12 @@ struct PendingIncomingSlot {
     decision_tx: oneshot::Sender<IncomingDecision>,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RelayConfigFile {
+    custom_relay_url: Option<String>,
+}
+
 /// Thread-safe, synchronous facade wrapping `tokio::runtime::Runtime`, `StoredIdentity`,
 /// `ContactStore`, `TalkEndpoint`, active `CallSession`, and a non-blocking `EngineEvent` queue.
 pub struct TalkEngine {
@@ -147,6 +153,7 @@ pub struct TalkEngine {
     contacts: ContactStore,
     identity: Mutex<Option<StoredIdentity>>,
     endpoint: Mutex<Option<TalkEndpoint>>,
+    custom_relay_url: Mutex<Option<String>>,
     active_session: Arc<Mutex<Option<Arc<CallSession>>>>,
     pending_incoming: Arc<Mutex<Option<PendingIncomingSlot>>>,
     dial_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -168,12 +175,14 @@ impl TalkEngine {
             .map_err(|e| format!("failed to build tokio runtime: {}", e))?;
 
         let contacts = ContactStore::from_state_dir(&state_dir);
+        let initial_relay = load_relay_config(&state_dir);
         Ok(Self {
             rt,
             state_dir,
             contacts,
             identity: Mutex::new(None),
             endpoint: Mutex::new(None),
+            custom_relay_url: Mutex::new(initial_relay),
             active_session: Arc::new(Mutex::new(None)),
             pending_incoming: Arc::new(Mutex::new(None)),
             dial_cancel: Arc::new(Mutex::new(None)),
@@ -1037,8 +1046,81 @@ impl TalkEngine {
         Ok(())
     }
 
-    /// Returns JSON `{ "endpointBound", "relayConnected", "relayUrl", "lastError", "boundAddrs" }`.
+    /// Returns the persisted custom `iroh-relay` URL if configured, or `None` for default `n0`.
+    pub fn get_custom_relay_url(&self) -> Option<String> {
+        self.custom_relay_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Validates, persists, and applies a custom `iroh-relay` URL (`Some("")` or `None` resets to
+    /// default `n0`). Rejects invalid URLs before modifying disk state and refuses changes during
+    /// an active call or pending ring/dial.
+    pub fn set_custom_relay_url(&self, url: Option<&str>) -> Result<Option<String>, String> {
+        let has_active_call = self
+            .active_session
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+            || self
+                .pending_incoming
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+            || self
+                .dial_cancel
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+        if has_active_call {
+            return Err("cannot change relay server during an active call".to_string());
+        }
+
+        let normalized: Option<String> = match url {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let parsed = crate::transport::normalize_custom_relay_url(trimmed)
+                        .map_err(|e| e.to_string())?;
+                    Some(parsed.to_string())
+                }
+            }
+        };
+
+        save_relay_config(&self.state_dir, normalized.as_deref())?;
+
+        if let Ok(mut guard) = self.custom_relay_url.lock() {
+            *guard = normalized.clone();
+        }
+
+        let was_listening = self
+            .listen_task
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if was_listening {
+            self.stop_listen();
+            self.reset_endpoint();
+            self.start_listen()?;
+        } else {
+            self.reset_endpoint();
+            if let Ok(guard) = self.identity.lock() {
+                if let Some(ref id) = *guard {
+                    let _ = self.ensure_endpoint(id);
+                }
+            }
+        }
+
+        Ok(normalized)
+    }
+
+    /// Returns JSON `{ "endpointBound", "relayConnected", "relayUrl", "customRelayUrl", "lastError", "boundAddrs" }`.
     pub fn network_status_json(&self) -> String {
+        let custom_relay = self.get_custom_relay_url();
         let ep = self.endpoint.lock().ok().and_then(|g| g.clone());
         match ep {
             Some(ep) => {
@@ -1047,6 +1129,7 @@ impl TalkEngine {
                     "endpointBound": true,
                     "relayConnected": snap.connected,
                     "relayUrl": snap.relay_url,
+                    "customRelayUrl": custom_relay,
                     "lastError": snap.last_error,
                     "boundAddrs": snap.bound_addrs,
                 })
@@ -1056,6 +1139,7 @@ impl TalkEngine {
                 "endpointBound": false,
                 "relayConnected": false,
                 "relayUrl": null,
+                "customRelayUrl": custom_relay,
                 "lastError": null,
                 "boundAddrs": [],
             })
@@ -1077,9 +1161,13 @@ impl TalkEngine {
                 return Ok(ep.clone());
             }
         }
+        let custom_relay = self.get_custom_relay_url();
         let bound = self
             .rt
-            .block_on(TalkEndpoint::bind_with_secret_key(id.iroh_secret_key()))
+            .block_on(TalkEndpoint::bind_with_secret_key_and_relay(
+                id.iroh_secret_key(),
+                custom_relay.as_deref(),
+            ))
             .map_err(|e| e.to_string())?;
         if let Ok(mut guard) = self.endpoint.lock() {
             if let Some(ref existing) = *guard {
@@ -1128,6 +1216,36 @@ impl Drop for TalkEngine {
             }
         }
     }
+}
+
+fn load_relay_config(state_dir: &Path) -> Option<String> {
+    let path = state_dir.join("relay_config.json");
+    let content = fs::read_to_string(&path).ok()?;
+    let parsed = serde_json::from_str::<RelayConfigFile>(&content).ok()?;
+    let raw = parsed.custom_relay_url?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    crate::transport::normalize_custom_relay_url(trimmed)
+        .ok()
+        .map(|u| u.to_string())
+}
+
+fn save_relay_config(state_dir: &Path, normalized_url: Option<&str>) -> Result<(), String> {
+    ensure_state_dir(state_dir).map_err(|e| e.to_string())?;
+    let path = state_dir.join("relay_config.json");
+    let cfg = RelayConfigFile {
+        custom_relay_url: normalized_url.map(|s| s.to_string()),
+    };
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let tmp_path = state_dir.join(format!("relay_config.{}.tmp", generate_msg_id()));
+    fs::write(&tmp_path, json).map_err(|e| format!("failed to write relay_config.json: {}", e))?;
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit relay_config.json: {}", e));
+    }
+    Ok(())
 }
 
 fn push_event(events: &Arc<Mutex<VecDeque<EngineEvent>>>, ev: EngineEvent) {
