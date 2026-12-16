@@ -15,6 +15,7 @@ object PrivacyPrefs {
     private const val KEY_APP_LOCK_ENABLED = "app_lock_enabled_v1"
     private const val KEY_APP_LOCK_TIMEOUT_SEC = "app_lock_timeout_sec_v1"
     private const val KEY_DISAPPEAR_PREFIX = "disappear_ttl_"
+    private const val KEY_STRIP_IMAGE_EXIF = "strip_image_exif_v1"
 
     @Volatile
     var isUnlockedSession: Boolean = false
@@ -83,6 +84,19 @@ object PrivacyPrefs {
         } else {
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
+    }
+
+    fun isStripImageExifEnabled(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STRIP_IMAGE_EXIF, true)
+
+    fun setStripImageExifEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_STRIP_IMAGE_EXIF, enabled)
+            .apply()
     }
 
     fun isAppLockEnabled(context: Context): Boolean =

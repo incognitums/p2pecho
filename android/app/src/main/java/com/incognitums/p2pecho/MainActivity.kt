@@ -270,6 +270,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var languageSettingBtn: Button
     private lateinit var appLockSettingBtn: Button
     private lateinit var screenSecuritySettingBtn: Button
+    private lateinit var stripImageExifSettingBtn: Button
     private lateinit var exportBackupBtn: Button
     private lateinit var importBackupBtn: Button
     private lateinit var appLockOverlay: LinearLayout
@@ -459,10 +460,25 @@ class MainActivity : AppCompatActivity() {
         }
         toast(AppLang.tr("กำลังส่งรูปถ่าย...", "Sending photo..."))
         worker.execute {
+            val stripEnabled = PrivacyPrefs.isStripImageExifEnabled(applicationContext)
+            val cleanSubDir = if (stripEnabled) {
+                File(cacheDir, "clean_photo_${System.nanoTime()}").apply { mkdirs() }
+            } else {
+                null
+            }
+            var fileToSend = tempFile
             val raw = try {
-                NativeTalkBridge.nativeSendDirectFile(handle, contact.name, tempFile.absolutePath)
+                if (cleanSubDir != null) {
+                    val stripResult = ImagePrivacyHelper.stripMetadataIfRasterImage(tempFile, cleanSubDir)
+                    fileToSend = stripResult.file
+                }
+                NativeTalkBridge.nativeSendDirectFile(handle, contact.name, fileToSend.absolutePath)
             } finally {
+                if (fileToSend.absolutePath != tempFile.absolutePath) {
+                    fileToSend.delete()
+                }
                 tempFile.delete()
+                cleanSubDir?.deleteRecursively()
             }
             val parsed = NativeTalkBridge.parseObjectEnvelope(raw)
             runOnUiThread {
@@ -766,6 +782,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        TalkEngineManager.onCallLogRecordedCallback = {
+            if (!isDestroyed && ::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
+                renderDirectChatMessages()
+            }
+        }
+        TalkEngineManager.onAudioFocusInterruptedCallback = { _ ->
+            if (!isDestroyed && ::callEpochSubText.isInitialized) {
+                updateCallStatusBadge()
+            }
+        }
         TalkEngineManager.setOnAudioRouteChangedListener {
             runOnUiThread {
                 syncCallControlsUi()
@@ -863,6 +889,8 @@ class MainActivity : AppCompatActivity() {
         callWaitingTone = null
         TalkEngineManager.onExternalHangupCallback = null
         TalkEngineManager.onMissedCallRecordedCallback = null
+        TalkEngineManager.onCallLogRecordedCallback = null
+        TalkEngineManager.onAudioFocusInterruptedCallback = null
         TalkEngineManager.setOnAudioRouteChangedListener(null)
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
@@ -2612,6 +2640,21 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(screenSecuritySettingBtn)
 
+        stripImageExifSettingBtn = makeActionButton(
+            formatStripImageExifButtonLabel(),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { toggleStripImageExifSetting() }
+        }
+        advancedContentContainer.addView(stripImageExifSettingBtn)
+
         exportBackupBtn = makeActionButton(
             AppLang.tr(
                 "💾 สำรองข้อมูลเข้ารหัส (.p2pecho-backup)",
@@ -2878,6 +2921,9 @@ class MainActivity : AppCompatActivity() {
                                 currentIdentity = summary
                                 bindIdentityUi(summary)
                                 renameInput.setText("")
+                                MissedCallStore.clearAll(applicationContext)
+                                CallLogStore.clearAll(applicationContext)
+                                refreshMissedCallsBanner()
                                 if (shouldRestartListen) {
                                     if (listenRestartErr == null) {
                                         TalkEngineManager.isListening = true
@@ -3410,6 +3456,7 @@ class MainActivity : AppCompatActivity() {
         val waitingCaller = pendingCallWaitingCaller ?: return
         val waitingFp = pendingCallWaitingFingerprint.orEmpty()
         hideCallWaitingBanner()
+        TalkEngineManager.finalizeActiveCallLog(applicationContext)
         pendingIncomingCaller = waitingCaller
         pendingIncomingFingerprint = waitingFp
         TalkEngineManager.pauseCallAudio()
@@ -3743,6 +3790,7 @@ class MainActivity : AppCompatActivity() {
             renderContactListFromCache()
         }
         activeCallPeerFingerprint = contact.peerFingerprint
+        TalkEngineManager.markOutgoingCallContext(contact.peerFingerprint, displayName)
         hangupRequested = false
         showActiveCallOverlay(displayName, isDialing = true)
         startOutgoingRingback()
@@ -3822,6 +3870,7 @@ class MainActivity : AppCompatActivity() {
                         if (acceptedFp.isNotBlank()) {
                             activeCallPeerFingerprint = acceptedFp
                         }
+                        TalkEngineManager.recordConnectedCallContext(acceptedFp, caller, "in", null, null)
                         if (isCallWaitingSwitch) {
                             currentEpoch = 0
                             currentRoute = "DIRECT"
@@ -4253,6 +4302,7 @@ class MainActivity : AppCompatActivity() {
                             audioRowBindings.clear()
                             expandedContactFp = null
                             MissedCallStore.clearAll(applicationContext)
+                            CallLogStore.clearAll(applicationContext)
                             refreshMissedCallsBanner()
                             if (::directChatOverlay.isInitialized) {
                                 directChatOverlay.visibility = View.GONE
@@ -4767,6 +4817,16 @@ class MainActivity : AppCompatActivity() {
                 if (resolvedFp.isNotBlank()) {
                     activeCallPeerFingerprint = resolvedFp
                 }
+                val connDirection = if (
+                    !pendingIncomingFingerprint.isNullOrBlank() ||
+                    !pendingIncomingCaller.isNullOrBlank() ||
+                    !TalkEngineManager.pendingIncomingFingerprint.isNullOrBlank() ||
+                    !TalkEngineManager.pendingIncomingCaller.isNullOrBlank()
+                ) {
+                    "in"
+                } else {
+                    TalkEngineManager.activeCallDirection ?: "out"
+                }
                 currentRoute = ev.optString("route", "DIRECT").uppercase(Locale.US)
                 val rawCodec = ev.optString("codec", "").lowercase(Locale.US)
                 currentCodec = when {
@@ -4777,6 +4837,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 currentRttMs = if (ev.isNull("rttMs")) null else ev.optDouble("rttMs")
                 currentEpoch = ev.optInt("epoch", 1)
+
+                TalkEngineManager.recordConnectedCallContext(
+                    peerFingerprint = resolvedFp,
+                    peerName = peerName,
+                    direction = connDirection,
+                    codec = currentCodec,
+                    route = currentRoute,
+                )
 
                 pendingIncomingCaller = null
                 pendingIncomingFingerprint = null
@@ -4929,7 +4997,14 @@ class MainActivity : AppCompatActivity() {
         val routeLabel = if (currentRoute == "IDLE") "DIRECT" else currentRoute
         val codecPart = if (currentCodec.isNotBlank()) " · $currentCodec" else ""
         callStatusBadge.text = "🔒 PQ$codecPart · $routeLabel · $rttPart"
-        callEpochSubText.text = "Epoch $currentEpoch · X25519 + ML-KEM-768"
+        callEpochSubText.text = if (TalkEngineManager.isAudioFocusInterrupted) {
+            AppLang.tr(
+                "⏸ พักเสียงชั่วคราว (มีสาย/แอปอื่นใช้เสียง)",
+                "⏸ Audio paused (another call/app active)",
+            )
+        } else {
+            "Epoch $currentEpoch · X25519 + ML-KEM-768"
+        }
     }
 
     private fun syncCallControlsUi() {
@@ -5728,6 +5803,7 @@ class MainActivity : AppCompatActivity() {
         if (ttlSec > 0L) {
             worker.execute {
                 MissedCallStore.pruneForPeer(applicationContext, contact.peerFingerprint, ttlSec)
+                CallLogStore.pruneForPeer(applicationContext, contact.peerFingerprint, ttlSec)
                 val prunedRes = TalkEngineManager.pruneChatHistory(contact.peerFingerprint, ttlSec)
                 runOnUiThread {
                     if (!isDestroyed &&
@@ -5945,7 +6021,26 @@ class MainActivity : AppCompatActivity() {
         } else {
             emptyList()
         }
-        val timelineRecords = (directChatRecords + missedItems).sortedBy { it.ts }
+        val callLogItems = if (!activePeerFp.isNullOrBlank()) {
+            CallLogStore.listForPeer(applicationContext, activePeerFp).map { entry ->
+                ChatRecordItem(
+                    id = entry.id,
+                    peerFingerprint = entry.peerFingerprint,
+                    direction = entry.direction,
+                    kind = "call_log",
+                    text = "${entry.durationSec}|${entry.codec}|${entry.route}",
+                    fileName = null,
+                    filePath = null,
+                    fileSize = null,
+                    sha256 = null,
+                    ts = entry.startedTs,
+                    status = "completed",
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val timelineRecords = (directChatRecords + missedItems + callLogItems).sortedBy { it.ts }
 
         if (timelineRecords.isEmpty()) {
             val emptyBox = LinearLayout(this).apply {
@@ -6003,6 +6098,7 @@ class MainActivity : AppCompatActivity() {
 
             when (rec.kind) {
                 "call_missed" -> directChatMessagesContainer.addView(buildMissedCallChatPillView(rec))
+                "call_log" -> directChatMessagesContainer.addView(buildCallLogChatPillView(rec))
                 "file" -> directChatMessagesContainer.addView(buildDirectFileCardView(rec))
                 else -> directChatMessagesContainer.addView(buildDirectTextBubbleView(rec))
             }
@@ -6057,6 +6153,68 @@ class MainActivity : AppCompatActivity() {
         }
         pill.addView(labelTv)
         pill.addView(callBackChip)
+        wrapper.addView(pill)
+        return wrapper
+    }
+
+    private fun buildCallLogChatPillView(rec: ChatRecordItem): View {
+        val parts = rec.text.orEmpty().split("|")
+        val durationSec = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+        val rawCodec = parts.getOrNull(1).orEmpty().trim().uppercase(Locale.US)
+        val durationStr = CallLogStore.formatDuration(durationSec)
+        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(rec.ts * 1000L))
+        val isOutgoing = rec.direction == "out"
+
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        }
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(0xFF102420.toInt(), COL_EMERALD, 14)
+            setPadding(dp(12), dp(7), dp(10), dp(7))
+        }
+        val summaryText = if (isOutgoing) {
+            AppLang.tr(
+                "📞 โทรออก · $durationStr · $timeStr",
+                "📞 Outgoing call · $durationStr · $timeStr",
+            )
+        } else {
+            AppLang.tr(
+                "📲 รับสาย · $durationStr · $timeStr",
+                "📲 Incoming call · $durationStr · $timeStr",
+            )
+        }
+        val labelTv = TextView(this).apply {
+            text = summaryText
+            textSize = 12.5f
+            setTextColor(COL_TEXT)
+        }
+        pill.addView(labelTv)
+
+        if (rawCodec.contains("OPUS")) {
+            val codecChip = TextView(this).apply {
+                text = "OPUS"
+                textSize = 10.5f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(COL_EMERALD)
+                background = pillDrawable(COL_SURFACE_ALT, COL_EMERALD)
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { leftMargin = dp(8) }
+            }
+            pill.addView(codecChip)
+        }
         wrapper.addView(pill)
         return wrapper
     }
@@ -7388,9 +7546,24 @@ class MainActivity : AppCompatActivity() {
                 return@execute
             }
 
+            val stripEnabled = PrivacyPrefs.isStripImageExifEnabled(applicationContext)
+            val cleanSubDir = if (stripEnabled) {
+                File(tempDir, "clean").apply { mkdirs() }
+            } else {
+                null
+            }
+            var fileToSend = tempFile
             val raw = try {
-                NativeTalkBridge.nativeSendDirectFile(handle, contact.name, tempFile.absolutePath)
+                if (cleanSubDir != null) {
+                    val stripResult = ImagePrivacyHelper.stripMetadataIfRasterImage(tempFile, cleanSubDir)
+                    fileToSend = stripResult.file
+                }
+                NativeTalkBridge.nativeSendDirectFile(handle, contact.name, fileToSend.absolutePath)
             } finally {
+                if (fileToSend.absolutePath != tempFile.absolutePath) {
+                    fileToSend.delete()
+                }
+                cleanSubDir?.deleteRecursively()
                 tempFile.delete()
                 tempDir.delete()
             }
@@ -7912,6 +8085,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatStripImageExifButtonLabel(): String {
+        val enabled = PrivacyPrefs.isStripImageExifEnabled(applicationContext)
+        return if (enabled) {
+            AppLang.tr(
+                "🧼 ล้างข้อมูล EXIF (GPS/รุ่นเครื่อง) ก่อนส่งรูป: เปิด",
+                "🧼 Strip Photo EXIF (GPS/Device) Before Send: ON",
+            )
+        } else {
+            AppLang.tr(
+                "🧼 ล้างข้อมูล EXIF (GPS/รุ่นเครื่อง) ก่อนส่งรูป: ปิด",
+                "🧼 Strip Photo EXIF (GPS/Device) Before Send: OFF",
+            )
+        }
+    }
+
     private fun updatePrivacySettingsButtonsUi() {
         if (::appLockSettingBtn.isInitialized) {
             appLockSettingBtn.text = formatAppLockButtonLabel()
@@ -7919,6 +8107,28 @@ class MainActivity : AppCompatActivity() {
         if (::screenSecuritySettingBtn.isInitialized) {
             screenSecuritySettingBtn.text = formatScreenSecurityButtonLabel()
         }
+        if (::stripImageExifSettingBtn.isInitialized) {
+            stripImageExifSettingBtn.text = formatStripImageExifButtonLabel()
+        }
+    }
+
+    private fun toggleStripImageExifSetting() {
+        val next = !PrivacyPrefs.isStripImageExifEnabled(applicationContext)
+        PrivacyPrefs.setStripImageExifEnabled(applicationContext, next)
+        updatePrivacySettingsButtonsUi()
+        toast(
+            if (next) {
+                AppLang.tr(
+                    "เปิดการล้างข้อมูล EXIF (GPS/รุ่นเครื่อง) ก่อนส่งรูปแล้ว",
+                    "Auto EXIF metadata strip enabled before sending photos",
+                )
+            } else {
+                AppLang.tr(
+                    "ปิดการล้างข้อมูล EXIF ก่อนส่งรูปแล้ว",
+                    "Auto EXIF metadata strip disabled",
+                )
+            }
+        )
     }
 
     private fun toggleScreenSecuritySetting() {
@@ -8107,13 +8317,18 @@ class MainActivity : AppCompatActivity() {
                             contact.peerFingerprint,
                             chosenTtl,
                         )
+                        val callLogPruned = CallLogStore.pruneForPeer(
+                            applicationContext,
+                            contact.peerFingerprint,
+                            chosenTtl,
+                        )
                         val prunedRes = TalkEngineManager.pruneChatHistory(
                             contact.peerFingerprint,
                             chosenTtl,
                         )
                         runOnUiThread {
                             if (isDestroyed) return@runOnUiThread
-                            if (missedPruned > 0) {
+                            if (missedPruned > 0 || callLogPruned > 0) {
                                 refreshMissedCallsBanner()
                                 renderContactListFromCache()
                             }
@@ -8167,6 +8382,7 @@ class MainActivity : AppCompatActivity() {
                             is NativeTalkBridge.JniResult.Ok -> {
                                 TalkEngineManager.clearUnread(contact.peerFingerprint)
                                 MissedCallStore.clearForPeer(applicationContext, contact.peerFingerprint)
+                                CallLogStore.clearForPeer(applicationContext, contact.peerFingerprint)
                                 refreshMissedCallsBanner()
                                 renderContactListFromCache()
                                 refreshReceivedStorageStatsAsync()
@@ -8519,10 +8735,11 @@ class MainActivity : AppCompatActivity() {
                 val ttl = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, c.peerFingerprint)
                 if (ttl > 0L) {
                     val missedPruned = MissedCallStore.pruneForPeer(applicationContext, c.peerFingerprint, ttl)
+                    val callLogPruned = CallLogStore.pruneForPeer(applicationContext, c.peerFingerprint, ttl)
                     val res = TalkEngineManager.pruneChatHistory(c.peerFingerprint, ttl)
                     val chatPruned = if (res is NativeTalkBridge.JniResult.Ok) res.data else 0
-                    if (missedPruned > 0 || chatPruned > 0) {
-                        totalPruned += missedPruned + chatPruned
+                    if (missedPruned > 0 || callLogPruned > 0 || chatPruned > 0) {
+                        totalPruned += missedPruned + callLogPruned + chatPruned
                         if (activePeerFp != null &&
                             activePeerFp.equals(c.peerFingerprint, ignoreCase = true)
                         ) {

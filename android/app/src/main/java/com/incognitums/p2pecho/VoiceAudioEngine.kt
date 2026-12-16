@@ -5,16 +5,19 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
@@ -160,15 +163,35 @@ class VoiceAudioEngine(context: Context) {
     }
 
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val speakerOn = AtomicBoolean(false)
+    private val audioFocusInterrupted = AtomicBoolean(false)
 
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var deviceCallback: AudioDeviceCallback? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val proximityWakeLock: PowerManager.WakeLock? = try {
+        if (powerManager != null &&
+            powerManager.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)
+        ) {
+            powerManager.newWakeLock(
+                PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+                "p2pecho:proximity",
+            ).apply {
+                setReferenceCounted(false)
+            }
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
 
     @Volatile
     private var selectedDeviceId: Int? = null
@@ -188,15 +211,100 @@ class VoiceAudioEngine(context: Context) {
     @Volatile
     var onAudioRouteChanged: (() -> Unit)? = null
 
+    @Volatile
+    var onAudioFocusChanged: ((interrupted: Boolean) -> Unit)? = null
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                if (audioFocusInterrupted.compareAndSet(false, true)) {
+                    releaseProximityWakeLock()
+                    DebugLogStore.log("AUDIO", "audio focus lost ($focusChange) -> pausing call audio")
+                    onAudioFocusChanged?.invoke(true)
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (audioFocusInterrupted.compareAndSet(true, false)) {
+                    if (running.get()) {
+                        try {
+                            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                            applyCurrentRoute()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    updateProximityWakeLock()
+                    DebugLogStore.log("AUDIO", "audio focus regained -> resuming call audio")
+                    onAudioFocusChanged?.invoke(false)
+                }
+            }
+        }
+    }
+
+    private fun updateProximityWakeLock() {
+        val shouldHold = running.get() &&
+            activeRouteType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE &&
+            !audioFocusInterrupted.get()
+        if (shouldHold) {
+            val wl = proximityWakeLock ?: return
+            try {
+                if (!wl.isHeld) {
+                    wl.acquire(2L * 60L * 60L * 1000L)
+                    DebugLogStore.log("AUDIO", "proximity wake lock acquired")
+                }
+            } catch (e: Exception) {
+                DebugLogStore.log("AUDIO", "proximity wake lock acquire error: ${e.message}")
+            }
+        } else {
+            releaseProximityWakeLock()
+        }
+    }
+
+    private fun releaseProximityWakeLock() {
+        val wl = proximityWakeLock ?: return
+        try {
+            if (wl.isHeld) {
+                try {
+                    wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+                } catch (_: Throwable) {
+                    wl.release()
+                }
+                DebugLogStore.log("AUDIO", "proximity wake lock released")
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun start(engineHandle: Long) {
         if (engineHandle == 0L) return
         if (!running.compareAndSet(false, true)) return
 
         selectedDeviceId = null
+        audioFocusInterrupted.set(false)
         previousAudioMode = audioManager.mode
+
+        try {
+            val focusAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(focusAttrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                .build()
+            audioFocusRequest = req
+            val focusRes = audioManager.requestAudioFocus(req)
+            DebugLogStore.log("AUDIO", "requestAudioFocus -> $focusRes")
+        } catch (e: Exception) {
+            DebugLogStore.log("AUDIO", "requestAudioFocus error: ${e.message}")
+        }
+
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             applyCurrentRoute()
+            updateProximityWakeLock()
         } catch (_: Exception) {
         }
 
@@ -208,6 +316,7 @@ class VoiceAudioEngine(context: Context) {
                         selectedDeviceId = null
                         speakerOn.set(false)
                         applyCurrentRoute()
+                        updateProximityWakeLock()
                         onAudioRouteChanged?.invoke()
                     }
                 }
@@ -219,6 +328,7 @@ class VoiceAudioEngine(context: Context) {
                         selectedDeviceId = null
                     }
                     applyCurrentRoute()
+                    updateProximityWakeLock()
                     onAudioRouteChanged?.invoke()
                 }
             }
@@ -238,7 +348,13 @@ class VoiceAudioEngine(context: Context) {
     }
 
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
+        if (!running.compareAndSet(true, false)) {
+            releaseProximityWakeLock()
+            return
+        }
+
+        releaseProximityWakeLock()
+        audioFocusInterrupted.set(false)
 
         captureThread?.interrupt()
         playbackThread?.interrupt()
@@ -263,6 +379,15 @@ class VoiceAudioEngine(context: Context) {
         deviceCallback = null
 
         try {
+            val req = audioFocusRequest
+            if (req != null) {
+                audioManager.abandonAudioFocusRequest(req)
+            }
+        } catch (_: Exception) {
+        }
+        audioFocusRequest = null
+
+        try {
             @Suppress("DEPRECATION")
             if (audioManager.isBluetoothScoOn) {
                 audioManager.isBluetoothScoOn = false
@@ -276,6 +401,8 @@ class VoiceAudioEngine(context: Context) {
             }
             audioManager.mode = previousAudioMode
         } catch (_: Exception) {
+        } finally {
+            releaseProximityWakeLock()
         }
     }
 
@@ -288,6 +415,7 @@ class VoiceAudioEngine(context: Context) {
         selectedDeviceId = null
         if (running.get()) {
             applyCurrentRoute()
+            updateProximityWakeLock()
         }
     }
 
@@ -395,6 +523,7 @@ class VoiceAudioEngine(context: Context) {
         activeRouteLabelUpdate(option.icon, option.shortLabel)
         if (running.get()) {
             applyCurrentRoute()
+            updateProximityWakeLock()
         }
         onAudioRouteChanged?.invoke()
     }
@@ -515,6 +644,7 @@ class VoiceAudioEngine(context: Context) {
         var recorder: AudioRecord? = null
         var aec: AcousticEchoCanceler? = null
         var ns: NoiseSuppressor? = null
+        var agc: AutomaticGainControl? = null
 
         try {
             recorder = AudioRecord(
@@ -538,11 +668,14 @@ class VoiceAudioEngine(context: Context) {
             if (NoiseSuppressor.isAvailable()) {
                 ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
             }
+            if (AutomaticGainControl.isAvailable()) {
+                agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+            }
 
             recorder.startRecording()
             DebugLogStore.log(
                 "AUDIO",
-                "capture started routedDevice=${recorder.routedDevice?.type ?: -1} (${recorder.routedDevice?.productName ?: "?"})",
+                "capture started routedDevice=${recorder.routedDevice?.type ?: -1} (${recorder.routedDevice?.productName ?: "?"}) aec=${aec?.enabled ?: false} ns=${ns?.enabled ?: false} agc=${agc?.enabled ?: false}",
             )
             val frameBuf = ByteArray(FRAME_BYTES)
 
@@ -552,7 +685,7 @@ class VoiceAudioEngine(context: Context) {
                     SystemClock.sleep(5)
                     continue
                 }
-                if (!muted.get()) {
+                if (!muted.get() && !audioFocusInterrupted.get()) {
                     NativeTalkBridge.nativeSendVoiceFrame(engineHandle, frameBuf)
                 }
             }
@@ -565,6 +698,10 @@ class VoiceAudioEngine(context: Context) {
             }
             try {
                 ns?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                agc?.release()
             } catch (_: Exception) {
             }
             try {
@@ -633,7 +770,7 @@ class VoiceAudioEngine(context: Context) {
 
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val popped = NativeTalkBridge.nativePopVoiceFrame(engineHandle)
-                val pcmOut = if (popped != null && popped.size == FRAME_BYTES) {
+                val pcmOut = if (!audioFocusInterrupted.get() && popped != null && popped.size == FRAME_BYTES) {
                     popped
                 } else {
                     silenceFrame

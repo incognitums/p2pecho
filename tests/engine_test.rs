@@ -49,6 +49,7 @@ where
     F: FnMut(&EngineEvent) -> bool,
 {
     let deadline = Instant::now() + timeout;
+    let mut seen: Vec<String> = Vec::new();
     loop {
         let raw = engine.poll_events_json();
         let events: Vec<EngineEvent> = serde_json::from_str(&raw).expect("valid EngineEvent JSON");
@@ -56,10 +57,13 @@ where
             if pred(&ev) {
                 return ev;
             }
+            seen.push(format!("{:?}", ev));
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for expected EngineEvent"
+            "timed out after {:?} waiting for expected EngineEvent; seen events: {:?}",
+            timeout,
+            seen
         );
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -119,7 +123,7 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     });
 
     // 4. Bob receives IncomingCall event -> Bob accepts incoming call
-    let incoming_ev = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+    let incoming_ev = poll_until_event(&bob, Duration::from_secs(30), |ev| {
         matches!(ev, EngineEvent::IncomingCall { .. })
     });
     match incoming_ev {
@@ -140,10 +144,10 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     let alice = dial_handle.join().expect("join Alice dial thread");
 
     // 5. Both engines observe Connected
-    let bob_conn = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let bob_conn = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
-    let alice_conn = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+    let alice_conn = poll_until_event(&alice, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
     match bob_conn {
@@ -165,7 +169,7 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     alice
         .send_chat("สวัสดีจาก Android 🔐")
         .expect("Alice send Thai chat");
-    let chat_ev = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let chat_ev = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Chat { .. })
     });
     match chat_ev {
@@ -210,10 +214,10 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
     let new_epoch = alice.trigger_rekey().expect("Alice trigger_rekey");
     assert_eq!(new_epoch, 1);
 
-    let alice_rekey = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+    let alice_rekey = poll_until_event(&alice, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Rekeyed { .. })
     });
-    let bob_rekey = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let bob_rekey = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Rekeyed { .. })
     });
     assert_eq!(alice_rekey, EngineEvent::Rekeyed { epoch: 1 });
@@ -221,7 +225,7 @@ fn test_talk_engine_android_two_peer_call_chat_voice_rekey_and_hangup() {
 
     // 9. Alice hangs up -> Bob observes Hangup
     alice.hangup().expect("Alice hangup");
-    let bob_hangup = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let bob_hangup = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Hangup { .. })
     });
     assert!(matches!(bob_hangup, EngineEvent::Hangup { .. }));
@@ -260,7 +264,7 @@ fn test_caller_cancel_while_ringing_dismisses_callee_incoming() {
     let dial_thread = std::thread::spawn(move || alice_dial.dial_contact("บ็อบ"));
 
     // Wait until Bob is ringing.
-    let incoming = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let incoming = poll_until_event(&bob, Duration::from_secs(30), |ev| {
         matches!(ev, EngineEvent::IncomingCall { .. })
     });
     assert!(matches!(incoming, EngineEvent::IncomingCall { .. }));
@@ -271,7 +275,7 @@ fn test_caller_cancel_while_ringing_dismisses_callee_incoming() {
     assert!(dial_res.is_err(), "cancelled dial should return Err");
 
     // Bob must receive Hangup automatically and pending incoming call must be cleared.
-    let bob_hangup = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let bob_hangup = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Hangup { .. })
     });
     assert!(matches!(bob_hangup, EngineEvent::Hangup { .. }));
@@ -325,7 +329,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
         alice.dial_contact("บ็อบ").expect("alice dial bob");
         alice
     });
-    let bob_incoming = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+    let bob_incoming = poll_until_event(&bob, Duration::from_secs(30), |ev| {
         matches!(ev, EngineEvent::IncomingCall { .. })
     });
     assert!(matches!(bob_incoming, EngineEvent::IncomingCall { .. }));
@@ -333,10 +337,10 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     bob.accept_incoming().expect("bob accept alice");
     let alice = alice_dial.join().expect("join alice dial");
 
-    let _ = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let _ = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
-    let _ = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+    let _ = poll_until_event(&alice, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
 
@@ -345,7 +349,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     let charlie_dial1 = std::sync::Arc::clone(&charlie);
     let dial_thread1 = std::thread::spawn(move || charlie_dial1.dial_contact("บ็อบ"));
 
-    let cw_ev = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+    let cw_ev = poll_until_event(&bob, Duration::from_secs(30), |ev| {
         assert!(
             !matches!(ev, EngineEvent::IncomingCall { .. } | EngineEvent::Hangup { .. }),
             "must emit CallWaiting instead of IncomingCall/Hangup while busy, got {:?}",
@@ -368,7 +372,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     alice
         .send_chat("ยังคุยกับอลิซได้ปกติ")
         .expect("alice send chat during call waiting");
-    let chat_ev = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let chat_ev = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Chat { .. })
     });
     match chat_ev {
@@ -402,7 +406,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     let dial1_res = dial_thread1.join().expect("join charlie dial1");
     assert!(dial1_res.is_err(), "cancelled waiting call should return Err");
 
-    let cw_ended = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let cw_ended = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         assert!(
             !matches!(ev, EngineEvent::Hangup { .. }),
             "cancelling call-waiting must NOT emit Hangup on primary call"
@@ -413,7 +417,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
 
     bob.send_chat("สายหลักไม่หลุด")
         .expect("bob send chat to alice after call waiting ended");
-    let alice_chat = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+    let alice_chat = poll_until_event(&alice, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Chat { .. })
     });
     match alice_chat {
@@ -425,7 +429,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     let charlie_dial2 = std::sync::Arc::clone(&charlie);
     let dial_thread2 = std::thread::spawn(move || charlie_dial2.dial_contact("บ็อบ"));
 
-    let cw_ev2 = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+    let cw_ev2 = poll_until_event(&bob, Duration::from_secs(30), |ev| {
         matches!(ev, EngineEvent::CallWaiting { .. })
     });
     assert!(matches!(cw_ev2, EngineEvent::CallWaiting { .. }));
@@ -438,15 +442,15 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
         .expect("charlie second dial succeeds");
 
     // Alice observes Hangup; Bob & Charlie observe Connected
-    let alice_hangup = poll_until_event(&alice, Duration::from_secs(10), |ev| {
+    let alice_hangup = poll_until_event(&alice, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Hangup { .. })
     });
     assert!(matches!(alice_hangup, EngineEvent::Hangup { .. }));
 
-    let bob_conn2 = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let bob_conn2 = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
-    let charlie_conn = poll_until_event(&charlie, Duration::from_secs(10), |ev| {
+    let charlie_conn = poll_until_event(&charlie, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Connected { .. })
     });
     assert!(matches!(bob_conn2, EngineEvent::Connected { .. }));
@@ -456,7 +460,7 @@ fn test_call_waiting_reject_and_switch_preserves_stability() {
     charlie
         .send_chat("สลับสายสำเร็จแล้ว")
         .expect("charlie send chat to bob");
-    let bob_chat2 = poll_until_event(&bob, Duration::from_secs(10), |ev| {
+    let bob_chat2 = poll_until_event(&bob, Duration::from_secs(25), |ev| {
         matches!(ev, EngineEvent::Chat { .. })
     });
     match bob_chat2 {

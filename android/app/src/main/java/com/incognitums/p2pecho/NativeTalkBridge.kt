@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -283,6 +284,27 @@ object TalkEngineManager {
     var isMuted: Boolean = false
 
     @Volatile
+    var isAudioFocusInterrupted: Boolean = false
+
+    @Volatile
+    var activePeerFingerprint: String? = null
+
+    @Volatile
+    var activeCallDirection: String? = null
+
+    @Volatile
+    var activeCallStartedEpochSec: Long = 0L
+
+    @Volatile
+    var activeCallStartedElapsedMs: Long = 0L
+
+    @Volatile
+    var activeCallCodec: String = ""
+
+    @Volatile
+    var activeCallRoute: String = ""
+
+    @Volatile
     var isActivityForeground: Boolean = false
 
     @Volatile
@@ -304,11 +326,113 @@ object TalkEngineManager {
     var onExternalHangupCallback: (() -> Unit)? = null
 
     @Volatile
+    var onAudioFocusInterruptedCallback: ((Boolean) -> Unit)? = null
+
+    @Volatile
     var onMissedCallRecordedCallback: (() -> Unit)? = null
+
+    @Volatile
+    var onCallLogRecordedCallback: (() -> Unit)? = null
 
     fun notifyMissedCallRecorded() {
         onMissedCallRecordedCallback?.let { cb ->
             mainHandler.post { cb.invoke() }
+        }
+    }
+
+    fun notifyCallLogRecorded() {
+        onCallLogRecordedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+    }
+
+    fun markOutgoingCallContext(peerFingerprint: String, peerName: String) {
+        val cleanFp = peerFingerprint.trim().lowercase(Locale.US)
+        if (cleanFp.isNotEmpty()) {
+            activePeerFingerprint = cleanFp
+        }
+        if (peerName.isNotBlank()) {
+            activePeerName = peerName
+        }
+        activeCallDirection = "out"
+        activeCallStartedEpochSec = 0L
+        activeCallStartedElapsedMs = 0L
+        activeCallCodec = ""
+        activeCallRoute = ""
+    }
+
+    fun recordConnectedCallContext(
+        peerFingerprint: String?,
+        peerName: String?,
+        direction: String?,
+        codec: String?,
+        route: String?,
+    ) {
+        val resolvedFp = peerFingerprint?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            ?: pendingIncomingFingerprint?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            ?: pendingCallWaitingFingerprint?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            ?: activePeerFingerprint.orEmpty()
+        if (resolvedFp.isNotEmpty()) {
+            activePeerFingerprint = resolvedFp
+        }
+        if (!peerName.isNullOrBlank()) {
+            activePeerName = peerName
+        }
+        val resolvedDir = direction?.takeIf { it == "in" || it == "out" }
+            ?: activeCallDirection
+            ?: if (!pendingIncomingFingerprint.isNullOrBlank() ||
+                !pendingIncomingCaller.isNullOrBlank() ||
+                !pendingCallWaitingFingerprint.isNullOrBlank() ||
+                !pendingCallWaitingCaller.isNullOrBlank()
+            ) {
+                "in"
+            } else {
+                "out"
+            }
+        activeCallDirection = resolvedDir
+        if (!codec.isNullOrBlank()) {
+            activeCallCodec = codec
+        }
+        if (!route.isNullOrBlank()) {
+            activeCallRoute = route
+        }
+        if (activeCallStartedElapsedMs == 0L) {
+            activeCallStartedElapsedMs = SystemClock.elapsedRealtime()
+            activeCallStartedEpochSec = System.currentTimeMillis() / 1000L
+        }
+    }
+
+    fun finalizeActiveCallLog(context: Context) {
+        val appCtx = context.applicationContext
+        val startedElapsed = activeCallStartedElapsedMs
+        val startedEpoch = activeCallStartedEpochSec
+        val fp = activePeerFingerprint.orEmpty()
+        val name = activePeerName.orEmpty()
+        val dir = activeCallDirection ?: "out"
+        val codec = activeCallCodec
+        val route = activeCallRoute
+
+        activePeerFingerprint = null
+        activeCallDirection = null
+        activeCallStartedEpochSec = 0L
+        activeCallStartedElapsedMs = 0L
+        activeCallCodec = ""
+        activeCallRoute = ""
+
+        if (startedElapsed > 0L && (fp.isNotEmpty() || name.isNotEmpty())) {
+            val durationSec = ((SystemClock.elapsedRealtime() - startedElapsed) / 1000L).coerceAtLeast(0L)
+            val ts = if (startedEpoch > 0L) startedEpoch else (System.currentTimeMillis() / 1000L) - durationSec
+            CallLogStore.recordCall(
+                context = appCtx,
+                peerFingerprint = fp,
+                peerName = name,
+                direction = dir,
+                startedTs = ts,
+                durationSec = durationSec,
+                codec = codec,
+                route = route,
+            )
+            notifyCallLogRecorded()
         }
     }
 
@@ -595,13 +719,27 @@ object TalkEngineManager {
             }
             "Connected" -> {
                 localRejectInProgress = false
+                val evFp = ev.optString("fingerprint", "")
+                    .ifBlank { pendingIncomingFingerprint ?: pendingCallWaitingFingerprint ?: activePeerFingerprint.orEmpty() }
+                val evDir = if (!pendingIncomingFingerprint.isNullOrBlank() ||
+                    !pendingIncomingCaller.isNullOrBlank() ||
+                    !pendingCallWaitingFingerprint.isNullOrBlank() ||
+                    !pendingCallWaitingCaller.isNullOrBlank()
+                ) {
+                    "in"
+                } else {
+                    activeCallDirection
+                }
+                val evCodec = ev.optString("codec", "")
+                val evRoute = ev.optString("route", "")
+                val rawPeerName = ev.optString("peerName", AppLang.tr("คู่สาย", "Peer"))
+                val peerName = resolvePeerDisplayName(appCtx, rawPeerName, evFp)
+                recordConnectedCallContext(evFp, peerName, evDir, evCodec, evRoute)
                 pendingIncomingCaller = null
                 pendingIncomingFingerprint = null
                 pendingCallWaitingCaller = null
                 pendingCallWaitingFingerprint = null
                 CallForegroundService.dismissIncomingCallAlert(appCtx)
-                val rawPeerName = ev.optString("peerName", AppLang.tr("คู่สาย", "Peer"))
-                val peerName = resolvePeerDisplayName(appCtx, rawPeerName, "")
                 if (!inCall) {
                     startCallMedia(appCtx, peerName)
                 }
@@ -645,7 +783,7 @@ object TalkEngineManager {
             }
 
             if (audioEngine == null) {
-                audioEngine = VoiceAudioEngine(appCtx)
+                audioEngine = VoiceAudioEngine(appCtx).also { attachAudioEngineListeners(it) }
             }
 
             // If already unlocked in memory, return current identity.
@@ -678,15 +816,34 @@ object TalkEngineManager {
         }
     }
 
+    private fun attachAudioEngineListeners(engine: VoiceAudioEngine) {
+        engine.onAudioFocusChanged = { interrupted ->
+            isAudioFocusInterrupted = interrupted
+            onAudioFocusInterruptedCallback?.let { cb ->
+                mainHandler.post { cb.invoke(interrupted) }
+            }
+        }
+    }
+
     fun startCallMedia(context: Context, peerName: String) {
         val appCtx = context.applicationContext
         val handle = engineHandle
         if (handle == 0L) return
+        if (inCall && activeCallStartedElapsedMs > 0L && !activePeerName.isNullOrBlank() && activePeerName != peerName) {
+            finalizeActiveCallLog(appCtx)
+        }
         inCall = true
         activePeerName = peerName
         isMuted = false
+        isAudioFocusInterrupted = false
+        if (activeCallStartedElapsedMs == 0L) {
+            activeCallStartedElapsedMs = SystemClock.elapsedRealtime()
+            activeCallStartedEpochSec = System.currentTimeMillis() / 1000L
+        }
         val engine = synchronized(lock) {
-            audioEngine ?: VoiceAudioEngine(appCtx).also { audioEngine = it }
+            (audioEngine ?: VoiceAudioEngine(appCtx).also { audioEngine = it }).also {
+                attachAudioEngineListeners(it)
+            }
         }
         engine.setMuted(false)
         engine.start(handle)
@@ -695,9 +852,11 @@ object TalkEngineManager {
 
     fun stopCallMedia(context: Context) {
         val appCtx = context.applicationContext
+        finalizeActiveCallLog(appCtx)
         inCall = false
         activePeerName = null
         isMuted = false
+        isAudioFocusInterrupted = false
         audioEngine?.stop()
         CallForegroundService.stopCall(appCtx)
     }
