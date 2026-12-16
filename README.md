@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
-  <img src="https://img.shields.io/badge/Status-v0.1.0--beta-orange.svg" alt="Status: v0.1.0-beta" />
+  <img src="https://img.shields.io/badge/Version-v0.2.0-10B981.svg" alt="Version: v0.2.0" />
   <img src="https://img.shields.io/badge/Rust-Core-black.svg" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Android-arm64--v8a-green.svg" alt="Android arm64-v8a" />
   <img src="https://img.shields.io/badge/Crypto-X25519%20%2B%20ML--KEM--768-10B981.svg" alt="PQ-Hybrid E2EE" />
@@ -18,42 +18,50 @@
 
 ---
 
-## Features / ความสามารถหลัก (`v0.1.0-beta`)
+## Features / ความสามารถหลัก (`v0.2.0`)
 
 - **Post-Quantum Hybrid E2EE from Day 1:**
   - Key exchange: **`X25519 + ML-KEM-768 (FIPS 203) + 256-bit PSK`**
   - Identity authentication: **`Ed25519 + ML-DSA-65 (FIPS 204)`**
   - Session encryption: **`AES-256-GCM`** with deterministic 96-bit nonces, 128-packet anti-replay window, and automatic mid-call **Rekey** every 3 minutes (or manual Rekey button) with `zeroize`.
-- **Real-Time Private Voice (20 ms PCM16) & Call Controls:**
-  - Runs over **QUIC Unreliable Datagrams (RFC 9221)** to avoid TCP head-of-line blocking, with automatic stream fallback.
-  - **Call Waiting** banner with reject / switch-call support.
-  - **Audio Output & Mic Picker** (`🎧 Bluetooth/AirPods`, `USB-C`, `Wired`, `📱 Earpiece`, `🔊 Speaker`) with automatic headset routing & `AudioRecord.preferredDevice` mic binding.
+- **Pure-Rust Opus 20 ms VoIP Voice & Call Controls:**
+  - Compressed with pure-Rust **`rusty-opus 1.2.1`** (`16 kHz` mono VoIP @ `24 kbps`, in-band FEC + native Opus PLC, ARM NEON on `arm64-v8a`), saving **~8–10x cellular bandwidth** on 4G/5G while automatically falling back to `pcm16-passthrough` for `v0.1.0-beta` peers.
+  - Runs over **QUIC Unreliable Datagrams (RFC 9221)** to avoid TCP head-of-line blocking, with automatic `VOICE_STREAM` fallback.
+  - **Call Waiting** banner with reject / switch-call support, plus **Audio Output & Mic Picker** (`🎧 Bluetooth/AirPods`, `USB-C`, `Wired`, `📱 Earpiece`, `🔊 Speaker`) with `AudioRecord.preferredDevice` mic binding.
 - **Direct 1:1 Encrypted Chat & Streaming File Transfer (No Ringing Required):**
-  - Send UTF-8 messages (Thai/Emoji), quick emoji picker, camera photos, gallery images, documents, and **AAC Voice Notes (`🎙️`)**.
+  - Send UTF-8 messages, quick emoji picker, camera photos, gallery images, documents, and **AAC Voice Notes (`🎙️`)**.
   - **Streaming File Transfer** (`<= 64 KiB` chunks, constant RAM, end-to-end **SHA-256** verification) + offline outbox with automatic flush on network recovery.
-  - **LINE-style Chat UI** with borderless image previews, in-app zoomable image viewer + quick draw/annotate-and-reply, and inline MP3/voice-note player.
-- **Mobile Reliability & Diagnostics:**
-  - **Background Standby Service** (`dataSync` / `microphone`) with lock-screen full-screen incoming call wakeup and one-tap battery optimization prompt.
-  - **Automatic Android Network-Change Recovery** (`ConnectivityManager.NetworkCallback` → `iroh::Endpoint::network_change()`) + live 3-state Network/Relay indicator (`🟢 Ready`, `🟡 Connecting Relay`, `🔴 No Internet`).
-  - **Opt-in Privacy-Safe Debug Log** (disabled by default; never logs message plaintext or keys; exportable via Android Share Sheet).
+  - **LINE-style Unified Chat UI** with inline previews, in-app zoomable image viewer + quick draw/annotate-and-reply, inline audio player, and return-to-call banner during active calls.
+- **Boot Auto-Start, OEM Setup Guidance & Bilingual UI:**
+  - **Boot & Package-Update Auto-Start (`BootReceiver`):** Resumes standby listening after reboot/app update (Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network recovery, and `BOOT_COUNT` missed-boot detection).
+  - **In-App Background & Auto-Launch Guide:** Detects unconfigured OEM power controls (Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, Samsung) and shows an actionable setup checklist.
+  - **Bilingual EN / TH UI (`AppLang`):** Supports `Auto` (system locale), `English (EN)`, and `ไทย (TH)` with a 1-tap `🌐` switcher across all screens, dialogs, and notifications.
+  - **Live Network/Relay Badge & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`) and privacy-safe 500-line diagnostics log.
+- **Signed Release APKs & Automated CI:**
+  - R8-minified ~6.2 MB release APKs with reproducible GitHub Actions builds, `SHA256SUMS.txt`, and `apksigner` verification ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
 - **Zero-Server `ECHO1.` Pairing:**
   - Exchange identity out-of-band via QR code (camera scan or image import) or `ECHO1.` pairing string.
 
 ---
 
-## Security & Beta Notice
+## Security & Release Notice
 
-`p2pecho` is currently in **`v0.1.0-beta`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`) and pass the automated E2E/negative test suite (`cargo test`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
+`p2pecho` is currently at **`v0.2.0`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`) and pass the automated E2E/negative test suite (`cargo test`, `32/32`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
 
 ---
 
-## Android Quick Start (Beta Testers)
+## Android Quick Start (`v0.2.0`)
 
-1. Install the APK (`arm64-v8a`, Android 8.0+ / API 26+) on both devices.
-2. Grant **Microphone**, **Notifications**, and **Unrestricted Battery** (plus **Background Autostart** on Xiaomi/HyperOS/MIUI devices so calls arrive when the app is closed).
-3. On Device A: open **QR ของฉัน (My QR)** → show QR or copy `ECHO1.` code.
-4. On Device B: open **รายชื่อ (Contacts) → `+ เพิ่มเพื่อน`** → scan QR (or paste `ECHO1.` code).
-5. Both devices can now call (`📞`), direct chat (`💬`), or send files (`+` / `📷` / `🖼️` / `🎙️`) 1:1.
+1. **Upgrading from `v0.1.0-beta`:** Because `v0.1.0-beta` used a debug signing key, **uninstall `v0.1.0-beta` once** before installing the signed `v0.2.0` release APK (future `v0.2.x+` releases will upgrade in-place while preserving data).
+2. **Verify your download** (recommended):
+   ```bash
+   sha256sum -c SHA256SUMS.txt
+   apksigner verify --print-certs p2pecho-android-0.2.0-arm64-v8a-release.apk
+   ```
+   See [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md) for signing verification details.
+3. Grant **Microphone** and **Notifications**, then tap the in-app **Background & Auto-Launch** banner (`Setup`) to allow unrestricted battery and **Auto-launch / Background activity** (especially on Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, and Samsung).
+4. Tap **`🌐 TH` / `🌐 EN`** in the top bar anytime to switch between **Auto**, **English**, and **Thai**.
+5. **Pair & Call:** Device A opens **My QR** → Device B opens **Contacts → `+ Add Friend`** → scan QR or paste `ECHO1.` code, then call (`📞`), chat (`💬`), or send files directly 1:1.
 
 ---
 
@@ -67,7 +75,7 @@ cargo run -- verify
 ```
 
 ### 2. Android Native Library (`arm64-v8a`) + APK
-Requires Android NDK (`aarch64-linux-android26-clang`) and Android SDK 34:
+Requires Android NDK `26.1.10909125` (`aarch64-linux-android26-clang`), Android SDK 34, JDK 17, and Gradle 8.9:
 
 ```powershell
 # Cross-compile Rust JNI library
@@ -79,12 +87,12 @@ cargo build --target aarch64-linux-android --profile release-android --features 
 
 Copy-Item target\aarch64-linux-android\release-android\libp2pecho.so android\app\src\main\jniLibs\arm64-v8a\libp2pecho.so
 
-# Build Android Debug APK
+# Build Android Debug or Release APK
 cd android
-.\gradlew :app:assembleDebug
+gradle --no-daemon --console=plain :app:assembleDebug
+gradle --no-daemon --console=plain :app:assembleRelease
 ```
-
-Normative protocol & architecture notes: [`docs/spec.md`](docs/spec.md).
+To sign release builds locally or in CI, follow [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md). Normative protocol & architecture notes: [`docs/spec.md`](docs/spec.md).
 
 ---
 

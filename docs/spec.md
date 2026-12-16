@@ -1,6 +1,6 @@
 # p2pecho — Specification (v1.0-beta)
 
-**Status:** Phase 2 Core Implemented on `main` (`v0.2.0-dev`; latest published release: `v0.1.0-beta`)  
+**Status:** `v0.2.0` Ready for Release (Phase 2 Core Complete on `main`)  
 **Repository:** `https://github.com/incognitums/p2pecho`  
 **Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
 **License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
@@ -151,7 +151,8 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
   - `foregroundServiceType="dataSync|microphone"`, `stopWithTask="false"`, `START_STICKY`.
   - Runs in low-priority `dataSync` standby mode while listening (no mic active), upgrades to `microphone` mode during active calls, and downgrades back to standby on hangup.
   - Polls `TalkEngineManager.pollAndDispatchEvents()` every `200 ms`, monitors `ConnectivityManager.NetworkCallback` (triggering `nativeNetworkChange` + delayed outbox flush), and posts high-priority lock-screen incoming call notifications (`ACTION_SHOW_INCOMING` vs `ACTION_ACCEPT_INCOMING` separated to prevent stale auto-accept).
-  - **Boot & Package-Update Auto-Start (`BootReceiver.kt`, `ORDER-P`):** Listens for `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED`, guards cold-start standby via `hasExistingIdentity()`, `isAutoStartEnabled()`, and `isStandbyDesired()` (never creating a new identity unexpectedly), and exposes an Advanced settings toggle.
+  - **Boot & Package-Update Auto-Start (`BootReceiver.kt`, `ORDER-P` / `ORDER-S`):** Listens for `BOOT_COMPLETED`, `QUICKBOOT_POWERON`, and `MY_PACKAGE_REPLACED`; uses `FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING` on API 34+ (`dataSync` on API 29–33); guards cold-start standby via `hasExistingIdentity()`, `isAutoStartEnabled()`, and `isStandbyDesired()`; recovers network listeners after cold boot; detects missed boots via `Settings.Global.BOOT_COUNT`; and displays an in-app OEM Auto-Launch setup banner & checklist (`Realme/OPPO`, `Xiaomi`, `Vivo`, `Samsung`).
+  - **Bilingual EN/TH UI (`AppLang.kt`, `ORDER-T1` / `ORDER-T2`):** Supports `Auto` (system locale), `th`, and `en` in `p2pecho_prefs` with a 1-tap `🌐` switcher across all activities, dialogs, and foreground service notifications.
 - **UI & Media Features (`MainActivity.kt`, `ImageViewerActivity.kt`, `ScanQrActivity.kt`):**
   - **Unified 1:1 Direct Chat (`directChatOverlay`):** Single chat UI used both from contact cards and during active calls (with a live active-call return banner; legacy in-call `chatOverlayPane` was removed in `ORDER-O`). Includes LINE-style collapsible composer, emoji grid, inline image thumbnails (`LruCache` 8 MiB), inline audio/MP3 player, `.m4a` AAC voice notes, `FileProvider` sharing, and offline outbox retry.
   - **Full-Screen Image Viewer & Annotator (`ImageViewerActivity.kt`):** Pinch-zoom, draw/text annotation, save, and send-back directly in chat.
@@ -179,6 +180,8 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] **Release Keystore Signing & GitHub Actions CI (`ORDER-Q`):** Env/properties release signing (unsigned fallback, zero debug-key fallback), R8 ProGuard rules, `scripts/gen-release-keystore.ps1`, `docs/RELEASE_SIGNING.md`, and `.github/workflows/ci-release.yml` (`SHA256SUMS.txt` + tagged releases).
 - [x] **Opus 20 ms Voice Codec (`ORDER-R`):** Pure-Rust `rusty-opus 1.2.1` (`24 kbps`, in-band FEC + native PLC) integrated into `CallSession`/`TalkEngine` with backward-compatible `RING`/`ACCEPT` negotiation for `v0.1.0-beta` peers.
 - [x] **Boot / Package-Update Auto-Start (`ORDER-P`):** `BootReceiver` (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`), cold-start identity/preference guards in `CallForegroundService`, and Advanced UI toggle.
+- [x] **OEM Auto-Launch Guidance & Cold-Boot Hardening (`ORDER-S`):** Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network listener recovery, `BOOT_COUNT` missed-boot banner, and device-specific OEM setup guide.
+- [x] **Bilingual EN/TH UI (`ORDER-T1` / `ORDER-T2`):** `AppLang` manager (`Auto` / `TH` / `EN`), top header & Advanced switcher, and full translation of all 8 Android Kotlin files.
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client, encrypted multi-party rooms, and `.p2pecho-backup` (`scrypt + AES-256-GCM`).
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 
