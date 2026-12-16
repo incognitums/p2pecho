@@ -1,8 +1,9 @@
 //! Integration & security tests for `.p2pecho-backup` encrypted export and atomic import.
 
 use p2pecho::{
-    append_record, export_encrypted_backup, import_encrypted_backup, load_history, ChatRecord,
-    ContactRecord, ContactStore, PairingBundle, StorageError, StoredIdentity, TalkEngine,
+    append_record, export_encrypted_backup, import_encrypted_backup, load_history,
+    load_history_with_key, ChatRecord, ContactRecord, ContactStore, PairingBundle, StorageError,
+    StoredIdentity, TalkEngine,
 };
 use serde_json::Value;
 use std::fs;
@@ -104,14 +105,45 @@ fn test_backup_roundtrip_with_chats_and_without_chats() {
     let reloaded_id =
         StoredIdentity::load_from_state_dir(&dst_with_chats, None).expect("reload identity");
     assert_eq!(reloaded_id.fingerprint(), id.fingerprint());
+    let storage_key = reloaded_id.derive_storage_key();
 
-    let restored_contacts = ContactStore::from_state_dir(&dst_with_chats)
+    // Verify contacts.json and chats/<fp>.jsonl on disk are encrypted at rest with zero plaintext leak
+    let raw_contacts = fs::read(dst_with_chats.join("contacts.json")).expect("read raw contacts");
+    assert!(raw_contacts.starts_with(b"P2PECHO_CT1\x01"));
+    let raw_contacts_lossy = String::from_utf8_lossy(&raw_contacts);
+    assert!(!raw_contacts_lossy.contains("Alice"));
+    assert!(!raw_contacts_lossy.contains(&c1.psk));
+    assert!(!raw_contacts_lossy.contains(&c2.psk));
+
+    let raw_chat1 = fs::read_to_string(
+        dst_with_chats
+            .join("chats")
+            .join(format!("{}.jsonl", c1.peer_fingerprint)),
+    )
+    .expect("read raw chat1");
+    assert!(raw_chat1.trim().starts_with("ENC1."));
+    assert!(!raw_chat1.contains("สวัสดี Alice"));
+
+    let raw_chat2 = fs::read_to_string(
+        dst_with_chats
+            .join("chats")
+            .join(format!("{}.jsonl", c2.peer_fingerprint)),
+    )
+    .expect("read raw chat2");
+    assert!(raw_chat2.trim().starts_with("ENC1."));
+    assert!(!raw_chat2.contains("Hello from Bob"));
+
+    let restored_contacts = ContactStore::from_state_dir_with_key(&dst_with_chats, *storage_key)
         .list()
         .expect("list restored contacts");
     assert_eq!(restored_contacts, vec![c1.clone(), c2.clone()]);
 
-    let hist1 = load_history(&dst_with_chats, &c1.peer_fingerprint, 0).expect("load hist1");
-    let hist2 = load_history(&dst_with_chats, &c2.peer_fingerprint, 0).expect("load hist2");
+    let hist1 =
+        load_history_with_key(&dst_with_chats, &c1.peer_fingerprint, 0, Some(&*storage_key))
+            .expect("load hist1");
+    let hist2 =
+        load_history_with_key(&dst_with_chats, &c2.peer_fingerprint, 0, Some(&*storage_key))
+            .expect("load hist2");
     assert_eq!(hist1, vec![msg1]);
     assert_eq!(hist2, vec![msg2]);
 

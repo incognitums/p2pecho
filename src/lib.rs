@@ -28,8 +28,11 @@ pub use call::{
     PreparedIncomingCall, DEFAULT_REKEY_INTERVAL,
 };
 pub use chat_store::{
-    append_record, clear_peer_history, list_pending_outbox, load_history, prune_expired_messages,
-    sanitize_filename, update_status, ChatRecord,
+    append_record, append_record_with_key, clear_peer_history, clear_peer_history_with_key,
+    list_pending_outbox, list_pending_outbox_with_key, load_history, load_history_with_key,
+    migrate_all_chats_to_encrypted, prune_expired_messages, prune_expired_messages_with_key,
+    reencrypt_all_chats, sanitize_filename, update_status, update_status_with_key,
+    write_chat_records_encrypted, ChatRecord, CHAT_LINE_ENC_PREFIX,
 };
 pub use engine::{EngineEvent, TalkEngine};
 pub use jitter::{

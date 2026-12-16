@@ -6,9 +6,11 @@ use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, Key, KeyInit as _, Nonce,
 };
+use hkdf::Hkdf;
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use scrypt::{scrypt, Params as ScryptParams};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -16,6 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -34,6 +37,10 @@ const MAX_BACKUP_SCRYPT_LOG_N: u8 = 20;
 const MAX_BACKUP_SCRYPT_R: u32 = 32;
 const MAX_BACKUP_SCRYPT_P: u32 = 16;
 
+const CONTACTS_ENC_MAGIC: &[u8; 12] = b"P2PECHO_CT1\x01";
+const CONTACTS_ENC_HEADER_LEN: usize = 12 + 12; // 24 bytes
+const CONTACTS_ENC_AAD_SUFFIX: &[u8] = b"contacts.json";
+
 /// Errors produced by encrypted identity storage and contact persistence.
 #[derive(Debug)]
 pub enum StorageError {
@@ -47,6 +54,7 @@ pub enum StorageError {
     Json(serde_json::Error),
     InvalidHex(&'static str),
     InvalidEndpoint(&'static str),
+    StorageEncryptionError(String),
 }
 
 impl fmt::Display for StorageError {
@@ -62,6 +70,7 @@ impl fmt::Display for StorageError {
             Self::Json(e) => write!(f, "contacts JSON serialization error: {}", e),
             Self::InvalidHex(field) => write!(f, "invalid 32-byte hex field in contact: {}", field),
             Self::InvalidEndpoint(ctx) => write!(f, "invalid endpoint in contact: {}", ctx),
+            Self::StorageEncryptionError(msg) => write!(f, "storage encryption error: {}", msg),
         }
     }
 }
@@ -176,6 +185,23 @@ impl StoredIdentity {
             direct_addr,
             self.display_name.clone(),
         )
+    }
+
+    /// Derives the 256-bit local storage encryption key (`HKDF-SHA256`) from the 128-byte
+    /// secret material (`ed25519_seed || ml_dsa_seed || iroh_secret_key || pairing_psk`),
+    /// independent of `display_name`.
+    pub fn derive_storage_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut ikm = Zeroizing::new([0u8; 128]);
+        ikm[0..32].copy_from_slice(&*self.ed25519_seed);
+        ikm[32..64].copy_from_slice(&*self.ml_dsa_seed);
+        ikm[64..96].copy_from_slice(&*self.iroh_secret_key);
+        ikm[96..128].copy_from_slice(&*self.pairing_psk);
+
+        let hk = Hkdf::<Sha256>::new(Some(b"p2pecho-local-storage-v1-salt"), &*ikm);
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hk.expand(b"p2pecho-local-storage-aes256gcm-v1", &mut *okm)
+            .expect("32-byte HKDF-SHA256 output length is always valid");
+        okm
     }
 
     /// Encrypts and saves this identity to `<state_dir>/identity.enc` using `scrypt + AES-256-GCM`.
@@ -450,23 +476,58 @@ fn decode_hex_32(s: &str, field: &'static str) -> Result<[u8; 32], StorageError>
     Ok(arr)
 }
 
-/// Atomic JSON file store for paired contacts (`<state_dir>/contacts.json`).
+/// Atomic JSON file store for paired contacts (`<state_dir>/contacts.json`),
+/// supporting transparent AES-256-GCM encryption at rest when a storage key is configured.
 #[derive(Clone, Debug)]
 pub struct ContactStore {
     path: PathBuf,
+    storage_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
 }
 
 impl ContactStore {
-    /// Creates a `ContactStore` rooted at `<state_dir>/contacts.json`.
+    /// Creates a `ContactStore` rooted at `<state_dir>/contacts.json` (plaintext mode until key is set).
     pub fn from_state_dir(state_dir: &Path) -> Self {
         Self {
             path: state_dir.join("contacts.json"),
+            storage_key: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates a `ContactStore` rooted at `<state_dir>/contacts.json` with a 256-bit AES-GCM storage key.
+    pub fn from_state_dir_with_key(state_dir: &Path, mut key: [u8; 32]) -> Self {
+        let z = Zeroizing::new(key);
+        key.zeroize();
+        Self {
+            path: state_dir.join("contacts.json"),
+            storage_key: Arc::new(RwLock::new(Some(z))),
         }
     }
 
     /// Creates a `ContactStore` pointing directly to `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            storage_key: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Updates the shared 256-bit AES-GCM storage key across all clones of this `ContactStore`.
+    pub fn set_storage_key(&self, mut key: Option<[u8; 32]>) {
+        let wrapped = key.take().map(|mut k| {
+            let z = Zeroizing::new(k);
+            k.zeroize();
+            z
+        });
+        if let Ok(mut guard) = self.storage_key.write() {
+            *guard = wrapped;
+        }
+    }
+
+    fn current_storage_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, StorageError> {
+        let guard = self.storage_key.read().map_err(|_| {
+            StorageError::StorageEncryptionError("contact store key lock poisoned".to_string())
+        })?;
+        Ok(guard.clone())
     }
 
     /// Returns the path to `contacts.json`.
@@ -474,16 +535,92 @@ impl ContactStore {
         &self.path
     }
 
+    /// Migrates an existing plaintext `contacts.json` file on disk to AES-256-GCM encrypted format
+    /// if a `storage_key` is currently configured. Returns `Ok(true)` if migration occurred,
+    /// or `Ok(false)` if the file does not exist, no key is set, or it is already encrypted.
+    pub fn migrate_to_encrypted(&self) -> Result<bool, StorageError> {
+        if !self.path.exists() {
+            return Ok(false);
+        }
+        if self.current_storage_key()?.is_none() {
+            return Ok(false);
+        }
+        let raw = Zeroizing::new(fs::read(&self.path)?);
+        if raw.starts_with(CONTACTS_ENC_MAGIC) {
+            return Ok(false);
+        }
+        let records: Vec<ContactRecord> = if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            Vec::new()
+        } else {
+            serde_json::from_slice(&raw)?
+        };
+        self.save_all(&records)?;
+        Ok(true)
+    }
+
     /// Lists all saved contacts (returns empty list if `contacts.json` does not exist yet).
+    /// Transparently decrypts `P2PECHO_CT1\x01` files and auto-migrates legacy plaintext files
+    /// when a storage key is configured.
     pub fn list(&self) -> Result<Vec<ContactRecord>, StorageError> {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
-        let raw = fs::read_to_string(&self.path)?;
-        if raw.trim().is_empty() {
+        let raw = Zeroizing::new(fs::read(&self.path)?);
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Vec::new());
         }
-        let records: Vec<ContactRecord> = serde_json::from_str(&raw)?;
+
+        let current_key = self.current_storage_key()?;
+
+        if raw.starts_with(CONTACTS_ENC_MAGIC) {
+            let Some(key_bytes) = current_key else {
+                return Err(StorageError::StorageEncryptionError(
+                    "missing storage key to decrypt contacts.json".to_string(),
+                ));
+            };
+            if raw.len() < CONTACTS_ENC_HEADER_LEN + 16 {
+                return Err(StorageError::StorageEncryptionError(
+                    "encrypted contacts.json is truncated".to_string(),
+                ));
+            }
+            let header = &raw[..CONTACTS_ENC_HEADER_LEN];
+            let nonce_bytes = &raw[CONTACTS_ENC_MAGIC.len()..CONTACTS_ENC_HEADER_LEN];
+            let ciphertext = &raw[CONTACTS_ENC_HEADER_LEN..];
+
+            let mut aad = Vec::with_capacity(CONTACTS_ENC_HEADER_LEN + CONTACTS_ENC_AAD_SUFFIX.len());
+            aad.extend_from_slice(header);
+            aad.extend_from_slice(CONTACTS_ENC_AAD_SUFFIX);
+
+            let key = Key::<Aes256Gcm>::try_from(key_bytes.as_slice()).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM key size".to_string())
+            })?;
+            let cipher = Aes256Gcm::new(&key);
+            let nonce = Nonce::try_from(nonce_bytes).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM nonce size".to_string())
+            })?;
+
+            let pt_vec = cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| {
+                    StorageError::StorageEncryptionError(
+                        "failed to decrypt or authenticate contacts.json".to_string(),
+                    )
+                })?;
+            let pt = Zeroizing::new(pt_vec);
+            let records: Vec<ContactRecord> = serde_json::from_slice(&pt)?;
+            return Ok(records);
+        }
+
+        let records: Vec<ContactRecord> = serde_json::from_slice(&raw)?;
+        if current_key.is_some() {
+            self.save_all(&records)?;
+        }
         Ok(records)
     }
 
@@ -562,8 +699,48 @@ impl ContactStore {
                 ensure_state_dir(parent)?;
             }
         }
-        let json = serde_json::to_string_pretty(records)?;
-        atomic_write_secret_file(&self.path, json.as_bytes())
+        let plaintext = Zeroizing::new(serde_json::to_vec_pretty(records)?);
+        if let Some(key_bytes) = self.current_storage_key()? {
+            let mut nonce_bytes = [0u8; 12];
+            getrandom::fill(&mut nonce_bytes).map_err(|_| StorageError::RngFailure)?;
+
+            let mut header = Vec::with_capacity(CONTACTS_ENC_HEADER_LEN);
+            header.extend_from_slice(CONTACTS_ENC_MAGIC);
+            header.extend_from_slice(&nonce_bytes);
+
+            let mut aad = Vec::with_capacity(CONTACTS_ENC_HEADER_LEN + CONTACTS_ENC_AAD_SUFFIX.len());
+            aad.extend_from_slice(&header);
+            aad.extend_from_slice(CONTACTS_ENC_AAD_SUFFIX);
+
+            let key = Key::<Aes256Gcm>::try_from(key_bytes.as_slice()).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM key size".to_string())
+            })?;
+            let cipher = Aes256Gcm::new(&key);
+            let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM nonce size".to_string())
+            })?;
+
+            let ciphertext = cipher
+                .encrypt(
+                    &nonce,
+                    Payload {
+                        msg: &plaintext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| {
+                    StorageError::StorageEncryptionError(
+                        "AES-256-GCM encryption failed for contacts.json".to_string(),
+                    )
+                })?;
+
+            let mut file_bytes = Vec::with_capacity(header.len() + ciphertext.len());
+            file_bytes.extend_from_slice(&header);
+            file_bytes.extend_from_slice(&ciphertext);
+            atomic_write_secret_file(&self.path, &file_bytes)
+        } else {
+            atomic_write_secret_file(&self.path, &plaintext)
+        }
     }
 }
 
@@ -658,7 +835,10 @@ fn decode_zeroizing_hex_32(
     Ok(arr)
 }
 
-fn collect_chat_history_map(state_dir: &Path) -> Result<BTreeMap<String, String>, StorageError> {
+fn collect_chat_history_map(
+    state_dir: &Path,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<BTreeMap<String, String>, StorageError> {
     let chats_dir = state_dir.join("chats");
     if !chats_dir.exists() {
         return Ok(BTreeMap::new());
@@ -679,15 +859,14 @@ fn collect_chat_history_map(state_dir: &Path) -> Result<BTreeMap<String, String>
         if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let content = fs::read_to_string(entry.path())?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let _: crate::chat_store::ChatRecord = serde_json::from_str(trimmed)?;
+        let records = crate::chat_store::load_history_with_key(state_dir, stem, 0, storage_key)?;
+        let mut canonical_jsonl = String::new();
+        for rec in &records {
+            let line = Zeroizing::new(serde_json::to_string(rec)?);
+            canonical_jsonl.push_str(&line);
+            canonical_jsonl.push('\n');
         }
-        map.insert(stem.to_ascii_lowercase(), content);
+        map.insert(stem.to_ascii_lowercase(), canonical_jsonl);
     }
     Ok(map)
 }
@@ -709,9 +888,10 @@ pub fn export_encrypted_backup(
         ));
     }
 
-    let contacts = ContactStore::from_state_dir(state_dir).list()?;
+    let storage_key = identity.derive_storage_key();
+    let contacts = ContactStore::from_state_dir_with_key(state_dir, *storage_key).list()?;
     let chats = if include_chats {
-        Some(collect_chat_history_map(state_dir)?)
+        Some(collect_chat_history_map(state_dir, Some(&*storage_key))?)
     } else {
         None
     };
@@ -978,9 +1158,11 @@ pub fn import_encrypted_backup(
     passphrase: &str,
 ) -> Result<(StoredIdentity, BackupSummary), StorageError> {
     let validated = validate_and_decode_backup(backup_bytes, passphrase)?;
+    let storage_key = validated.identity.derive_storage_key();
 
     validated.identity.save_to_state_dir(state_dir, None)?;
-    ContactStore::from_state_dir(state_dir).replace_all(&validated.contacts)?;
+    ContactStore::from_state_dir_with_key(state_dir, *storage_key)
+        .replace_all(&validated.contacts)?;
 
     if let Some(ref chats_map) = validated.chats {
         ensure_state_dir(state_dir)?;
@@ -997,8 +1179,21 @@ pub fn import_encrypted_backup(
             }
         }
         for (peer_fp_lower, content) in chats_map {
-            let target = chats_dir.join(format!("{}.jsonl", peer_fp_lower));
-            atomic_write_secret_file(&target, content.as_bytes())?;
+            let mut records = Vec::new();
+            for line in content.lines() {
+                let trimmed = Zeroizing::new(line.trim().to_string());
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rec: crate::chat_store::ChatRecord = serde_json::from_str(&trimmed)?;
+                records.push(rec);
+            }
+            crate::chat_store::write_chat_records_encrypted(
+                state_dir,
+                peer_fp_lower,
+                &records,
+                &*storage_key,
+            )?;
         }
     }
 

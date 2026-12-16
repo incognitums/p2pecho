@@ -1,11 +1,21 @@
 //! Per-peer append-only JSONL chat & file transfer history (`<state_dir>/chats/<peer_fingerprint>.jsonl`)
-//! with offline outbox tracking and path-traversal-safe filename sanitization.
+//! with offline outbox tracking, path-traversal-safe filename sanitization, and optional
+//! per-line `AES-256-GCM` (`ENC1.`) encryption at rest bound to the peer fingerprint via AAD.
 
 use crate::storage::{ensure_state_dir, StorageError};
+use aes_gcm::{
+    aead::{Aead, Payload},
+    Aes256Gcm, Key, KeyInit as _, Nonce,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// Prefix identifying an encrypted chat record line in `<state_dir>/chats/<peer_fp>.jsonl`.
+pub const CHAT_LINE_ENC_PREFIX: &str = "ENC1.";
 
 /// Persistent direct message or file transfer record stored per peer in JSONL format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,10 +118,228 @@ fn peer_chat_path(state_dir: &Path, peer_fp: &str) -> Result<PathBuf, StorageErr
     Ok(dir.join(format!("{}.jsonl", safe_fp)))
 }
 
-/// Appends one `ChatRecord` as a single UTF-8 JSON line to `<state_dir>/chats/<peer_fingerprint>.jsonl`.
+fn chat_line_aad(safe_peer_fp: &str) -> Vec<u8> {
+    format!("p2pecho-chat-line-v1:{}", safe_peer_fp).into_bytes()
+}
+
+fn encrypt_chat_record_line(
+    record: &ChatRecord,
+    safe_peer_fp: &str,
+    storage_key: &[u8; 32],
+) -> Result<String, StorageError> {
+    let plaintext = Zeroizing::new(serde_json::to_vec(record)?);
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut nonce_bytes).map_err(|_| StorageError::RngFailure)?;
+
+    let key = Key::<Aes256Gcm>::try_from(storage_key.as_slice()).map_err(|_| {
+        StorageError::StorageEncryptionError("invalid AES-256-GCM key size".to_string())
+    })?;
+    let cipher = Aes256Gcm::new(&key);
+    let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| {
+        StorageError::StorageEncryptionError("invalid AES-256-GCM nonce size".to_string())
+    })?;
+    let aad = chat_line_aad(safe_peer_fp);
+
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            StorageError::StorageEncryptionError(
+                "AES-256-GCM encryption failed for chat record".to_string(),
+            )
+        })?;
+
+    let mut combined = Vec::with_capacity(12 + ciphertext.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ciphertext);
+
+    Ok(format!(
+        "{}{}",
+        CHAT_LINE_ENC_PREFIX,
+        URL_SAFE_NO_PAD.encode(&combined)
+    ))
+}
+
+fn decrypt_chat_record_line(
+    enc_line: &str,
+    safe_peer_fp: &str,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<ChatRecord, StorageError> {
+    let Some(key_bytes) = storage_key else {
+        return Err(StorageError::StorageEncryptionError(
+            "missing storage key to decrypt encrypted chat record".to_string(),
+        ));
+    };
+
+    let b64_payload = enc_line
+        .strip_prefix(CHAT_LINE_ENC_PREFIX)
+        .ok_or_else(|| {
+            StorageError::StorageEncryptionError("missing ENC1. prefix".to_string())
+        })?;
+
+    let raw = URL_SAFE_NO_PAD.decode(b64_payload).map_err(|_| {
+        StorageError::StorageEncryptionError("invalid base64url payload in chat line".to_string())
+    })?;
+    if raw.len() < 12 + 16 {
+        return Err(StorageError::StorageEncryptionError(
+            "encrypted chat line payload too short".to_string(),
+        ));
+    }
+
+    let nonce_bytes = &raw[..12];
+    let ciphertext = &raw[12..];
+    let aad = chat_line_aad(safe_peer_fp);
+
+    let key = Key::<Aes256Gcm>::try_from(key_bytes.as_slice()).map_err(|_| {
+        StorageError::StorageEncryptionError("invalid AES-256-GCM key size".to_string())
+    })?;
+    let cipher = Aes256Gcm::new(&key);
+    let nonce = Nonce::try_from(nonce_bytes).map_err(|_| {
+        StorageError::StorageEncryptionError("invalid AES-256-GCM nonce size".to_string())
+    })?;
+
+    let pt_vec = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            StorageError::StorageEncryptionError(
+                "failed to decrypt or authenticate chat record".to_string(),
+            )
+        })?;
+    let pt = Zeroizing::new(pt_vec);
+    let rec: ChatRecord = serde_json::from_slice(&pt)?;
+    Ok(rec)
+}
+
+fn atomic_write_chat_bytes(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let mut nonce = [0u8; 4];
+    let _ = getrandom::fill(&mut nonce);
+    let suffix = hex::encode(nonce);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("chat.jsonl");
+    let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, suffix));
+
+    let write_res = (|| -> Result<(), StorageError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn write_chat_records_plaintext(
+    state_dir: &Path,
+    peer_fp: &str,
+    records: &[ChatRecord],
+) -> Result<(), StorageError> {
+    let path = peer_chat_path(state_dir, peer_fp)?;
+    let mut buf = Zeroizing::new(String::new());
+    for rec in records {
+        let line = Zeroizing::new(serde_json::to_string(rec)?);
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    atomic_write_chat_bytes(&path, buf.as_bytes())
+}
+
+/// Atomically writes `records` to `<state_dir>/chats/<peer_fp>.jsonl` with every line encrypted
+/// using `AES-256-GCM` (`ENC1.`) and bound to `peer_fp` via AAD.
+pub fn write_chat_records_encrypted(
+    state_dir: &Path,
+    peer_fp: &str,
+    records: &[ChatRecord],
+    storage_key: &[u8; 32],
+) -> Result<(), StorageError> {
+    let safe_fp = sanitize_peer_fp(peer_fp)?;
+    let path = peer_chat_path(state_dir, &safe_fp)?;
+    let mut buf = String::new();
+    for rec in records {
+        let enc_line = encrypt_chat_record_line(rec, &safe_fp, storage_key)?;
+        buf.push_str(&enc_line);
+        buf.push('\n');
+    }
+    atomic_write_chat_bytes(&path, buf.as_bytes())
+}
+
+fn read_chat_file_records(
+    path: &Path,
+    safe_peer_fp: &str,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<(Vec<ChatRecord>, bool), StorageError> {
+    let file = fs::File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    let mut saw_plaintext = false;
+
+    for line_res in reader.lines() {
+        let line = Zeroizing::new(line_res?);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(CHAT_LINE_ENC_PREFIX) {
+            let rec = decrypt_chat_record_line(trimmed, safe_peer_fp, storage_key)?;
+            records.push(rec);
+        } else {
+            let rec: ChatRecord = serde_json::from_str(trimmed)?;
+            saw_plaintext = true;
+            records.push(rec);
+        }
+    }
+
+    Ok((records, saw_plaintext))
+}
+
+/// Appends one `ChatRecord` as a single UTF-8 JSON line to `<state_dir>/chats/<peer_fingerprint>.jsonl`
+/// in plaintext mode.
 pub fn append_record(state_dir: &Path, record: &ChatRecord) -> Result<(), StorageError> {
-    let path = peer_chat_path(state_dir, &record.peer_fingerprint)?;
-    let mut line = serde_json::to_string(record)?;
+    append_record_with_key(state_dir, record, None)
+}
+
+/// Appends one `ChatRecord` to `<state_dir>/chats/<peer_fingerprint>.jsonl`, encrypting the line
+/// as `ENC1.<base64url(nonce || ciphertext)>` when `storage_key` is `Some`.
+pub fn append_record_with_key(
+    state_dir: &Path,
+    record: &ChatRecord,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<(), StorageError> {
+    let safe_fp = sanitize_peer_fp(&record.peer_fingerprint)?;
+    let path = peer_chat_path(state_dir, &safe_fp)?;
+    let mut line = match storage_key {
+        Some(key) => Zeroizing::new(encrypt_chat_record_line(record, &safe_fp, key)?),
+        None => Zeroizing::new(serde_json::to_string(record)?),
+    };
     line.push('\n');
 
     let mut opts = OpenOptions::new();
@@ -134,29 +362,36 @@ pub fn append_record(state_dir: &Path, record: &ChatRecord) -> Result<(), Storag
     Ok(())
 }
 
-/// Loads up to the most recent `limit` chat records for `peer_fp` in chronological order.
-/// If `limit == 0`, returns all stored records.
+/// Loads up to the most recent `limit` chat records for `peer_fp` in chronological order
+/// (plaintext mode). If `limit == 0`, returns all stored records.
 pub fn load_history(
     state_dir: &Path,
     peer_fp: &str,
     limit: usize,
 ) -> Result<Vec<ChatRecord>, StorageError> {
-    let path = peer_chat_path(state_dir, peer_fp)?;
+    load_history_with_key(state_dir, peer_fp, limit, None)
+}
+
+/// Loads up to the most recent `limit` chat records for `peer_fp` in chronological order,
+/// decrypting `ENC1.` lines with `storage_key` and auto-migrating any legacy plaintext lines
+/// atomically to `ENC1.` when `storage_key` is `Some`.
+pub fn load_history_with_key(
+    state_dir: &Path,
+    peer_fp: &str,
+    limit: usize,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<Vec<ChatRecord>, StorageError> {
+    let safe_fp = sanitize_peer_fp(peer_fp)?;
+    let path = peer_chat_path(state_dir, &safe_fp)?;
     if !path.exists() {
         return Ok(Vec::new());
     }
 
-    let file = fs::File::open(&path)?;
-    let reader = BufReader::new(file);
-    let mut records = Vec::new();
-    for line_res in reader.lines() {
-        let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let (mut records, saw_plaintext) = read_chat_file_records(&path, &safe_fp, storage_key)?;
+    if saw_plaintext {
+        if let Some(key) = storage_key {
+            write_chat_records_encrypted(state_dir, &safe_fp, &records, key)?;
         }
-        let rec: ChatRecord = serde_json::from_str(trimmed)?;
-        records.push(rec);
     }
 
     if limit > 0 && records.len() > limit {
@@ -167,19 +402,33 @@ pub fn load_history(
 }
 
 /// Atomically updates the `status` field of `msg_id` inside `<state_dir>/chats/<peer_fp>.jsonl`
-/// using temp-file write + `sync_all` + `rename`. Returns `true` if a matching message was updated.
+/// (plaintext mode). Returns `true` if a matching message was updated.
 pub fn update_status(
     state_dir: &Path,
     peer_fp: &str,
     msg_id: &str,
     new_status: &str,
 ) -> Result<bool, StorageError> {
-    let path = peer_chat_path(state_dir, peer_fp)?;
+    update_status_with_key(state_dir, peer_fp, msg_id, new_status, None)
+}
+
+/// Atomically updates the `status` field of `msg_id` inside `<state_dir>/chats/<peer_fp>.jsonl`
+/// using temp-file write + `sync_all` + `rename`, preserving `ENC1.` encryption when `storage_key`
+/// is `Some`. Returns `true` if a matching message was updated.
+pub fn update_status_with_key(
+    state_dir: &Path,
+    peer_fp: &str,
+    msg_id: &str,
+    new_status: &str,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<bool, StorageError> {
+    let safe_fp = sanitize_peer_fp(peer_fp)?;
+    let path = peer_chat_path(state_dir, &safe_fp)?;
     if !path.exists() {
         return Ok(false);
     }
 
-    let mut records = load_history(state_dir, peer_fp, 0)?;
+    let mut records = load_history_with_key(state_dir, &safe_fp, 0, storage_key)?;
     let mut updated = false;
     for rec in &mut records {
         if rec.id == msg_id {
@@ -191,56 +440,30 @@ pub fn update_status(
         return Ok(false);
     }
 
-    let mut buf = String::new();
-    for rec in &records {
-        let line = serde_json::to_string(rec)?;
-        buf.push_str(&line);
-        buf.push('\n');
+    match storage_key {
+        Some(key) => write_chat_records_encrypted(state_dir, &safe_fp, &records, key)?,
+        None => write_chat_records_plaintext(state_dir, &safe_fp, &records)?,
     }
-
-    let mut nonce = [0u8; 4];
-    let _ = getrandom::fill(&mut nonce);
-    let suffix = hex::encode(nonce);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("chat.jsonl");
-    let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, suffix));
-
-    let write_res = (|| -> Result<(), StorageError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(buf.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res?;
     Ok(true)
 }
 
-/// Lists all outbound messages queued with `status == "pending"` for `peer_fp` in chronological order.
+/// Lists all outbound messages queued with `status == "pending"` for `peer_fp` in chronological order
+/// (plaintext mode).
 pub fn list_pending_outbox(
     state_dir: &Path,
     peer_fp: &str,
 ) -> Result<Vec<ChatRecord>, StorageError> {
-    let all = load_history(state_dir, peer_fp, 0)?;
+    list_pending_outbox_with_key(state_dir, peer_fp, None)
+}
+
+/// Lists all outbound messages queued with `status == "pending"` for `peer_fp` in chronological order,
+/// decrypting records with `storage_key` when provided.
+pub fn list_pending_outbox_with_key(
+    state_dir: &Path,
+    peer_fp: &str,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<Vec<ChatRecord>, StorageError> {
+    let all = load_history_with_key(state_dir, peer_fp, 0, storage_key)?;
     Ok(all
         .into_iter()
         .filter(|r| r.direction == "out" && r.status == "pending")
@@ -268,15 +491,25 @@ fn remove_safe_received_file(state_dir: &Path, file_path: &str) {
 }
 
 /// Deletes `<state_dir>/chats/<peer_fp>.jsonl` and safely removes any associated received media
-/// files located strictly inside `<state_dir>/received_files/`. Returns the number of removed records.
+/// files located strictly inside `<state_dir>/received_files/` (plaintext mode).
 pub fn clear_peer_history(state_dir: &Path, peer_fp: &str) -> Result<usize, StorageError> {
-    let _ = sanitize_peer_fp(peer_fp)?;
-    let path = peer_chat_path(state_dir, peer_fp)?;
+    clear_peer_history_with_key(state_dir, peer_fp, None)
+}
+
+/// Deletes `<state_dir>/chats/<peer_fp>.jsonl` and safely removes any associated received media
+/// files located strictly inside `<state_dir>/received_files/`, decrypting records with `storage_key`.
+pub fn clear_peer_history_with_key(
+    state_dir: &Path,
+    peer_fp: &str,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<usize, StorageError> {
+    let safe_fp = sanitize_peer_fp(peer_fp)?;
+    let path = peer_chat_path(state_dir, &safe_fp)?;
     if !path.exists() {
         return Ok(0);
     }
 
-    let records = load_history(state_dir, peer_fp, 0)?;
+    let records = load_history_with_key(state_dir, &safe_fp, 0, storage_key)?;
     let removed_count = records.len();
     for rec in &records {
         if let Some(ref fp) = rec.file_path {
@@ -290,26 +523,38 @@ pub fn clear_peer_history(state_dir: &Path, peer_fp: &str) -> Result<usize, Stor
     Ok(removed_count)
 }
 
-/// Prunes records older than `max_age_secs` relative to `now_secs` from `<state_dir>/chats/<peer_fp>.jsonl`,
-/// safely deletes any expired received media files inside `<state_dir>/received_files/`, and atomically
-/// rewrites remaining records. Returns the number of pruned records.
+/// Prunes records older than `max_age_secs` relative to `now_secs` from `<state_dir>/chats/<peer_fp>.jsonl`
+/// (plaintext mode).
 pub fn prune_expired_messages(
     state_dir: &Path,
     peer_fp: &str,
     max_age_secs: u64,
     now_secs: u64,
 ) -> Result<usize, StorageError> {
-    let _ = sanitize_peer_fp(peer_fp)?;
+    prune_expired_messages_with_key(state_dir, peer_fp, max_age_secs, now_secs, None)
+}
+
+/// Prunes records older than `max_age_secs` relative to `now_secs` from `<state_dir>/chats/<peer_fp>.jsonl`,
+/// safely deletes any expired received media files inside `<state_dir>/received_files/`, and atomically
+/// rewrites remaining records (encrypted as `ENC1.` when `storage_key` is `Some`).
+pub fn prune_expired_messages_with_key(
+    state_dir: &Path,
+    peer_fp: &str,
+    max_age_secs: u64,
+    now_secs: u64,
+    storage_key: Option<&[u8; 32]>,
+) -> Result<usize, StorageError> {
+    let safe_fp = sanitize_peer_fp(peer_fp)?;
     if max_age_secs == 0 {
         return Ok(0);
     }
 
-    let path = peer_chat_path(state_dir, peer_fp)?;
+    let path = peer_chat_path(state_dir, &safe_fp)?;
     if !path.exists() {
         return Ok(0);
     }
 
-    let records = load_history(state_dir, peer_fp, 0)?;
+    let records = load_history_with_key(state_dir, &safe_fp, 0, storage_key)?;
     if records.is_empty() {
         return Ok(0);
     }
@@ -342,46 +587,84 @@ pub fn prune_expired_messages(
         return Ok(pruned_count);
     }
 
-    let mut buf = String::new();
-    for rec in &kept {
-        let line = serde_json::to_string(rec)?;
-        buf.push_str(&line);
-        buf.push('\n');
+    match storage_key {
+        Some(key) => write_chat_records_encrypted(state_dir, &safe_fp, &kept, key)?,
+        None => write_chat_records_plaintext(state_dir, &safe_fp, &kept)?,
     }
-
-    let mut nonce = [0u8; 4];
-    let _ = getrandom::fill(&mut nonce);
-    let suffix = hex::encode(nonce);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("chat.jsonl");
-    let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, suffix));
-
-    let write_res = (|| -> Result<(), StorageError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(buf.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res?;
     Ok(pruned_count)
+}
+
+/// Scans `<state_dir>/chats/*.jsonl` (64-hex peer fingerprint stems) and atomically migrates any
+/// file containing legacy plaintext JSON lines to `ENC1.` encrypted lines using `storage_key`.
+/// Returns the number of chat files migrated.
+pub fn migrate_all_chats_to_encrypted(
+    state_dir: &Path,
+    storage_key: &[u8; 32],
+) -> Result<usize, StorageError> {
+    let dir = state_dir.join("chats");
+    if !dir.exists() {
+        return Ok(0);
+    }
+
+    let mut migrated_count = 0usize;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name_os = entry.file_name();
+        let Some(file_name) = file_name_os.to_str() else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let safe_fp = stem.to_ascii_lowercase();
+        let (records, saw_plaintext) =
+            read_chat_file_records(&entry.path(), &safe_fp, Some(storage_key))?;
+        if saw_plaintext {
+            write_chat_records_encrypted(state_dir, &safe_fp, &records, storage_key)?;
+            migrated_count += 1;
+        }
+    }
+    Ok(migrated_count)
+}
+
+/// Reads all `<state_dir>/chats/*.jsonl` (64-hex stems) using `old_key` (or plaintext if `None`)
+/// and atomically re-encrypts each file with `new_key`. Returns the number of chat files re-encrypted.
+pub fn reencrypt_all_chats(
+    state_dir: &Path,
+    old_key: Option<&[u8; 32]>,
+    new_key: &[u8; 32],
+) -> Result<usize, StorageError> {
+    let dir = state_dir.join("chats");
+    if !dir.exists() {
+        return Ok(0);
+    }
+
+    let mut reencrypted_count = 0usize;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name_os = entry.file_name();
+        let Some(file_name) = file_name_os.to_str() else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let safe_fp = stem.to_ascii_lowercase();
+        let (records, _) = read_chat_file_records(&entry.path(), &safe_fp, old_key)?;
+        write_chat_records_encrypted(state_dir, &safe_fp, &records, new_key)?;
+        reencrypted_count += 1;
+    }
+    Ok(reencrypted_count)
 }

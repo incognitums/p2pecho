@@ -21,11 +21,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use zeroize::{Zeroize, Zeroizing};
 
 /// High-level engine events drained by UI / Android Kotlin via `TalkEngine::poll_events_json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,6 +152,7 @@ pub struct TalkEngine {
     rt: Runtime,
     state_dir: PathBuf,
     contacts: ContactStore,
+    storage_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
     identity: Mutex<Option<StoredIdentity>>,
     endpoint: Mutex<Option<TalkEndpoint>>,
     custom_relay_url: Mutex<Option<String>>,
@@ -180,6 +182,7 @@ impl TalkEngine {
             rt,
             state_dir,
             contacts,
+            storage_key: Arc::new(RwLock::new(None)),
             identity: Mutex::new(None),
             endpoint: Mutex::new(None),
             custom_relay_url: Mutex::new(initial_relay),
@@ -193,6 +196,21 @@ impl TalkEngine {
         })
     }
 
+    fn current_storage_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.storage_key.read().ok().and_then(|g| g.clone())
+    }
+
+    fn set_storage_key(&self, key: Option<Zeroizing<[u8; 32]>>) {
+        let mut raw_copy = key.as_ref().map(|k| **k);
+        if let Ok(mut guard) = self.storage_key.write() {
+            *guard = key;
+        }
+        self.contacts.set_storage_key(raw_copy);
+        if let Some(ref mut raw) = raw_copy {
+            raw.zeroize();
+        }
+    }
+
     /// Generates a new PQ-Hybrid identity, encrypts `identity.enc` to `state_dir`, binds the local
     /// `TalkEndpoint`, and returns JSON `{ "displayName", "fingerprint", "endpointId", "echo1" }`.
     pub fn init_identity(
@@ -204,9 +222,28 @@ impl TalkEngine {
         if clean_name.is_empty() {
             return Err("display_name must not be empty".to_string());
         }
+        let prev_key = self.current_storage_key();
+        let existing_contacts = if self.state_dir.join("contacts.json").exists() {
+            self.contacts.list().ok()
+        } else {
+            None
+        };
+
         let id = StoredIdentity::generate(clean_name).map_err(|e| e.to_string())?;
+        let new_key = id.derive_storage_key();
         id.save_to_state_dir(&self.state_dir, passphrase)
             .map_err(|e| e.to_string())?;
+
+        self.set_storage_key(Some(new_key.clone()));
+        if let Some(records) = existing_contacts {
+            self.contacts
+                .replace_all(&records)
+                .map_err(|e| e.to_string())?;
+        }
+        if self.state_dir.join("chats").exists() {
+            chat_store::reencrypt_all_chats(&self.state_dir, prev_key.as_deref(), &*new_key)
+                .map_err(|e| e.to_string())?;
+        }
 
         self.reset_endpoint();
         {
@@ -217,9 +254,17 @@ impl TalkEngine {
     }
 
     /// Unlocks `<state_dir>/identity.enc` with `passphrase` (`None` for `--no-passphrase` mode),
+    /// migrates any legacy plaintext `contacts.json` and `chats/*.jsonl` to encrypted storage,
     /// binds the local `TalkEndpoint`, and returns `{ "displayName", "fingerprint", "endpointId", "echo1" }`.
     pub fn unlock_identity(&self, passphrase: Option<&str>) -> Result<String, String> {
         let id = StoredIdentity::load_from_state_dir(&self.state_dir, passphrase)
+            .map_err(|e| e.to_string())?;
+        let key = id.derive_storage_key();
+        self.set_storage_key(Some(key.clone()));
+        self.contacts
+            .migrate_to_encrypted()
+            .map_err(|e| e.to_string())?;
+        chat_store::migrate_all_chats_to_encrypted(&self.state_dir, &*key)
             .map_err(|e| e.to_string())?;
 
         self.reset_endpoint();
@@ -300,7 +345,9 @@ impl TalkEngine {
         let (restored_identity, summary) =
             import_encrypted_backup(&self.state_dir, &backup_bytes, passphrase)
                 .map_err(|e| e.to_string())?;
+        let restored_key = restored_identity.derive_storage_key();
 
+        self.set_storage_key(Some(restored_key));
         {
             let mut guard = self.identity.lock().map_err(|_| "identity lock poisoned")?;
             *guard = Some(restored_identity);
@@ -367,6 +414,7 @@ impl TalkEngine {
 
         let state_dir = self.state_dir.clone();
         let contacts = self.contacts.clone();
+        let storage_key = Arc::clone(&self.storage_key);
         let events = Arc::clone(&self.events);
         let pending_incoming = Arc::clone(&self.pending_incoming);
         let active_session = Arc::clone(&self.active_session);
@@ -391,6 +439,7 @@ impl TalkEngine {
 
                 let id_c = id.clone();
                 let contacts_c = contacts.clone();
+                let storage_key_c = Arc::clone(&storage_key);
                 let state_dir_c = state_dir.clone();
                 let events_c = Arc::clone(&events);
                 let pending_incoming_c = Arc::clone(&pending_incoming);
@@ -416,7 +465,13 @@ impl TalkEngine {
 
                     let prepared = match incoming_kind {
                         IncomingSessionKind::Direct(direct) => {
-                            handle_incoming_direct_session(state_dir_c, events_c, direct).await;
+                            handle_incoming_direct_session(
+                                state_dir_c,
+                                storage_key_c,
+                                events_c,
+                                direct,
+                            )
+                            .await;
                             return;
                         }
                         IncomingSessionKind::Call(call) => call,
@@ -714,7 +769,9 @@ impl TalkEngine {
             status: status.to_string(),
         };
 
-        chat_store::append_record(&self.state_dir, &record).map_err(|e| e.to_string())?;
+        let storage_key = self.current_storage_key();
+        chat_store::append_record_with_key(&self.state_dir, &record, storage_key.as_deref())
+            .map_err(|e| e.to_string())?;
         serde_json::to_string(&record).map_err(|e| e.to_string())
     }
 
@@ -824,7 +881,9 @@ impl TalkEngine {
             ts,
             status: status.to_string(),
         };
-        chat_store::append_record(&self.state_dir, &record).map_err(|e| e.to_string())?;
+        let storage_key = self.current_storage_key();
+        chat_store::append_record_with_key(&self.state_dir, &record, storage_key.as_deref())
+            .map_err(|e| e.to_string())?;
 
         send_res?;
         serde_json::to_string(&record).map_err(|e| e.to_string())
@@ -836,15 +895,27 @@ impl TalkEngine {
         peer_fingerprint: &str,
         limit: usize,
     ) -> Result<String, String> {
-        let records = chat_store::load_history(&self.state_dir, peer_fingerprint, limit)
-            .map_err(|e| e.to_string())?;
+        let storage_key = self.current_storage_key();
+        let records = chat_store::load_history_with_key(
+            &self.state_dir,
+            peer_fingerprint,
+            limit,
+            storage_key.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         serde_json::to_string(&records).map_err(|e| e.to_string())
     }
 
     /// Clears all stored chat records for `peer_fingerprint` and safely deletes any associated
     /// files inside `<state_dir>/received_files/`. Returns the count of removed records.
     pub fn clear_chat_history(&self, peer_fingerprint: &str) -> Result<usize, String> {
-        chat_store::clear_peer_history(&self.state_dir, peer_fingerprint).map_err(|e| e.to_string())
+        let storage_key = self.current_storage_key();
+        chat_store::clear_peer_history_with_key(
+            &self.state_dir,
+            peer_fingerprint,
+            storage_key.as_deref(),
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// Prunes chat records for `peer_fingerprint` older than `max_age_secs` and safely deletes
@@ -854,11 +925,13 @@ impl TalkEngine {
         peer_fingerprint: &str,
         max_age_secs: u64,
     ) -> Result<usize, String> {
-        chat_store::prune_expired_messages(
+        let storage_key = self.current_storage_key();
+        chat_store::prune_expired_messages_with_key(
             &self.state_dir,
             peer_fingerprint,
             max_age_secs,
             now_unix_secs(),
+            storage_key.as_deref(),
         )
         .map_err(|e| e.to_string())
     }
@@ -869,9 +942,14 @@ impl TalkEngine {
         let id = self.require_identity()?;
         let ep = self.ensure_endpoint(&id)?;
         let contact = self.lookup_contact(contact_name)?;
+        let storage_key = self.current_storage_key();
 
-        let pending = chat_store::list_pending_outbox(&self.state_dir, &contact.peer_fingerprint)
-            .map_err(|e| e.to_string())?;
+        let pending = chat_store::list_pending_outbox_with_key(
+            &self.state_dir,
+            &contact.peer_fingerprint,
+            storage_key.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         if pending.is_empty() {
             return Ok(0);
         }
@@ -918,11 +996,12 @@ impl TalkEngine {
             });
 
             if delivered {
-                chat_store::update_status(
+                chat_store::update_status_with_key(
                     &self.state_dir,
                     &contact.peer_fingerprint,
                     &rec.id,
                     "sent",
+                    storage_key.as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
                 sent_count += 1;
@@ -1408,6 +1487,7 @@ fn allocate_unique_target_path(dir: &Path, safe_name: &str) -> PathBuf {
 
 async fn handle_incoming_direct_session(
     state_dir: PathBuf,
+    storage_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
     events: Arc<Mutex<VecDeque<EngineEvent>>>,
     mut direct: PreparedDirectSession,
 ) {
@@ -1449,7 +1529,10 @@ async fn handle_incoming_direct_session(
                 status: "received".to_string(),
             };
 
-            if let Err(e) = chat_store::append_record(&state_dir, &record) {
+            let active_key = storage_key.read().ok().and_then(|g| g.clone());
+            if let Err(e) =
+                chat_store::append_record_with_key(&state_dir, &record, active_key.as_deref())
+            {
                 let ack = DirectAckPayload {
                     id: payload.id,
                     ok: false,
@@ -1695,7 +1778,10 @@ async fn handle_incoming_direct_session(
                 status: "received".to_string(),
             };
 
-            if let Err(e) = chat_store::append_record(&state_dir, &record) {
+            let active_key = storage_key.read().ok().and_then(|g| g.clone());
+            if let Err(e) =
+                chat_store::append_record_with_key(&state_dir, &record, active_key.as_deref())
+            {
                 let ack = DirectAckPayload {
                     id: start.id,
                     ok: false,
