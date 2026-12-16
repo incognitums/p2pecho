@@ -58,7 +58,11 @@
    sha256sum -c SHA256SUMS.txt
    apksigner verify --print-certs p2pecho-android-0.2.0-arm64-v8a-release.apk
    ```
-   See [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md) for signing verification details.
+   Confirm that `Signer #1 certificate SHA-256 digest` matches the official `p2pecho` release signing key:
+   - **SHA-256 (`apksigner`):** `4e403797f416466de8f893170f9fc0cf030ca8e093b888b8880ab3a93b65a0ae`
+   - **Subject DN:** `CN=p2pecho, O=Incognitums, L=Bangkok, C=TH`
+
+   See [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md) for full verification details.
 3. Grant **Microphone** and **Notifications**, then tap the in-app **Background & Auto-Launch** banner (`Setup`) to allow unrestricted battery and **Auto-launch / Background activity** (especially on Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, and Samsung).
 4. Tap **`🌐 TH` / `🌐 EN`** in the top bar anytime to switch between **Auto**, **English**, and **Thai**.
 5. **Pair & Call:** Device A opens **My QR** → Device B opens **Contacts → `+ Add Friend`** → scan QR or paste `ECHO1.` code, then call (`📞`), chat (`💬`), or send files directly 1:1.

@@ -78,6 +78,9 @@ Users downloading `p2pecho` from GitHub Releases can verify both file integrity 
    ```
 2. **Verify APK signature and certificate SHA-256 digest:**
    ```bash
-   apksigner verify --print-certs app-release.apk
+   apksigner verify --print-certs p2pecho-android-0.2.0-arm64-v8a-release.apk
    ```
-   Confirm that the printed `Signer #1 certificate SHA-256 digest` matches the official fingerprint published for `p2pecho`.
+   Confirm that the printed signer details match the official `p2pecho` release signing certificate (`v0.2.0+`):
+   - **Subject DN:** `CN=p2pecho, O=Incognitums, L=Bangkok, C=TH`
+   - **SHA-256 (`apksigner`):** `4e403797f416466de8f893170f9fc0cf030ca8e093b888b8880ab3a93b65a0ae`
+   - **SHA-256 (`keytool`):** `4E:40:37:97:F4:16:46:6D:E8:F8:93:17:0F:9F:C0:CF:03:0C:A8:E0:93:B8:88:B8:88:0A:B3:A9:3B:65:A0:AE`
