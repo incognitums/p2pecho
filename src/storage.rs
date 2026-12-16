@@ -9,6 +9,7 @@ use aes_gcm::{
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use scrypt::{scrypt, Params as ScryptParams};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -16,7 +17,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const IDENTITY_MAGIC: &[u8; 11] = b"P2PECHO_ID\x01";
 const IDENTITY_HEADER_LEN: usize = 11 + 1 + 1 + 4 + 4 + 16 + 12; // 49 bytes
@@ -26,6 +27,12 @@ const DEFAULT_NO_PASSPHRASE_KEY: &[u8] = b"p2pecho-no-passphrase-default-v1";
 const DEFAULT_SCRYPT_LOG_N: u8 = 14;
 const DEFAULT_SCRYPT_R: u32 = 8;
 const DEFAULT_SCRYPT_P: u32 = 1;
+
+const BACKUP_MAGIC: &[u8; 12] = b"P2PECHO_BAK\x01";
+const BACKUP_HEADER_LEN: usize = 12 + 1 + 4 + 4 + 16 + 12; // 49 bytes
+const MAX_BACKUP_SCRYPT_LOG_N: u8 = 20;
+const MAX_BACKUP_SCRYPT_R: u32 = 32;
+const MAX_BACKUP_SCRYPT_P: u32 = 16;
 
 /// Errors produced by encrypted identity storage and contact persistence.
 #[derive(Debug)]
@@ -544,6 +551,11 @@ impl ContactStore {
         Ok(true)
     }
 
+    /// Atomically replaces all stored contacts in `contacts.json` with `records`.
+    pub fn replace_all(&self, records: &[ContactRecord]) -> Result<(), StorageError> {
+        self.save_all(records)
+    }
+
     fn save_all(&self, records: &[ContactRecord]) -> Result<(), StorageError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -590,4 +602,405 @@ fn atomic_write_secret_file(target: &Path, bytes: &[u8]) -> Result<(), StorageEr
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+/// Summary metadata describing an exported or restored `.p2pecho-backup` archive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    pub display_name: String,
+    pub fingerprint: String,
+    pub contact_count: usize,
+    pub chat_peer_count: usize,
+    pub created_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+struct BackupIdentityV1 {
+    ed25519_seed_hex: String,
+    ml_dsa_seed_hex: String,
+    iroh_secret_key_hex: String,
+    pairing_psk_hex: String,
+    display_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupPayloadV1 {
+    format_version: u32,
+    created_at: u64,
+    identity: BackupIdentityV1,
+    contacts: Vec<ContactRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chats: Option<BTreeMap<String, String>>,
+}
+
+struct ValidatedBackup {
+    identity: StoredIdentity,
+    contacts: Vec<ContactRecord>,
+    chats: Option<BTreeMap<String, String>>,
+    summary: BackupSummary,
+}
+
+fn decode_zeroizing_hex_32(
+    s: &str,
+    field: &'static str,
+) -> Result<Zeroizing<[u8; 32]>, StorageError> {
+    let mut bytes =
+        Zeroizing::new(hex::decode(s.trim()).map_err(|_| StorageError::InvalidHex(field))?);
+    if bytes.len() != 32 {
+        bytes.zeroize();
+        return Err(StorageError::InvalidHex(field));
+    }
+    let mut arr = Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&bytes);
+    Ok(arr)
+}
+
+fn collect_chat_history_map(state_dir: &Path) -> Result<BTreeMap<String, String>, StorageError> {
+    let chats_dir = state_dir.join("chats");
+    if !chats_dir.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let mut map = BTreeMap::new();
+    for entry in fs::read_dir(&chats_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name_os = entry.file_name();
+        let Some(file_name) = file_name_os.to_str() else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let content = fs::read_to_string(entry.path())?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let _: crate::chat_store::ChatRecord = serde_json::from_str(trimmed)?;
+        }
+        map.insert(stem.to_ascii_lowercase(), content);
+    }
+    Ok(map)
+}
+
+/// Encrypts the current identity, contact list, and optional per-peer JSONL chat history into
+/// the 49-byte-header + AES-256-GCM `.p2pecho-backup` binary format.
+pub fn export_encrypted_backup(
+    state_dir: &Path,
+    identity: &StoredIdentity,
+    passphrase: &str,
+    include_chats: bool,
+) -> Result<(Vec<u8>, BackupSummary), StorageError> {
+    if passphrase.is_empty() {
+        return Err(StorageError::PassphraseRequired);
+    }
+    if passphrase.chars().count() < 8 {
+        return Err(StorageError::KdfError(
+            "backup passphrase must be at least 8 characters".to_string(),
+        ));
+    }
+
+    let contacts = ContactStore::from_state_dir(state_dir).list()?;
+    let chats = if include_chats {
+        Some(collect_chat_history_map(state_dir)?)
+    } else {
+        None
+    };
+    let chat_peer_count = chats.as_ref().map(|m| m.len()).unwrap_or(0);
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let summary = BackupSummary {
+        display_name: identity.display_name.clone(),
+        fingerprint: hex::encode(identity.fingerprint()),
+        contact_count: contacts.len(),
+        chat_peer_count,
+        created_at,
+    };
+
+    let payload = BackupPayloadV1 {
+        format_version: 1,
+        created_at,
+        identity: BackupIdentityV1 {
+            ed25519_seed_hex: hex::encode(&*identity.ed25519_seed),
+            ml_dsa_seed_hex: hex::encode(&*identity.ml_dsa_seed),
+            iroh_secret_key_hex: hex::encode(&*identity.iroh_secret_key),
+            pairing_psk_hex: hex::encode(&*identity.pairing_psk),
+            display_name: identity.display_name.clone(),
+        },
+        contacts,
+        chats,
+    };
+
+    let plaintext = Zeroizing::new(serde_json::to_vec(&payload)?);
+
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut salt).map_err(|_| StorageError::RngFailure)?;
+    getrandom::fill(&mut nonce_bytes).map_err(|_| StorageError::RngFailure)?;
+
+    let params = ScryptParams::new(
+        DEFAULT_SCRYPT_LOG_N,
+        DEFAULT_SCRYPT_R,
+        DEFAULT_SCRYPT_P,
+        32,
+    )
+    .map_err(|e| StorageError::KdfError(e.to_string()))?;
+    let mut derived_key = Zeroizing::new([0u8; 32]);
+    scrypt(passphrase.as_bytes(), &salt, &params, &mut *derived_key)
+        .map_err(|e| StorageError::KdfError(e.to_string()))?;
+
+    let mut header = Vec::with_capacity(BACKUP_HEADER_LEN);
+    header.extend_from_slice(BACKUP_MAGIC);
+    header.push(DEFAULT_SCRYPT_LOG_N);
+    header.extend_from_slice(&DEFAULT_SCRYPT_R.to_be_bytes());
+    header.extend_from_slice(&DEFAULT_SCRYPT_P.to_be_bytes());
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce_bytes);
+
+    let key = Key::<Aes256Gcm>::try_from(derived_key.as_slice())
+        .map_err(|_| StorageError::KdfError("invalid key size".to_string()))?;
+    let cipher = Aes256Gcm::new(&key);
+    let nonce = Nonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| StorageError::KdfError("invalid nonce size".to_string()))?;
+
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &plaintext,
+                aad: &header,
+            },
+        )
+        .map_err(|_| StorageError::KdfError("AES-256-GCM encrypt failed".to_string()))?;
+
+    let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&ciphertext);
+
+    Ok((out, summary))
+}
+
+/// Encrypts and atomically writes a `.p2pecho-backup` file to `out_path`.
+pub fn export_encrypted_backup_to_file(
+    state_dir: &Path,
+    identity: &StoredIdentity,
+    out_path: &Path,
+    passphrase: &str,
+    include_chats: bool,
+) -> Result<BackupSummary, StorageError> {
+    let (bytes, summary) = export_encrypted_backup(state_dir, identity, passphrase, include_chats)?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_state_dir(parent)?;
+        }
+    }
+    atomic_write_secret_file(out_path, &bytes)?;
+    Ok(summary)
+}
+
+fn validate_and_decode_backup(
+    backup_bytes: &[u8],
+    passphrase: &str,
+) -> Result<ValidatedBackup, StorageError> {
+    if passphrase.is_empty() {
+        return Err(StorageError::PassphraseRequired);
+    }
+    if backup_bytes.len() < BACKUP_HEADER_LEN + 16 {
+        return Err(StorageError::CorruptedIdentity("backup file too short"));
+    }
+    if &backup_bytes[..12] != BACKUP_MAGIC {
+        return Err(StorageError::CorruptedIdentity(
+            "invalid backup magic header",
+        ));
+    }
+
+    let log_n = backup_bytes[12];
+    let r = u32::from_be_bytes([
+        backup_bytes[13],
+        backup_bytes[14],
+        backup_bytes[15],
+        backup_bytes[16],
+    ]);
+    let p = u32::from_be_bytes([
+        backup_bytes[17],
+        backup_bytes[18],
+        backup_bytes[19],
+        backup_bytes[20],
+    ]);
+
+    if log_n == 0
+        || log_n > MAX_BACKUP_SCRYPT_LOG_N
+        || r == 0
+        || r > MAX_BACKUP_SCRYPT_R
+        || p == 0
+        || p > MAX_BACKUP_SCRYPT_P
+    {
+        return Err(StorageError::KdfError(
+            "backup scrypt parameters exceed safe bounds".to_string(),
+        ));
+    }
+
+    let salt = &backup_bytes[21..37];
+    let nonce_bytes = &backup_bytes[37..49];
+    let header = &backup_bytes[..BACKUP_HEADER_LEN];
+    let ciphertext = &backup_bytes[BACKUP_HEADER_LEN..];
+
+    let params =
+        ScryptParams::new(log_n, r, p, 32).map_err(|e| StorageError::KdfError(e.to_string()))?;
+    let mut derived_key = Zeroizing::new([0u8; 32]);
+    scrypt(passphrase.as_bytes(), salt, &params, &mut *derived_key)
+        .map_err(|e| StorageError::KdfError(e.to_string()))?;
+
+    let key = Key::<Aes256Gcm>::try_from(derived_key.as_slice())
+        .map_err(|_| StorageError::KdfError("invalid key size".to_string()))?;
+    let cipher = Aes256Gcm::new(&key);
+    let nonce = Nonce::try_from(nonce_bytes)
+        .map_err(|_| StorageError::KdfError("invalid nonce size".to_string()))?;
+
+    let pt_vec = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .map_err(|_| StorageError::InvalidPassphrase)?;
+    let pt = Zeroizing::new(pt_vec);
+
+    let payload: BackupPayloadV1 = serde_json::from_slice(&pt)?;
+    if payload.format_version != 1 {
+        return Err(StorageError::CorruptedIdentity(
+            "unsupported backup format version",
+        ));
+    }
+
+    let clean_name = payload.identity.display_name.trim();
+    if clean_name.is_empty() {
+        return Err(StorageError::CorruptedIdentity(
+            "empty display_name in backup",
+        ));
+    }
+    if u16::try_from(clean_name.len()).is_err() {
+        return Err(StorageError::CorruptedIdentity(
+            "display_name too long in backup",
+        ));
+    }
+
+    let ed25519_seed =
+        decode_zeroizing_hex_32(&payload.identity.ed25519_seed_hex, "ed25519_seed")?;
+    let ml_dsa_seed = decode_zeroizing_hex_32(&payload.identity.ml_dsa_seed_hex, "ml_dsa_seed")?;
+    let iroh_secret_key =
+        decode_zeroizing_hex_32(&payload.identity.iroh_secret_key_hex, "iroh_secret_key")?;
+    let pairing_psk = decode_zeroizing_hex_32(&payload.identity.pairing_psk_hex, "pairing_psk")?;
+
+    let restored_identity = StoredIdentity {
+        ed25519_seed,
+        ml_dsa_seed,
+        iroh_secret_key,
+        pairing_psk,
+        display_name: clean_name.to_string(),
+    };
+
+    for contact in &payload.contacts {
+        if contact.name.trim().is_empty() {
+            return Err(StorageError::CorruptedIdentity(
+                "empty contact name in backup",
+            ));
+        }
+        contact.psk_bytes()?;
+        contact.peer_fingerprint_bytes()?;
+        contact.endpoint_id_bytes()?;
+        contact.endpoint_addr()?;
+    }
+
+    let normalized_chats = if let Some(ref raw_chats) = payload.chats {
+        let mut map = BTreeMap::new();
+        for (peer_fp, jsonl_content) in raw_chats {
+            if peer_fp.len() != 64 || !peer_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StorageError::InvalidHex("peer_fingerprint"));
+            }
+            for line in jsonl_content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let _: crate::chat_store::ChatRecord = serde_json::from_str(trimmed)?;
+            }
+            let lower_fp = peer_fp.to_ascii_lowercase();
+            if map.contains_key(&lower_fp) {
+                return Err(StorageError::CorruptedIdentity(
+                    "duplicate chat peer fingerprint in backup",
+                ));
+            }
+            map.insert(lower_fp, jsonl_content.clone());
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let summary = BackupSummary {
+        display_name: restored_identity.display_name.clone(),
+        fingerprint: hex::encode(restored_identity.fingerprint()),
+        contact_count: payload.contacts.len(),
+        chat_peer_count: normalized_chats.as_ref().map(|m| m.len()).unwrap_or(0),
+        created_at: payload.created_at,
+    };
+
+    Ok(ValidatedBackup {
+        identity: restored_identity,
+        contacts: payload.contacts,
+        chats: normalized_chats,
+        summary,
+    })
+}
+
+/// Decrypts, validates in memory, and atomically restores `identity.enc`, `contacts.json`, and
+/// optional `<state_dir>/chats/<peer_fp>.jsonl` files into `state_dir`.
+///
+/// If decryption or validation fails at any step, existing files in `state_dir` are untouched.
+pub fn import_encrypted_backup(
+    state_dir: &Path,
+    backup_bytes: &[u8],
+    passphrase: &str,
+) -> Result<(StoredIdentity, BackupSummary), StorageError> {
+    let validated = validate_and_decode_backup(backup_bytes, passphrase)?;
+
+    validated.identity.save_to_state_dir(state_dir, None)?;
+    ContactStore::from_state_dir(state_dir).replace_all(&validated.contacts)?;
+
+    if let Some(ref chats_map) = validated.chats {
+        ensure_state_dir(state_dir)?;
+        let chats_dir = state_dir.join("chats");
+        ensure_state_dir(&chats_dir)?;
+        for entry in fs::read_dir(&chats_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.ends_with(".jsonl") {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+        }
+        for (peer_fp_lower, content) in chats_map {
+            let target = chats_dir.join(format!("{}.jsonl", peer_fp_lower));
+            atomic_write_secret_file(&target, content.as_bytes())?;
+        }
+    }
+
+    Ok((validated.identity, validated.summary))
 }

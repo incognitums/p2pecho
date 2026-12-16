@@ -13,7 +13,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thin JNI wrapper bound 1:1 to the 25 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
+ * Thin JNI wrapper bound 1:1 to the 29 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
  * symbols exported by `libp2pecho.so` (`src/android_jni.rs`).
  */
 object NativeTalkBridge {
@@ -109,6 +109,21 @@ object NativeTalkBridge {
 
     @JvmStatic
     external fun nativePollEventsJson(handle: Long): String
+
+    @JvmStatic
+    external fun nativeExportBackup(
+        handle: Long,
+        outPath: String,
+        passphrase: String,
+        includeChats: Boolean,
+    ): String
+
+    @JvmStatic
+    external fun nativeImportBackup(
+        handle: Long,
+        inPath: String,
+        passphrase: String,
+    ): String
 
     sealed class JniResult<out T> {
         data class Ok<T>(val data: T) : JniResult<T>()
@@ -681,6 +696,29 @@ object TalkEngineManager {
             }
         } catch (_: Exception) {
         }
+    }
+
+    fun exportBackupToFile(
+        outPath: String,
+        passphrase: String,
+        includeChats: Boolean,
+    ): NativeTalkBridge.JniResult<JSONObject> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return NativeTalkBridge.parseObjectEnvelope(
+            NativeTalkBridge.nativeExportBackup(handle, outPath, passphrase, includeChats)
+        )
+    }
+
+    fun importBackupFromFile(
+        inPath: String,
+        passphrase: String,
+    ): NativeTalkBridge.JniResult<JSONObject> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return NativeTalkBridge.parseObjectEnvelope(
+            NativeTalkBridge.nativeImportBackup(handle, inPath, passphrase)
+        )
     }
 }
 

@@ -56,6 +56,7 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -256,6 +257,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bootStatusText: TextView
     private lateinit var langSwitchBadge: TextView
     private lateinit var languageSettingBtn: Button
+    private lateinit var exportBackupBtn: Button
+    private lateinit var importBackupBtn: Button
     private lateinit var backgroundSetupBanner: LinearLayout
     private lateinit var backgroundSetupBannerTitle: TextView
     private lateinit var backgroundSetupBannerDesc: TextView
@@ -263,6 +266,8 @@ class MainActivity : AppCompatActivity() {
     private var currentIdentity: IdentitySummary? = null
     private var detectedMissedBootThisLaunch: Boolean = false
     private var bannerDismissedForSession: Boolean = false
+    private var pendingExportBackupPassphrase: CharArray? = null
+    private var pendingExportBackupIncludeChats: Boolean = true
 
     // Full-Screen Call Overlay
     private lateinit var callOverlay: FrameLayout
@@ -470,6 +475,166 @@ class MainActivity : AppCompatActivity() {
                 ?.trim()
             if (!annotatedPath.isNullOrEmpty()) {
                 sendAnnotatedImageReply(annotatedPath)
+            }
+        }
+    }
+
+    private val exportBackupDocLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri: Uri? ->
+        val passChars = pendingExportBackupPassphrase
+        val includeChats = pendingExportBackupIncludeChats
+        pendingExportBackupPassphrase = null
+        pendingExportBackupIncludeChats = true
+        if (uri == null || passChars == null) {
+            passChars?.fill('\u0000')
+            return@registerForActivityResult
+        }
+        toast(AppLang.tr("กำลังเข้ารหัสและสร้างไฟล์สำรอง...", "Encrypting and creating backup..."))
+        worker.execute {
+            val tempFile = File(cacheDir, "export_bak_${System.currentTimeMillis()}.p2pecho-backup")
+            try {
+                val res = try {
+                    TalkEngineManager.exportBackupToFile(
+                        tempFile.absolutePath,
+                        String(passChars),
+                        includeChats,
+                    )
+                } finally {
+                    passChars.fill('\u0000')
+                }
+                when (res) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        val outStream = contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Cannot open destination URI")
+                        outStream.use { out ->
+                            tempFile.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        }
+                        val summary = res.data
+                        runOnUiThread {
+                            if (!isDestroyed) {
+                                showBackupSummaryDialog(isRestore = false, summary = summary)
+                            }
+                        }
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        runOnUiThread {
+                            if (!isDestroyed) {
+                                toast(
+                                    AppLang.tr(
+                                        "สำรองข้อมูลไม่สำเร็จ: ${res.error}",
+                                        "Backup export failed: ${res.error}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        toast(
+                            AppLang.tr(
+                                "บันทึกไฟล์สำรองไม่สำเร็จ: ${e.message}",
+                                "Failed to write backup file: ${e.message}",
+                            )
+                        )
+                    }
+                }
+            } finally {
+                tempFile.delete()
+            }
+        }
+    }
+
+    private val importBackupDocLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        if (TalkEngineManager.inCall) {
+            toast(
+                AppLang.tr(
+                    "กรุณาวางสายสนทนาก่อนกู้คืนข้อมูลสำรอง",
+                    "Please end the active call before restoring a backup",
+                )
+            )
+            return@registerForActivityResult
+        }
+        worker.execute {
+            val maxBytes = 50L * 1024L * 1024L
+            var reportedSize = -1L
+            try {
+                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) {
+                        reportedSize = cursor.getLong(idx)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            if (reportedSize > maxBytes) {
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        toast(
+                            AppLang.tr(
+                                "ไฟล์สำรองมีขนาดเกิน 50 MB",
+                                "Backup file exceeds the 50 MB limit",
+                            )
+                        )
+                    }
+                }
+                return@execute
+            }
+
+            val tempFile = File(cacheDir, "import_bak_${System.currentTimeMillis()}.p2pecho-backup")
+            try {
+                val inputStream = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open selected backup file")
+                var totalCopied = 0L
+                inputStream.use { input ->
+                    FileOutputStream(tempFile).use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            totalCopied += n
+                            if (totalCopied > maxBytes) {
+                                throw IllegalStateException("Backup file exceeds 50 MiB limit")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (totalCopied <= 0L) {
+                    tempFile.delete()
+                    runOnUiThread {
+                        if (!isDestroyed) {
+                            toast(AppLang.tr("ไฟล์สำรองว่างเปล่า", "Selected backup file is empty"))
+                        }
+                    }
+                    return@execute
+                }
+                runOnUiThread {
+                    if (isDestroyed) {
+                        tempFile.delete()
+                    } else {
+                        showRestoreBackupPassphraseDialog(tempFile)
+                    }
+                }
+            } catch (e: Exception) {
+                tempFile.delete()
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        toast(
+                            AppLang.tr(
+                                "อ่านไฟล์สำรองไม่สำเร็จ: ${e.message}",
+                                "Failed to read backup file: ${e.message}",
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -2237,6 +2402,42 @@ class MainActivity : AppCompatActivity() {
         }
         advancedContentContainer.addView(languageSettingBtn)
 
+        exportBackupBtn = makeActionButton(
+            AppLang.tr(
+                "💾 สำรองข้อมูลเข้ารหัส (.p2pecho-backup)",
+                "💾 Export Encrypted Backup (.p2pecho-backup)",
+            ),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+            setOnClickListener { showExportBackupDialog() }
+        }
+        advancedContentContainer.addView(exportBackupBtn)
+
+        importBackupBtn = makeActionButton(
+            AppLang.tr(
+                "📥 กู้คืนข้อมูลจากไฟล์สำรอง",
+                "📥 Restore from Encrypted Backup",
+            ),
+            COL_SURFACE_ALT,
+            COL_AMBER,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { showRestoreBackupConfirmDialog() }
+        }
+        advancedContentContainer.addView(importBackupBtn)
+
         // L4: Storage usage & cleanup for received_files
         advancedContentContainer.addView(
             makeFieldLabel(AppLang.tr("พื้นที่จัดเก็บไฟล์ที่รับมา (received_files)", "Received Files Storage (received_files)")).apply {
@@ -3540,6 +3741,351 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun clearPendingExportBackupState() {
+        pendingExportBackupPassphrase?.fill('\u0000')
+        pendingExportBackupPassphrase = null
+        pendingExportBackupIncludeChats = true
+    }
+
+    private fun showExportBackupDialog() {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) {
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
+            return
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+
+        val descText = TextView(this).apply {
+            text = AppLang.tr(
+                "ตั้งรหัสผ่านอย่างน้อย 8 ตัวอักษรเพื่อเข้ารหัสกุญแจตัวตน รายชื่อเพื่อน และประวัติแชทด้วย scrypt + AES-256-GCM",
+                "Set a passphrase of at least 8 characters to encrypt your identity keys, contacts, and chat history with scrypt + AES-256-GCM.",
+            )
+            textSize = 12.5f
+            setTextColor(COL_SUBTEXT)
+            setPadding(0, 0, 0, dp(10))
+        }
+        container.addView(descText)
+
+        val passInput = EditText(this).apply {
+            hint = AppLang.tr("รหัสผ่านไฟล์สำรอง (อย่างน้อย 8 ตัวอักษร)", "Backup passphrase (min 8 characters)")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(COL_TEXT)
+            setHintTextColor(COL_SUBTEXT)
+        }
+        container.addView(passInput)
+
+        val confirmInput = EditText(this).apply {
+            hint = AppLang.tr("ยืนยันรหัสผ่านอีกครั้ง", "Confirm passphrase")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(COL_TEXT)
+            setHintTextColor(COL_SUBTEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+        container.addView(confirmInput)
+
+        val includeChatsCheck = CheckBox(this).apply {
+            text = AppLang.tr(
+                "รวมประวัติแชทข้อความ (ไม่รวมไฟล์สื่อใน received_files)",
+                "Include text chat history (excludes received media files)",
+            )
+            isChecked = true
+            setTextColor(COL_TEXT)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+        }
+        container.addView(includeChatsCheck)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("💾 สำรองข้อมูลเข้ารหัส", "💾 Export Encrypted Backup"))
+            .setView(container)
+            .setPositiveButton(AppLang.tr("เลือกที่บันทึก...", "Choose Location..."), null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel")) { _, _ ->
+                passInput.setText("")
+                confirmInput.setText("")
+                clearPendingExportBackupState()
+            }
+            .create()
+
+        dialog.setOnShowListener {
+            val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            positiveBtn.setOnClickListener {
+                val p1 = passInput.text?.toString().orEmpty()
+                val p2 = confirmInput.text?.toString().orEmpty()
+                if (p1.length < 8) {
+                    toast(
+                        AppLang.tr(
+                            "รหัสผ่านต้องมีอย่างน้อย 8 ตัวอักษร",
+                            "Passphrase must be at least 8 characters",
+                        )
+                    )
+                    return@setOnClickListener
+                }
+                if (p1 != p2) {
+                    toast(
+                        AppLang.tr(
+                            "รหัสผ่านทั้งสองช่องไม่ตรงกัน",
+                            "Passphrases do not match",
+                        )
+                    )
+                    return@setOnClickListener
+                }
+                clearPendingExportBackupState()
+                pendingExportBackupPassphrase = p1.toCharArray()
+                pendingExportBackupIncludeChats = includeChatsCheck.isChecked
+                passInput.setText("")
+                confirmInput.setText("")
+                dialog.dismiss()
+
+                val dateStamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                exportBackupDocLauncher.launch("p2pecho-backup-$dateStamp.p2pecho-backup")
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showRestoreBackupConfirmDialog() {
+        if (TalkEngineManager.inCall) {
+            toast(
+                AppLang.tr(
+                    "กรุณาวางสายสนทนาก่อนกู้คืนข้อมูลสำรอง",
+                    "Please end the active call before restoring a backup",
+                )
+            )
+            return
+        }
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) {
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("📥 กู้คืนข้อมูลจากไฟล์สำรอง?", "📥 Restore from Encrypted Backup?"))
+            .setMessage(
+                AppLang.tr(
+                    "คำเตือน: การกู้คืนจะเขียนทับ Identity (กุญแจตัวตน), รายชื่อเพื่อน และประวัติแชทในเครื่องนี้ด้วยข้อมูลจากไฟล์สำรอง .p2pecho-backup\n\nหากรหัสผ่านไม่ถูกต้องหรือไฟล์เสียหาย ข้อมูลเดิมในเครื่องจะไม่ถูกเปลี่ยนแปลง",
+                    "Warning: Restoring will overwrite your Identity keys, contacts, and chat history on this device with data from the .p2pecho-backup file.\n\nIf the passphrase is wrong or the file is corrupted, your existing local data remains untouched.",
+                )
+            )
+            .setPositiveButton(AppLang.tr("เลือกไฟล์สำรอง...", "Select Backup File...")) { _, _ ->
+                importBackupDocLauncher.launch(arrayOf("*/*"))
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun showRestoreBackupPassphraseDialog(tempBackupFile: File) {
+        if (TalkEngineManager.inCall) {
+            tempBackupFile.delete()
+            toast(
+                AppLang.tr(
+                    "กรุณาวางสายสนทนาก่อนกู้คืนข้อมูลสำรอง",
+                    "Please end the active call before restoring a backup",
+                )
+            )
+            return
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+
+        val promptText = TextView(this).apply {
+            text = AppLang.tr(
+                "กรอกรหัสผ่านที่ใช้เข้ารหัสไฟล์สำรอง .p2pecho-backup นี้",
+                "Enter the passphrase used to encrypt this .p2pecho-backup file.",
+            )
+            textSize = 13f
+            setTextColor(COL_SUBTEXT)
+            setPadding(0, 0, 0, dp(10))
+        }
+        container.addView(promptText)
+
+        val passInput = EditText(this).apply {
+            hint = AppLang.tr("รหัสผ่านไฟล์สำรอง", "Backup passphrase")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(COL_TEXT)
+            setHintTextColor(COL_SUBTEXT)
+        }
+        container.addView(passInput)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🔐 ยืนยันรหัสผ่านไฟล์สำรอง", "🔐 Enter Backup Passphrase"))
+            .setView(container)
+            .setCancelable(false)
+            .setPositiveButton(AppLang.tr("กู้คืนข้อมูล", "Restore"), null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel")) { _, _ ->
+                passInput.setText("")
+                tempBackupFile.delete()
+            }
+            .create()
+
+        dialog.setOnShowListener {
+            val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            positiveBtn.setOnClickListener {
+                val rawPass = passInput.text?.toString().orEmpty()
+                if (rawPass.isEmpty()) {
+                    toast(AppLang.tr("กรุณากรอกรหัสผ่าน", "Please enter a passphrase"))
+                    return@setOnClickListener
+                }
+                val passChars = rawPass.toCharArray()
+                passInput.setText("")
+                dialog.dismiss()
+                executeRestoreBackupAsync(tempBackupFile, passChars)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun executeRestoreBackupAsync(tempBackupFile: File, passChars: CharArray) {
+        toast(AppLang.tr("กำลังถอดรหัสและกู้คืนข้อมูล...", "Decrypting and restoring backup..."))
+        worker.execute {
+            try {
+                val res = try {
+                    TalkEngineManager.importBackupFromFile(
+                        tempBackupFile.absolutePath,
+                        String(passChars),
+                    )
+                } finally {
+                    passChars.fill('\u0000')
+                }
+
+                when (res) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        val summary = res.data
+                        val handle = TalkEngineManager.engineHandle
+                        val standbyDesired = CallForegroundService.isStandbyDesired(applicationContext)
+                        var listenErr: String? = null
+                        if (handle != 0L && standbyDesired) {
+                            val listenRes = NativeTalkBridge.parseObjectEnvelope(
+                                NativeTalkBridge.nativeStartListen(handle)
+                            )
+                            when (listenRes) {
+                                is NativeTalkBridge.JniResult.Ok -> {
+                                    TalkEngineManager.isListening = true
+                                }
+                                is NativeTalkBridge.JniResult.Err -> {
+                                    TalkEngineManager.isListening = false
+                                    listenErr = listenRes.error
+                                }
+                            }
+                        } else {
+                            TalkEngineManager.isListening = false
+                        }
+
+                        runOnUiThread {
+                            if (isDestroyed) return@runOnUiThread
+                            // Clear stale chat & contact UI state
+                            stopAndReleaseAudioPlayer()
+                            cancelVoiceNoteRecording(silent = true)
+                            activeDirectChatContact = null
+                            directChatRecords.clear()
+                            audioRowBindings.clear()
+                            expandedContactFp = null
+                            if (::directChatOverlay.isInitialized) {
+                                directChatOverlay.visibility = View.GONE
+                            }
+
+                            refreshIdentityAndContactsAsync()
+                            if (standbyDesired && listenErr == null) {
+                                CallForegroundService.startStandby(applicationContext)
+                            } else if (!standbyDesired) {
+                                CallForegroundService.stopStandby(applicationContext)
+                            }
+                            updateListenBadgeUi()
+
+                            if (listenErr != null) {
+                                toast(
+                                    AppLang.tr(
+                                        "กู้คืนสำเร็จ แต่เริ่มรับสายไม่สำเร็จ: $listenErr",
+                                        "Restored, but standby failed: $listenErr",
+                                    )
+                                )
+                            }
+                            showBackupSummaryDialog(isRestore = true, summary = summary)
+                        }
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        runOnUiThread {
+                            if (!isDestroyed) {
+                                toast(
+                                    AppLang.tr(
+                                        "กู้คืนข้อมูลไม่สำเร็จ: ${res.error}",
+                                        "Backup restore failed: ${res.error}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                tempBackupFile.delete()
+            }
+        }
+    }
+
+    private fun refreshIdentityAndContactsAsync() {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        worker.execute {
+            val whoamiRes = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeWhoamiJson(handle)
+            )
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (whoamiRes is NativeTalkBridge.JniResult.Ok) {
+                    val id = IdentitySummary.fromJson(whoamiRes.data)
+                    currentIdentity = id
+                    bindIdentityUi(id)
+                }
+                refreshContactsAsync()
+                refreshNetworkHealthAsync(forceNotifyChange = false)
+            }
+        }
+    }
+
+    private fun showBackupSummaryDialog(isRestore: Boolean, summary: JSONObject) {
+        val displayName = summary.optString("displayName", "-")
+        val fp = summary.optString("fingerprint", "")
+        val shortFp = if (fp.length > 16) "${fp.take(8)}…${fp.takeLast(8)}" else fp
+        val contactCount = summary.optInt("contactCount", 0)
+        val chatPeerCount = summary.optInt("chatPeerCount", 0)
+
+        val title = if (isRestore) {
+            AppLang.tr("✅ กู้คืนข้อมูลสำเร็จ", "✅ Backup Restored")
+        } else {
+            AppLang.tr("✅ สำรองข้อมูลเข้ารหัสสำเร็จ", "✅ Encrypted Backup Saved")
+        }
+        val msg = if (isRestore) {
+            AppLang.tr(
+                "กู้คืนข้อมูลเรียบร้อยแล้ว:\n• ชื่อตัวตน: $displayName\n• Fingerprint: $shortFp\n• รายชื่อเพื่อน: $contactCount รายการ\n• ประวัติแชท: $chatPeerCount คู่สนทนา",
+                "Backup restored successfully:\n• Identity: $displayName\n• Fingerprint: $shortFp\n• Contacts: $contactCount\n• Chat histories: $chatPeerCount peer(s)",
+            )
+        } else {
+            AppLang.tr(
+                "บันทึกไฟล์สำรองเข้ารหัสเรียบร้อยแล้ว:\n• ชื่อตัวตน: $displayName\n• Fingerprint: $shortFp\n• รายชื่อเพื่อน: $contactCount รายการ\n• ประวัติแชท: $chatPeerCount คู่สนทนา",
+                "Encrypted backup saved successfully:\n• Identity: $displayName\n• Fingerprint: $shortFp\n• Contacts: $contactCount\n• Chat histories: $chatPeerCount peer(s)",
+            )
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton(AppLang.tr("ตกลง", "OK"), null)
             .show()
     }
 

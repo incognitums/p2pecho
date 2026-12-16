@@ -5,7 +5,10 @@ use crate::call::{
 };
 use crate::chat_store::{self, sanitize_filename, ChatRecord};
 use crate::pairing::PairingBundle;
-use crate::storage::{ensure_state_dir, ContactRecord, ContactStore, StoredIdentity};
+use crate::storage::{
+    ensure_state_dir, export_encrypted_backup_to_file, import_encrypted_backup, ContactRecord,
+    ContactStore, StoredIdentity,
+};
 use crate::transport::TalkEndpoint;
 use crate::wire::{
     DirectAckPayload, DirectTextPayload, FileEndPayload, FileStartPayload, FrameType,
@@ -223,6 +226,79 @@ impl TalkEngine {
     pub fn whoami_json(&self) -> Result<String, String> {
         let id = self.require_identity()?;
         self.build_identity_summary_json(&id)
+    }
+
+    /// Exports the current identity, contacts, and optional text/file chat metadata to an
+    /// encrypted `.p2pecho-backup` archive at `out_path` and returns `BackupSummary` JSON.
+    pub fn export_backup_to_file(
+        &self,
+        out_path: &Path,
+        passphrase: &str,
+        include_chats: bool,
+    ) -> Result<String, String> {
+        let id = self.require_identity()?;
+        let summary = export_encrypted_backup_to_file(
+            &self.state_dir,
+            &id,
+            out_path,
+            passphrase,
+            include_chats,
+        )
+        .map_err(|e| e.to_string())?;
+        serde_json::to_string(&summary).map_err(|e| e.to_string())
+    }
+
+    /// Atomically decrypts, validates, and restores a `.p2pecho-backup` archive from `in_path`,
+    /// updates the active in-memory identity, resets the endpoint, and returns `BackupSummary` JSON.
+    pub fn import_backup_from_file(
+        &self,
+        in_path: &Path,
+        passphrase: &str,
+    ) -> Result<String, String> {
+        const MAX_BACKUP_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+        let has_active_call = self
+            .active_session
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+            || self
+                .pending_incoming
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+            || self
+                .dial_cancel
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+        if has_active_call {
+            return Err("cannot restore backup during an active call".to_string());
+        }
+
+        let meta =
+            fs::metadata(in_path).map_err(|e| format!("cannot access backup file: {}", e))?;
+        if !meta.is_file() {
+            return Err("backup path is not a regular file".to_string());
+        }
+        if meta.len() > MAX_BACKUP_FILE_BYTES {
+            return Err("backup file exceeds 50 MiB limit".to_string());
+        }
+
+        let backup_bytes =
+            fs::read(in_path).map_err(|e| format!("failed to read backup file: {}", e))?;
+
+        let (restored_identity, summary) =
+            import_encrypted_backup(&self.state_dir, &backup_bytes, passphrase)
+                .map_err(|e| e.to_string())?;
+
+        {
+            let mut guard = self.identity.lock().map_err(|_| "identity lock poisoned")?;
+            *guard = Some(restored_identity);
+        }
+        self.reset_endpoint();
+
+        serde_json::to_string(&summary).map_err(|e| e.to_string())
     }
 
     /// Decodes a `ECHO1.<payload>` pairing bundle, stores/updates the contact in `contacts.json`,

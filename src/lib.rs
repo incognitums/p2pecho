@@ -46,7 +46,9 @@ pub use pq_crypto::{
     SessionCipher, VOICE_DATAGRAM_HEADER_LEN, VOICE_DATAGRAM_MAGIC,
 };
 pub use storage::{
-    default_state_dir, ensure_state_dir, ContactRecord, ContactStore, StorageError, StoredIdentity,
+    default_state_dir, ensure_state_dir, export_encrypted_backup, export_encrypted_backup_to_file,
+    import_encrypted_backup, BackupSummary, ContactRecord, ContactStore, StorageError,
+    StoredIdentity,
 };
 pub use transport::{
     QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TransportError,

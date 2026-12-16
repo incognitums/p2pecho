@@ -544,3 +544,42 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeGetNe
         Ok(json_ok_raw(&raw))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeExportBackup(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    out_path: JString<'_>,
+    passphrase: JString<'_>,
+    include_chats: jboolean,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let path_str = read_jstring_req(env, &out_path, "outPath")?;
+        let pw = zeroize::Zeroizing::new(read_jstring_req(env, &passphrase, "passphrase")?);
+        let raw = engine.export_backup_to_file(
+            std::path::Path::new(&path_str),
+            &pw,
+            include_chats == JNI_TRUE,
+        )?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeImportBackup(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    in_path: JString<'_>,
+    passphrase: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let path_str = read_jstring_req(env, &in_path, "inPath")?;
+        let pw = zeroize::Zeroizing::new(read_jstring_req(env, &passphrase, "passphrase")?);
+        let raw = engine.import_backup_from_file(std::path::Path::new(&path_str), &pw)?;
+        Ok(json_ok_raw(&raw))
+    })
+}
