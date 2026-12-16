@@ -218,6 +218,7 @@ class ScanQrActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLang.init(applicationContext)
+        PrivacyPrefs.applyScreenSecurity(this)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(COL_BG)
@@ -469,6 +470,11 @@ class ScanQrActivity : AppCompatActivity() {
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
+
+    override fun onResume() {
+        super.onResume()
+        PrivacyPrefs.applyScreenSecurity(this)
+    }
 
     override fun onDestroy() {
         super.onDestroy()

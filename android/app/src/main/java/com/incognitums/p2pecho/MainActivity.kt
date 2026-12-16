@@ -2,6 +2,7 @@ package com.incognitums.p2pecho
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -70,6 +71,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -81,6 +84,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -212,6 +216,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var directChatSubBadgeText: TextView
     private lateinit var directChatFlushBtn: Button
     private lateinit var callFromChatBtn: Button
+    private lateinit var directChatMoreBtn: Button
     private lateinit var directChatActiveCallBanner: TextView
     private lateinit var directChatScrollView: ScrollView
     private lateinit var directChatMessagesContainer: LinearLayout
@@ -257,8 +262,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bootStatusText: TextView
     private lateinit var langSwitchBadge: TextView
     private lateinit var languageSettingBtn: Button
+    private lateinit var appLockSettingBtn: Button
+    private lateinit var screenSecuritySettingBtn: Button
     private lateinit var exportBackupBtn: Button
     private lateinit var importBackupBtn: Button
+    private lateinit var appLockOverlay: LinearLayout
+    private var isBiometricPromptShowing: Boolean = false
     private lateinit var backgroundSetupBanner: LinearLayout
     private lateinit var backgroundSetupBannerTitle: TextView
     private lateinit var backgroundSetupBannerDesc: TextView
@@ -721,6 +730,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLang.init(applicationContext)
+        PrivacyPrefs.applyScreenSecurity(this)
         detectedMissedBootThisLaunch = CallForegroundService.wasBootAutoStartMissed(applicationContext)
         CallForegroundService.recordUiSessionBootCount(applicationContext)
         applyLockScreenWakeupFlags()
@@ -730,6 +740,7 @@ class MainActivity : AppCompatActivity() {
         requestRequiredPermissions()
         captureChatIntentExtras(intent)
         captureIncomingCallIntentExtras(intent)
+        syncAppLockOverlayVisibility(autoPromptBiometric = false)
 
         TalkEngineManager.onExternalHangupCallback = {
             runOnUiThread {
@@ -750,11 +761,13 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         captureChatIntentExtras(intent)
         captureIncomingCallIntentExtras(intent)
+        syncAppLockOverlayVisibility(autoPromptBiometric = false)
         tryOpenPendingDirectChatFromIntent()
     }
 
     override fun onResume() {
         super.onResume()
+        PrivacyPrefs.applyScreenSecurity(this)
         CallForegroundService.recordUiSessionBootCount(applicationContext)
         TalkEngineManager.isActivityForeground = true
         TalkEngineManager.attachUiEventListener(uiEventListener)
@@ -791,6 +804,15 @@ class MainActivity : AppCompatActivity() {
             startCallTimerIfNeeded()
         }
         syncDirectChatCallStateUi()
+        syncAppLockOverlayVisibility(autoPromptBiometric = true)
+        pruneAllDisappearingChatsAsync()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            PrivacyPrefs.recordBackgrounded()
+        }
     }
 
     override fun onPause() {
@@ -831,6 +853,9 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (callOverlay.visibility == View.VISIBLE) {
                     toast(AppLang.tr("กดปุ่มวางสายเพื่อจบการสนทนา", "Tap Hangup to end the call"))
+                    return
+                }
+                if (::appLockOverlay.isInitialized && appLockOverlay.visibility == View.VISIBLE) {
                     return
                 }
                 if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
@@ -1272,6 +1297,10 @@ class MainActivity : AppCompatActivity() {
         directChatOverlay = buildDirectChatOverlay()
         rootFrame.addView(directChatOverlay)
 
+        // App Lock Overlay (Covers Contacts & Direct Chat when locked, sits BELOW Full-Screen Call Overlay)
+        appLockOverlay = buildAppLockOverlay()
+        rootFrame.addView(appLockOverlay)
+
         // Full-Screen Call Overlay (Hidden until incoming/outgoing/active call)
         callOverlay = buildFullScreenCallOverlay()
         rootFrame.addView(callOverlay)
@@ -1704,7 +1733,10 @@ class MainActivity : AppCompatActivity() {
         val popup = PopupMenu(this, anchor)
         popup.menu.add(0, 1, 0, AppLang.tr("แก้ชื่อเล่น", "Edit Nickname"))
         popup.menu.add(0, 2, 1, AppLang.tr("คัดลอก Fingerprint", "Copy Fingerprint"))
-        popup.menu.add(0, 3, 2, AppLang.tr("ลบรายชื่อ", "Remove Contact"))
+        popup.menu.add(0, 4, 2, AppLang.tr("🔐 ตรวจ Safety Number", "🔐 Verify Safety Number"))
+        popup.menu.add(0, 5, 3, AppLang.tr("⏱️ ตั้งเวลาลบแชทอัตโนมัติ", "⏱️ Disappearing Messages"))
+        popup.menu.add(0, 6, 4, AppLang.tr("🗑️ ล้างประวัติแชท", "🗑️ Clear Chat History"))
+        popup.menu.add(0, 3, 5, AppLang.tr("ลบรายชื่อ", "Remove Contact"))
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showEditNicknameDialog(contact)
@@ -1719,6 +1751,9 @@ class MainActivity : AppCompatActivity() {
                     toast(AppLang.tr("คัดลอก Fingerprint แล้ว", "Fingerprint copied"))
                 }
                 3 -> confirmAndRemoveContact(contact)
+                4 -> showSafetyNumberDialog(contact)
+                5 -> showDisappearingMessagesDialog(contact)
+                6 -> confirmAndClearPeerChatHistory(contact)
             }
             true
         }
@@ -2401,6 +2436,36 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showLanguagePickerDialog() }
         }
         advancedContentContainer.addView(languageSettingBtn)
+
+        appLockSettingBtn = makeActionButton(
+            formatAppLockButtonLabel(),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { showAppLockSettingsDialog() }
+        }
+        advancedContentContainer.addView(appLockSettingBtn)
+
+        screenSecuritySettingBtn = makeActionButton(
+            formatScreenSecurityButtonLabel(),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { toggleScreenSecuritySetting() }
+        }
+        advancedContentContainer.addView(screenSecuritySettingBtn)
 
         exportBackupBtn = makeActionButton(
             AppLang.tr(
@@ -3289,6 +3354,9 @@ class MainActivity : AppCompatActivity() {
         incomingOverlayPane.visibility = View.VISIBLE
         activeCallOverlayPane.visibility = View.GONE
         callOverlay.visibility = View.VISIBLE
+        if (::appLockOverlay.isInitialized) {
+            appLockOverlay.visibility = View.GONE
+        }
         startIncomingRingtone()
     }
 
@@ -3299,6 +3367,9 @@ class MainActivity : AppCompatActivity() {
         incomingOverlayPane.visibility = View.GONE
         activeCallOverlayPane.visibility = View.VISIBLE
         callOverlay.visibility = View.VISIBLE
+        if (::appLockOverlay.isInitialized) {
+            appLockOverlay.visibility = View.GONE
+        }
 
         if (isDialing) {
             stopCallTimer()
@@ -3337,6 +3408,7 @@ class MainActivity : AppCompatActivity() {
         if (!toastMessage.isNullOrBlank()) {
             toast(toastMessage)
         }
+        syncAppLockOverlayVisibility(autoPromptBiometric = false)
     }
 
     private fun startIncomingRingtone() {
@@ -4853,6 +4925,40 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(titleCol)
         topBar.addView(directChatFlushBtn)
         topBar.addView(callFromChatBtn)
+
+        directChatMoreBtn = Button(this).apply {
+            text = "⋮"
+            isAllCaps = false
+            textSize = 18f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            background = circleDrawable(COL_SURFACE_ALT)
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                leftMargin = dp(6)
+            }
+            setOnClickListener { anchor ->
+                val target = activeDirectChatContact ?: return@setOnClickListener
+                val popup = PopupMenu(this@MainActivity, anchor)
+                popup.menu.add(0, 1, 0, AppLang.tr("🔐 ตรวจ Safety Number", "🔐 Verify Safety Number"))
+                popup.menu.add(0, 2, 1, AppLang.tr("⏱️ ตั้งเวลาลบแชทอัตโนมัติ", "⏱️ Disappearing Messages"))
+                popup.menu.add(0, 3, 2, AppLang.tr("🗑️ ล้างประวัติแชท", "🗑️ Clear Chat History"))
+                popup.setOnMenuItemClickListener { item ->
+                    when (item.itemId) {
+                        1 -> showSafetyNumberDialog(target)
+                        2 -> showDisappearingMessagesDialog(target)
+                        3 -> confirmAndClearPeerChatHistory(target)
+                    }
+                    true
+                }
+                popup.show()
+            }
+        }
+        topBar.addView(directChatMoreBtn)
         root.addView(topBar)
 
         root.addView(
@@ -5321,14 +5427,34 @@ class MainActivity : AppCompatActivity() {
         NotificationManagerCompat.from(this).cancel(key.hashCode())
 
         directChatPeerTitleText.text = resolveContactDisplayName(contact)
-        directChatSubBadgeText.text = "🔒 PQ-Hybrid"
+        updateDirectChatSubBadge(contact.peerFingerprint)
         setEmojiPickerVisible(false)
         setAttachTrayVisible(false)
         isComposerToolsExpanded = directChatInput.text.isNullOrBlank()
         updateDirectChatComposerState()
         syncDirectChatCallStateUi()
         directChatOverlay.visibility = View.VISIBLE
-        loadDirectChatHistoryAsync(contact)
+        val ttlSec = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, contact.peerFingerprint)
+        if (ttlSec > 0L) {
+            worker.execute {
+                val prunedRes = TalkEngineManager.pruneChatHistory(contact.peerFingerprint, ttlSec)
+                runOnUiThread {
+                    if (!isDestroyed &&
+                        activeDirectChatContact?.peerFingerprint?.equals(
+                            contact.peerFingerprint,
+                            ignoreCase = true,
+                        ) == true
+                    ) {
+                        loadDirectChatHistoryAsync(contact)
+                    }
+                    if (prunedRes is NativeTalkBridge.JniResult.Ok && prunedRes.data > 0) {
+                        refreshReceivedStorageStatsAsync()
+                    }
+                }
+            }
+        } else {
+            loadDirectChatHistoryAsync(contact)
+        }
     }
 
     private fun closeDirectChatOverlay() {
@@ -5352,6 +5478,7 @@ class MainActivity : AppCompatActivity() {
             callOverlay.visibility = View.VISIBLE
             syncCallControlsUi()
         }
+        syncAppLockOverlayVisibility(autoPromptBiometric = false)
     }
 
     private fun returnToActiveCallFromChat() {
@@ -7198,6 +7325,541 @@ class MainActivity : AppCompatActivity() {
             shape = GradientDrawable.OVAL
             setColor(fill)
         }
+
+    private fun buildAppLockOverlay(): LinearLayout {
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(COL_BG)
+            setPadding(dp(28), dp(32), dp(28), dp(32))
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        val lockBadge = TextView(this).apply {
+            text = "🔒"
+            textSize = 44f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(12))
+        }
+        overlay.addView(lockBadge)
+
+        val titleTv = TextView(this).apply {
+            text = AppLang.tr("🔒 p2pecho ถูกล็อกไว้", "🔒 p2pecho is Locked")
+            textSize = 20f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        }
+        overlay.addView(titleTv)
+
+        val subTv = TextView(this).apply {
+            text = AppLang.tr(
+                "ยืนยันตัวตนด้วยลายนิ้วมือ ใบหน้า หรือ PIN ของอุปกรณ์เพื่อเข้าถึงรายชื่อและแชท",
+                "Authenticate with fingerprint, face, or device PIN to access contacts and chats.",
+            )
+            textSize = 13f
+            setTextColor(COL_SUBTEXT)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(22))
+        }
+        overlay.addView(subTv)
+
+        val unlockBtn = Button(this).apply {
+            text = AppLang.tr("🔓 ปลดล็อกด้วยลายนิ้วมือ / PIN", "🔓 Unlock with Biometric / PIN")
+            isAllCaps = false
+            textSize = 15f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_BG)
+            background = pillDrawable(COL_ACCENT, COL_ACCENT)
+            setPadding(dp(20), dp(13), dp(20), dp(13))
+            setOnClickListener {
+                authenticateWithBiometricOrCredential {
+                    PrivacyPrefs.markUnlocked()
+                    syncAppLockOverlayVisibility(autoPromptBiometric = false)
+                }
+            }
+        }
+        overlay.addView(unlockBtn)
+
+        return overlay
+    }
+
+    private fun isCallInProgressOrRinging(): Boolean =
+        TalkEngineManager.inCall ||
+            !TalkEngineManager.pendingIncomingCaller.isNullOrBlank() ||
+            !pendingIncomingCaller.isNullOrBlank() ||
+            (::callOverlay.isInitialized && callOverlay.visibility == View.VISIBLE)
+
+    private fun syncAppLockOverlayVisibility(autoPromptBiometric: Boolean = false) {
+        if (!::appLockOverlay.isInitialized) return
+        if (isCallInProgressOrRinging()) {
+            appLockOverlay.visibility = View.GONE
+            return
+        }
+        val shouldLock = PrivacyPrefs.shouldRequireUnlock(applicationContext)
+        appLockOverlay.visibility = if (shouldLock) View.VISIBLE else View.GONE
+        if (shouldLock && autoPromptBiometric && !isBiometricPromptShowing) {
+            authenticateWithBiometricOrCredential {
+                PrivacyPrefs.markUnlocked()
+                syncAppLockOverlayVisibility(autoPromptBiometric = false)
+            }
+        }
+    }
+
+    private fun canAuthenticateDeviceSecurity(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isDeviceSecure == true) {
+            return true
+        }
+        return try {
+            val bm = BiometricManager.from(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val auth = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                bm.canAuthenticate(auth) == BiometricManager.BIOMETRIC_SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun authenticateWithBiometricOrCredential(onSuccess: () -> Unit) {
+        if (isBiometricPromptShowing) return
+        if (!canAuthenticateDeviceSecurity()) {
+            toast(
+                AppLang.tr(
+                    "อุปกรณ์นี้ยังไม่ได้ตั้งค่าล็อกหน้าจอ (PIN/รหัสผ่าน/ลายนิ้วมือ)",
+                    "No screen lock (PIN/password/biometric) is configured on this device",
+                )
+            )
+            return
+        }
+        isBiometricPromptShowing = true
+        try {
+            val executor = ContextCompat.getMainExecutor(this)
+            val prompt = BiometricPrompt(
+                this,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        isBiometricPromptShowing = false
+                        onSuccess()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        isBiometricPromptShowing = false
+                        val ignored = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                        if (!ignored && errString.isNotBlank()) {
+                            toast(
+                                AppLang.tr(
+                                    "การยืนยันตัวตนถูกยกเลิก: $errString",
+                                    "Authentication cancelled: $errString",
+                                )
+                            )
+                        }
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        super.onAuthenticationFailed()
+                    }
+                },
+            )
+
+            val builder = BiometricPrompt.PromptInfo.Builder()
+                .setTitle(AppLang.tr("ปลดล็อก p2pecho", "Unlock p2pecho"))
+                .setSubtitle(
+                    AppLang.tr(
+                        "ยืนยันตัวตนด้วยลายนิ้วมือ ใบหน้า หรือ PIN ของเครื่อง",
+                        "Authenticate with fingerprint, face, or device PIN",
+                    )
+                )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setDeviceCredentialAllowed(true)
+            }
+
+            prompt.authenticate(builder.build())
+        } catch (e: Exception) {
+            isBiometricPromptShowing = false
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถเปิดหน้าต่างยืนยันตัวตนได้: ${e.message}",
+                    "Unable to start authentication prompt: ${e.message}",
+                )
+            )
+        }
+    }
+
+    private fun formatAppLockButtonLabel(): String {
+        val enabled = PrivacyPrefs.isAppLockEnabled(applicationContext)
+        return if (!enabled) {
+            AppLang.tr(
+                "🔐 ล็อกแอปด้วยลายนิ้วมือ / PIN: ปิด",
+                "🔐 Biometric / PIN App Lock: OFF",
+            )
+        } else {
+            val timeoutLabel = PrivacyPrefs.appLockTimeoutLabel(
+                PrivacyPrefs.getAppLockTimeoutSeconds(applicationContext)
+            )
+            AppLang.tr(
+                "🔐 ล็อกแอปด้วยลายนิ้วมือ / PIN: เปิด · $timeoutLabel",
+                "🔐 Biometric / PIN App Lock: ON · $timeoutLabel",
+            )
+        }
+    }
+
+    private fun formatScreenSecurityButtonLabel(): String {
+        val enabled = PrivacyPrefs.isScreenSecurityEnabled(applicationContext)
+        return if (enabled) {
+            AppLang.tr(
+                "🛡️ ป้องกันแคปหน้าจอ (FLAG_SECURE): เปิด",
+                "🛡️ Screen Security (FLAG_SECURE): ON",
+            )
+        } else {
+            AppLang.tr(
+                "🛡️ ป้องกันแคปหน้าจอ (FLAG_SECURE): ปิด",
+                "🛡️ Screen Security (FLAG_SECURE): OFF",
+            )
+        }
+    }
+
+    private fun updatePrivacySettingsButtonsUi() {
+        if (::appLockSettingBtn.isInitialized) {
+            appLockSettingBtn.text = formatAppLockButtonLabel()
+        }
+        if (::screenSecuritySettingBtn.isInitialized) {
+            screenSecuritySettingBtn.text = formatScreenSecurityButtonLabel()
+        }
+    }
+
+    private fun toggleScreenSecuritySetting() {
+        val next = !PrivacyPrefs.isScreenSecurityEnabled(applicationContext)
+        PrivacyPrefs.setScreenSecurityEnabled(applicationContext, next)
+        PrivacyPrefs.applyScreenSecurity(this)
+        updatePrivacySettingsButtonsUi()
+        toast(
+            if (next) {
+                AppLang.tr(
+                    "เปิดการป้องกันแคปหน้าจอ (FLAG_SECURE) แล้ว",
+                    "Screen security (FLAG_SECURE) enabled",
+                )
+            } else {
+                AppLang.tr(
+                    "ปิดการป้องกันแคปหน้าจอ (FLAG_SECURE) แล้ว",
+                    "Screen security (FLAG_SECURE) disabled",
+                )
+            }
+        )
+    }
+
+    private fun showAppLockSettingsDialog() {
+        val currentlyEnabled = PrivacyPrefs.isAppLockEnabled(applicationContext)
+        if (!currentlyEnabled && !canAuthenticateDeviceSecurity()) {
+            AlertDialog.Builder(this)
+                .setTitle(AppLang.tr("ยังไม่ตั้งค่าล็อกหน้าจออุปกรณ์", "Device Screen Lock Required"))
+                .setMessage(
+                    AppLang.tr(
+                        "กรุณาตั้งค่า PIN, รูปแบบ (Pattern), รหัสผ่าน หรือลายนิ้วมือในการตั้งค่าของ Android ก่อนเปิดใช้งานการล็อกแอป p2pecho",
+                        "Please configure a device PIN, pattern, password, or biometric in Android Settings before enabling p2pecho App Lock.",
+                    )
+                )
+                .setPositiveButton(AppLang.tr("ตกลง", "OK"), null)
+                .show()
+            return
+        }
+
+        val optionsSec = intArrayOf(-1, 0, 30, 60, 300)
+        val labels = arrayOf(
+            AppLang.tr("ปิดการล็อกแอป", "Off (Disable App Lock)"),
+            AppLang.tr("เปิด · ล็อกทันทีเมื่อออกจากแอป", "On · Lock Immediately"),
+            AppLang.tr("เปิด · ล็อกหลัง 30 วินาที", "On · Lock after 30s"),
+            AppLang.tr("เปิด · ล็อกหลัง 1 นาที", "On · Lock after 1m"),
+            AppLang.tr("เปิด · ล็อกหลัง 5 นาที", "On · Lock after 5m"),
+        )
+        val curTimeout = PrivacyPrefs.getAppLockTimeoutSeconds(applicationContext)
+        val checkedIdx = if (!currentlyEnabled) {
+            0
+        } else {
+            optionsSec.indexOf(curTimeout).takeIf { it >= 1 } ?: 1
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🔐 ล็อกแอปด้วยลายนิ้วมือ / PIN", "🔐 Biometric / PIN App Lock"))
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                dialog.dismiss()
+                val chosen = optionsSec[which]
+                if (chosen == -1) {
+                    if (!currentlyEnabled) return@setSingleChoiceItems
+                    authenticateWithBiometricOrCredential {
+                        PrivacyPrefs.setAppLockEnabled(applicationContext, false)
+                        updatePrivacySettingsButtonsUi()
+                        syncAppLockOverlayVisibility(autoPromptBiometric = false)
+                        toast(AppLang.tr("ปิดการล็อกแอปแล้ว", "App Lock disabled"))
+                    }
+                } else {
+                    if (!currentlyEnabled) {
+                        authenticateWithBiometricOrCredential {
+                            PrivacyPrefs.setAppLockTimeoutSeconds(applicationContext, chosen)
+                            PrivacyPrefs.setAppLockEnabled(applicationContext, true)
+                            updatePrivacySettingsButtonsUi()
+                            toast(
+                                AppLang.tr(
+                                    "เปิดการล็อกแอปแล้ว (${PrivacyPrefs.appLockTimeoutLabel(chosen)})",
+                                    "App Lock enabled (${PrivacyPrefs.appLockTimeoutLabel(chosen)})",
+                                )
+                            )
+                        }
+                    } else {
+                        PrivacyPrefs.setAppLockTimeoutSeconds(applicationContext, chosen)
+                        updatePrivacySettingsButtonsUi()
+                        toast(
+                            AppLang.tr(
+                                "อัปเดตเวลาล็อกแอปเป็น ${PrivacyPrefs.appLockTimeoutLabel(chosen)}",
+                                "App Lock timeout updated to ${PrivacyPrefs.appLockTimeoutLabel(chosen)}",
+                            )
+                        )
+                    }
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun computeJointSafetyNumber(myFpHex: String, peerFpHex: String): String {
+        val a = myFpHex.trim().lowercase(Locale.US)
+        val b = peerFpHex.trim().lowercase(Locale.US)
+        val (low, high) = if (a <= b) a to b else b to a
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("p2pecho-safety-v1:$low:$high".toByteArray(Charsets.UTF_8))
+        val hex48 = digest.take(24).joinToString("") { byte ->
+            String.format(Locale.US, "%02X", byte.toInt() and 0xFF)
+        }
+        val groups = hex48.chunked(4)
+        return groups.chunked(4).joinToString("\n") { row -> row.joinToString(" ") }
+    }
+
+    private fun showSafetyNumberDialog(contact: ContactSummary) {
+        val myFp = currentIdentity?.fingerprint.orEmpty()
+        if (myFp.isBlank()) {
+            toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
+            return
+        }
+        val displayName = resolveContactDisplayName(contact)
+        val safetyCode = computeJointSafetyNumber(myFp, contact.peerFingerprint)
+        val myShort = formatFingerprint(myFp)
+        val peerShort = formatFingerprint(contact.peerFingerprint)
+
+        val message = AppLang.tr(
+            "ตรวจสอบรหัส Safety Number ด้านล่างกับ \"$displayName\" (ควรตรงกันทั้งสองเครื่อง 100%):\n\n$safetyCode\n\n• Fingerprint ของคุณ:\n$myShort\n\n• Fingerprint ของ $displayName:\n$peerShort",
+            "Verify the Safety Number below with \"$displayName\" (both devices must show the exact same code):\n\n$safetyCode\n\n• Your Fingerprint:\n$myShort\n\n• $displayName's Fingerprint:\n$peerShort",
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🔐 Safety Number · $displayName", "🔐 Safety Number · $displayName"))
+            .setMessage(message)
+            .setPositiveButton(AppLang.tr("คัดลอกโค้ด", "Copy Code")) { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("p2pecho safety number", safetyCode))
+                toast(AppLang.tr("คัดลอก Safety Number แล้ว", "Safety Number copied"))
+            }
+            .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
+            .show()
+    }
+
+    private fun updateDirectChatSubBadge(peerFingerprint: String) {
+        if (!::directChatSubBadgeText.isInitialized) return
+        val ttl = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, peerFingerprint)
+        directChatSubBadgeText.text = if (ttl > 0L) {
+            "🔒 PQ-Hybrid · ⏱️ ${PrivacyPrefs.ttlLabel(ttl)}"
+        } else {
+            "🔒 PQ-Hybrid"
+        }
+    }
+
+    private fun showDisappearingMessagesDialog(contact: ContactSummary) {
+        val displayName = resolveContactDisplayName(contact)
+        val ttlValues = longArrayOf(0L, 3600L, 86400L, 604800L, 2592000L)
+        val labels = arrayOf(
+            AppLang.tr("ปิด (เก็บข้อความไว้ตลอด)", "Off (Keep messages)"),
+            AppLang.tr("1 ชั่วโมง", "1 hour"),
+            AppLang.tr("24 ชั่วโมง", "24 hours"),
+            AppLang.tr("7 วัน", "7 days"),
+            AppLang.tr("30 วัน", "30 days"),
+        )
+        val currentTtl = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, contact.peerFingerprint)
+        val checkedIdx = ttlValues.indexOf(currentTtl).takeIf { it >= 0 } ?: 0
+
+        AlertDialog.Builder(this)
+            .setTitle(
+                AppLang.tr(
+                    "⏱️ ตั้งเวลาลบแชทอัตโนมัติ · $displayName",
+                    "⏱️ Disappearing Messages · $displayName",
+                )
+            )
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                dialog.dismiss()
+                val chosenTtl = ttlValues[which]
+                PrivacyPrefs.setDisappearTtlSeconds(
+                    applicationContext,
+                    contact.peerFingerprint,
+                    chosenTtl,
+                )
+                if (activeDirectChatContact?.peerFingerprint?.equals(
+                        contact.peerFingerprint,
+                        ignoreCase = true,
+                    ) == true
+                ) {
+                    updateDirectChatSubBadge(contact.peerFingerprint)
+                }
+                if (chosenTtl > 0L) {
+                    worker.execute {
+                        val prunedRes = TalkEngineManager.pruneChatHistory(
+                            contact.peerFingerprint,
+                            chosenTtl,
+                        )
+                        runOnUiThread {
+                            if (isDestroyed) return@runOnUiThread
+                            if (activeDirectChatContact?.peerFingerprint?.equals(
+                                    contact.peerFingerprint,
+                                    ignoreCase = true,
+                                ) == true
+                            ) {
+                                loadDirectChatHistoryAsync(contact)
+                            }
+                            if (prunedRes is NativeTalkBridge.JniResult.Ok && prunedRes.data > 0) {
+                                refreshReceivedStorageStatsAsync()
+                            }
+                            toast(
+                                AppLang.tr(
+                                    "ตั้งเวลาลบแชทบนเครื่องนี้เป็น ${PrivacyPrefs.ttlLabel(chosenTtl)} แล้ว (ลบอัตโนมัติเฉพาะบนอุปกรณ์นี้)",
+                                    "Disappearing messages set to ${PrivacyPrefs.ttlLabel(chosenTtl)} (local device pruning)",
+                                )
+                            )
+                        }
+                    }
+                } else {
+                    toast(
+                        AppLang.tr(
+                            "ปิดการลบแชทอัตโนมัติสำหรับ $displayName แล้ว",
+                            "Disappearing messages turned off for $displayName",
+                        )
+                    )
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun confirmAndClearPeerChatHistory(contact: ContactSummary) {
+        val displayName = resolveContactDisplayName(contact)
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🗑️ ล้างประวัติแชท?", "🗑️ Clear Chat History?"))
+            .setMessage(
+                AppLang.tr(
+                    "ต้องการลบข้อความและไฟล์ที่รับมาทั้งหมดในห้องแชทกับ \"$displayName\" บนเครื่องนี้หรือไม่?\n\nรายชื่อเพื่อนและกุญแจเชื่อมต่อจะยังคงอยู่ตามปกติ",
+                    "Delete all messages and received files in your chat with \"$displayName\" on this device?\n\nYour contact entry and pairing keys will remain intact.",
+                )
+            )
+            .setPositiveButton(AppLang.tr("ล้างประวัติแชท", "Clear History")) { _, _ ->
+                worker.execute {
+                    val res = TalkEngineManager.clearChatHistory(contact.peerFingerprint)
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        when (res) {
+                            is NativeTalkBridge.JniResult.Ok -> {
+                                TalkEngineManager.clearUnread(contact.peerFingerprint)
+                                renderContactListFromCache()
+                                refreshReceivedStorageStatsAsync()
+                                if (activeDirectChatContact?.peerFingerprint?.equals(
+                                        contact.peerFingerprint,
+                                        ignoreCase = true,
+                                    ) == true
+                                ) {
+                                    stopAndReleaseAudioPlayer()
+                                    directChatRecords.clear()
+                                    audioRowBindings.clear()
+                                    renderDirectChatMessages()
+                                }
+                                toast(
+                                    AppLang.tr(
+                                        "ล้างประวัติแชทแล้ว (${res.data} รายการ)",
+                                        "Cleared chat history (${res.data} item(s))",
+                                    )
+                                )
+                            }
+                            is NativeTalkBridge.JniResult.Err -> {
+                                toast(
+                                    AppLang.tr(
+                                        "ล้างประวัติแชทไม่สำเร็จ: ${res.error}",
+                                        "Failed to clear chat history: ${res.error}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun pruneAllDisappearingChatsAsync() {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        val contactsSnapshot = cachedContacts.toList()
+        if (contactsSnapshot.isEmpty()) return
+        worker.execute {
+            var totalPruned = 0
+            val activePeerFp = activeDirectChatContact?.peerFingerprint
+            var activePeerPruned = false
+            for (c in contactsSnapshot) {
+                val ttl = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, c.peerFingerprint)
+                if (ttl > 0L) {
+                    val res = TalkEngineManager.pruneChatHistory(c.peerFingerprint, ttl)
+                    if (res is NativeTalkBridge.JniResult.Ok && res.data > 0) {
+                        totalPruned += res.data
+                        if (activePeerFp != null &&
+                            activePeerFp.equals(c.peerFingerprint, ignoreCase = true)
+                        ) {
+                            activePeerPruned = true
+                        }
+                    }
+                }
+            }
+            if (totalPruned > 0) {
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    refreshReceivedStorageStatsAsync()
+                    val currentPeer = activeDirectChatContact
+                    if (activePeerPruned && currentPeer != null) {
+                        loadDirectChatHistoryAsync(currentPeer)
+                    }
+                }
+            }
+        }
+    }
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()

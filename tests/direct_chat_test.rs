@@ -4,7 +4,10 @@
 //! - Constant-RAM streaming file transfer (`<= 64 KiB` chunks) with Thai UTF-8 filenames,
 //!   end-to-end `SHA-256` verification, and path traversal guard (`sanitize_filename`).
 
-use p2pecho::{sanitize_filename, ChatRecord, EngineEvent, TalkEngine};
+use p2pecho::{
+    append_record, clear_peer_history, load_history, prune_expired_messages, sanitize_filename,
+    ChatRecord, EngineEvent, TalkEngine,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -313,5 +316,185 @@ fn test_direct_streaming_file_thai_name_and_traversal_guard() {
     bob.stop_listen();
     drop(alice);
     drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_clear_peer_history_removes_jsonl_and_safe_received_files_only() {
+    let base = temp_test_dir("clear_history");
+    let state_dir = base.join("state");
+    let recv_dir = state_dir.join("received_files");
+    let outside_dir = base.join("outside_secret");
+    fs::create_dir_all(&recv_dir).expect("create received_files");
+    fs::create_dir_all(&outside_dir).expect("create outside_dir");
+
+    let peer_a = "11".repeat(32);
+    let peer_b = "22".repeat(32);
+
+    let safe_file_a = recv_dir.join("peer_a_photo.jpg");
+    fs::write(&safe_file_a, b"safe-a-data").expect("write safe_file_a");
+
+    let outside_file = outside_dir.join("do_not_delete.txt");
+    fs::write(&outside_file, b"must-survive").expect("write outside_file");
+
+    let safe_file_b = recv_dir.join("peer_b_doc.pdf");
+    fs::write(&safe_file_b, b"safe-b-data").expect("write safe_file_b");
+
+    // Record 1 for Peer A: valid received file inside received_files/
+    append_record(
+        &state_dir,
+        &ChatRecord {
+            id: "a-1".to_string(),
+            peer_fingerprint: peer_a.clone(),
+            direction: "in".to_string(),
+            kind: "file".to_string(),
+            text: None,
+            file_name: Some("peer_a_photo.jpg".to_string()),
+            file_path: Some(safe_file_a.to_string_lossy().into_owned()),
+            file_size: Some(11),
+            sha256: None,
+            ts: 1_700_000_100,
+            status: "received".to_string(),
+        },
+    )
+    .expect("append a-1");
+
+    // Record 2 for Peer A: malicious / external path outside received_files/
+    append_record(
+        &state_dir,
+        &ChatRecord {
+            id: "a-2".to_string(),
+            peer_fingerprint: peer_a.clone(),
+            direction: "out".to_string(),
+            kind: "file".to_string(),
+            text: None,
+            file_name: Some("do_not_delete.txt".to_string()),
+            file_path: Some(outside_file.to_string_lossy().into_owned()),
+            file_size: Some(12),
+            sha256: None,
+            ts: 1_700_000_101,
+            status: "sent".to_string(),
+        },
+    )
+    .expect("append a-2");
+
+    // Record 1 for Peer B
+    append_record(
+        &state_dir,
+        &ChatRecord {
+            id: "b-1".to_string(),
+            peer_fingerprint: peer_b.clone(),
+            direction: "in".to_string(),
+            kind: "file".to_string(),
+            text: None,
+            file_name: Some("peer_b_doc.pdf".to_string()),
+            file_path: Some(safe_file_b.to_string_lossy().into_owned()),
+            file_size: Some(11),
+            sha256: None,
+            ts: 1_700_000_102,
+            status: "received".to_string(),
+        },
+    )
+    .expect("append b-1");
+
+    let removed = clear_peer_history(&state_dir, &peer_a).expect("clear peer_a");
+    assert_eq!(removed, 2);
+    assert!(
+        load_history(&state_dir, &peer_a, 0)
+            .expect("load peer_a")
+            .is_empty(),
+        "peer A chat history must be empty"
+    );
+    assert!(
+        !safe_file_a.exists(),
+        "received file inside received_files/ must be deleted"
+    );
+    assert!(
+        outside_file.exists(),
+        "file outside received_files/ must NEVER be deleted"
+    );
+
+    // Peer B history and received file must remain untouched
+    let peer_b_hist = load_history(&state_dir, &peer_b, 0).expect("load peer_b");
+    assert_eq!(peer_b_hist.len(), 1);
+    assert!(safe_file_b.exists());
+
+    // Clearing again when already absent returns 0
+    assert_eq!(clear_peer_history(&state_dir, &peer_a).unwrap(), 0);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_prune_expired_messages_keeps_fresh_and_removes_expired() {
+    let base = temp_test_dir("prune_expired");
+    let state_dir = base.join("state");
+    let recv_dir = state_dir.join("received_files");
+    fs::create_dir_all(&recv_dir).expect("create received_files");
+
+    let peer_fp = "33".repeat(32);
+    let old_file = recv_dir.join("old_voice.m4a");
+    let fresh_file = recv_dir.join("fresh_photo.png");
+    fs::write(&old_file, b"old-audio").expect("write old_file");
+    fs::write(&fresh_file, b"fresh-img").expect("write fresh_file");
+
+    let now_secs = 1_700_010_000u64;
+
+    // Expired record (2 hours old)
+    append_record(
+        &state_dir,
+        &ChatRecord {
+            id: "old-1".to_string(),
+            peer_fingerprint: peer_fp.clone(),
+            direction: "in".to_string(),
+            kind: "file".to_string(),
+            text: None,
+            file_name: Some("old_voice.m4a".to_string()),
+            file_path: Some(old_file.to_string_lossy().into_owned()),
+            file_size: Some(9),
+            sha256: None,
+            ts: now_secs - 7200,
+            status: "received".to_string(),
+        },
+    )
+    .expect("append old-1");
+
+    // Fresh record (10 minutes old)
+    append_record(
+        &state_dir,
+        &ChatRecord {
+            id: "fresh-1".to_string(),
+            peer_fingerprint: peer_fp.clone(),
+            direction: "in".to_string(),
+            kind: "file".to_string(),
+            text: Some("ข้อความใหม่".to_string()),
+            file_name: Some("fresh_photo.png".to_string()),
+            file_path: Some(fresh_file.to_string_lossy().into_owned()),
+            file_size: Some(9),
+            sha256: None,
+            ts: now_secs - 600,
+            status: "received".to_string(),
+        },
+    )
+    .expect("append fresh-1");
+
+    // max_age_secs == 0 must be a no-op
+    assert_eq!(
+        prune_expired_messages(&state_dir, &peer_fp, 0, now_secs).expect("ttl 0"),
+        0
+    );
+    assert_eq!(load_history(&state_dir, &peer_fp, 0).unwrap().len(), 2);
+
+    // max_age_secs == 3600 (1 hour) prunes old-1 and keeps fresh-1
+    let pruned =
+        prune_expired_messages(&state_dir, &peer_fp, 3600, now_secs).expect("prune 3600");
+    assert_eq!(pruned, 1);
+    assert!(!old_file.exists(), "expired received file must be deleted");
+    assert!(fresh_file.exists(), "fresh received file must remain");
+
+    let remaining = load_history(&state_dir, &peer_fp, 0).expect("load remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "fresh-1");
+
     let _ = fs::remove_dir_all(&base);
 }

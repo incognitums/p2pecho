@@ -583,3 +583,39 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeImpor
         Ok(json_ok_raw(&raw))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeClearChatHistory(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fingerprint: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let peer_fp = read_jstring_req(env, &peer_fingerprint, "peerFingerprint")?;
+        let removed_count = engine.clear_chat_history(&peer_fp)?;
+        Ok(json_ok(serde_json::json!({ "removedCount": removed_count })))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePruneChatHistory(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fingerprint: JString<'_>,
+    max_age_secs: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let peer_fp = read_jstring_req(env, &peer_fingerprint, "peerFingerprint")?;
+        let ttl = if max_age_secs <= 0 {
+            0u64
+        } else {
+            max_age_secs as u64
+        };
+        let pruned_count = engine.prune_chat_history(&peer_fp, ttl)?;
+        Ok(json_ok(serde_json::json!({ "prunedCount": pruned_count })))
+    })
+}

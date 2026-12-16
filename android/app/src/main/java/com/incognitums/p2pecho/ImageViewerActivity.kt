@@ -115,6 +115,7 @@ class ImageViewerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLang.init(applicationContext)
+        PrivacyPrefs.applyScreenSecurity(this)
 
         val rawPath = intent?.getStringExtra(EXTRA_IMAGE_PATH)?.trim().orEmpty()
         if (rawPath.isEmpty()) {
@@ -139,6 +140,11 @@ class ImageViewerActivity : AppCompatActivity() {
         buildViewerUi()
         setupBackNavigation()
         loadBitmapAsync()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        PrivacyPrefs.applyScreenSecurity(this)
     }
 
     override fun onDestroy() {

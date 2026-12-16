@@ -28,8 +28,8 @@ pub use call::{
     PreparedIncomingCall, DEFAULT_REKEY_INTERVAL,
 };
 pub use chat_store::{
-    append_record, list_pending_outbox, load_history, sanitize_filename, update_status,
-    ChatRecord,
+    append_record, clear_peer_history, list_pending_outbox, load_history, prune_expired_messages,
+    sanitize_filename, update_status, ChatRecord,
 };
 pub use engine::{EngineEvent, TalkEngine};
 pub use jitter::{

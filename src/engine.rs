@@ -832,6 +832,28 @@ impl TalkEngine {
         serde_json::to_string(&records).map_err(|e| e.to_string())
     }
 
+    /// Clears all stored chat records for `peer_fingerprint` and safely deletes any associated
+    /// files inside `<state_dir>/received_files/`. Returns the count of removed records.
+    pub fn clear_chat_history(&self, peer_fingerprint: &str) -> Result<usize, String> {
+        chat_store::clear_peer_history(&self.state_dir, peer_fingerprint).map_err(|e| e.to_string())
+    }
+
+    /// Prunes chat records for `peer_fingerprint` older than `max_age_secs` and safely deletes
+    /// expired received files inside `<state_dir>/received_files/`. Returns the pruned count.
+    pub fn prune_chat_history(
+        &self,
+        peer_fingerprint: &str,
+        max_age_secs: u64,
+    ) -> Result<usize, String> {
+        chat_store::prune_expired_messages(
+            &self.state_dir,
+            peer_fingerprint,
+            max_age_secs,
+            now_unix_secs(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// Flushes all pending outbound text messages for `contact_name`, updating each confirmed
     /// record's status from `"pending"` to `"sent"` in `chat_store`. Returns the count sent.
     pub fn flush_outbox(&self, contact_name: &str) -> Result<usize, String> {

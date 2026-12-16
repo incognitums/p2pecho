@@ -13,7 +13,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thin JNI wrapper bound 1:1 to the 29 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
+ * Thin JNI wrapper bound 1:1 to the 31 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
  * symbols exported by `libp2pecho.so` (`src/android_jni.rs`).
  */
 object NativeTalkBridge {
@@ -123,6 +123,19 @@ object NativeTalkBridge {
         handle: Long,
         inPath: String,
         passphrase: String,
+    ): String
+
+    @JvmStatic
+    external fun nativeClearChatHistory(
+        handle: Long,
+        peerFingerprint: String,
+    ): String
+
+    @JvmStatic
+    external fun nativePruneChatHistory(
+        handle: Long,
+        peerFingerprint: String,
+        maxAgeSecs: Long,
     ): String
 
     sealed class JniResult<out T> {
@@ -719,6 +732,34 @@ object TalkEngineManager {
         return NativeTalkBridge.parseObjectEnvelope(
             NativeTalkBridge.nativeImportBackup(handle, inPath, passphrase)
         )
+    }
+
+    fun clearChatHistory(peerFingerprint: String): NativeTalkBridge.JniResult<Int> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return when (
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeClearChatHistory(handle, peerFingerprint)
+            )
+        ) {
+            is NativeTalkBridge.JniResult.Ok ->
+                NativeTalkBridge.JniResult.Ok(parsed.data.optInt("removedCount", 0))
+            is NativeTalkBridge.JniResult.Err -> parsed
+        }
+    }
+
+    fun pruneChatHistory(peerFingerprint: String, maxAgeSecs: Long): NativeTalkBridge.JniResult<Int> {
+        val handle = engineHandle
+        if (handle == 0L) return NativeTalkBridge.JniResult.Err("Engine not initialized")
+        return when (
+            val parsed = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativePruneChatHistory(handle, peerFingerprint, maxAgeSecs)
+            )
+        ) {
+            is NativeTalkBridge.JniResult.Ok ->
+                NativeTalkBridge.JniResult.Ok(parsed.data.optInt("prunedCount", 0))
+            is NativeTalkBridge.JniResult.Err -> parsed
+        }
     }
 }
 
