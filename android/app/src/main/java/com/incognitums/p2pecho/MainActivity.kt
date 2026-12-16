@@ -277,6 +277,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backgroundSetupBanner: LinearLayout
     private lateinit var backgroundSetupBannerTitle: TextView
     private lateinit var backgroundSetupBannerDesc: TextView
+    private lateinit var missedCallsBanner: LinearLayout
+    private lateinit var missedCallsBannerTitle: TextView
+    private lateinit var missedCallsBannerDesc: TextView
+    private var latestMissedBannerEntry: MissedCallEntry? = null
     private var advancedExpanded = false
     private var currentIdentity: IdentitySummary? = null
     private var detectedMissedBootThisLaunch: Boolean = false
@@ -753,6 +757,15 @@ class MainActivity : AppCompatActivity() {
                 hideCallOverlay(AppLang.tr("วางสายจากการแจ้งเตือนแล้ว", "Call ended from notification"))
             }
         }
+        TalkEngineManager.onMissedCallRecordedCallback = {
+            if (!isDestroyed) {
+                refreshMissedCallsBanner()
+                renderContactListFromCache()
+                if (::directChatOverlay.isInitialized && directChatOverlay.visibility == View.VISIBLE) {
+                    renderDirectChatMessages()
+                }
+            }
+        }
         TalkEngineManager.setOnAudioRouteChangedListener {
             runOnUiThread {
                 syncCallControlsUi()
@@ -811,6 +824,8 @@ class MainActivity : AppCompatActivity() {
         }
         syncDirectChatCallStateUi()
         syncAppLockOverlayVisibility(autoPromptBiometric = true)
+        refreshMissedCallsBanner()
+        renderContactListFromCache()
         tryConsumePendingNavigationIntents()
         pruneAllDisappearingChatsAsync()
     }
@@ -847,6 +862,7 @@ class MainActivity : AppCompatActivity() {
         }
         callWaitingTone = null
         TalkEngineManager.onExternalHangupCallback = null
+        TalkEngineManager.onMissedCallRecordedCallback = null
         TalkEngineManager.setOnAudioRouteChangedListener(null)
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
@@ -1425,6 +1441,84 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(addFriendBtn)
 
+        // In-App Missed Calls Summary Banner
+        missedCallsBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(0xFF29151B.toInt(), COL_DANGER, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+            setOnClickListener {
+                val target = resolveContactForMissedEntry(latestMissedBannerEntry)
+                if (target != null) {
+                    openDirectChat(target)
+                }
+            }
+        }
+        missedCallsBannerTitle = TextView(this).apply {
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_DANGER)
+            setPadding(0, 0, 0, dp(4))
+        }
+        missedCallsBannerDesc = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(COL_TEXT)
+            setPadding(0, 0, 0, dp(10))
+        }
+        val missedBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val missedDismissBtn = makeActionButton(AppLang.tr("✕ รับทราบ", "✕ Dismiss"), COL_SURFACE_ALT, COL_SUBTEXT).apply {
+            textSize = 12f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(8) }
+            setOnClickListener {
+                val unseen = MissedCallStore.listUnseen(applicationContext)
+                MissedCallStore.markAllSeen(applicationContext)
+                for (entry in unseen) {
+                    CallForegroundService.dismissMissedCallNotification(applicationContext, entry.peerFingerprint)
+                }
+                refreshMissedCallsBanner()
+                renderContactListFromCache()
+            }
+        }
+        val missedCallBackBtn = makeActionButton(AppLang.tr("📞 โทรกลับ", "📞 Call Back"), COL_DANGER, Color.WHITE).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                val target = resolveContactForMissedEntry(latestMissedBannerEntry)
+                if (target != null) {
+                    MissedCallStore.markSeenForPeer(applicationContext, target.peerFingerprint)
+                    refreshMissedCallsBanner()
+                    renderContactListFromCache()
+                    dialContact(target)
+                } else {
+                    toast(AppLang.tr("ไม่พบรายชื่อผู้โทรในสมุดเพื่อน", "Caller not found in contacts"))
+                }
+            }
+        }
+        missedBtnRow.addView(missedDismissBtn)
+        missedBtnRow.addView(missedCallBackBtn)
+        missedCallsBanner.addView(missedCallsBannerTitle)
+        missedCallsBanner.addView(missedCallsBannerDesc)
+        missedCallsBanner.addView(missedBtnRow)
+        col.addView(missedCallsBanner)
+
         contactsCountLabel = makeSectionTitle(AppLang.tr("รายชื่อเพื่อน", "Contacts")).apply {
             setPadding(dp(4), dp(2), dp(4), dp(8))
         }
@@ -1457,6 +1551,7 @@ class MainActivity : AppCompatActivity() {
                             list.add(ContactSummary.fromJson(obj))
                         }
                         cachedContacts = list
+                        refreshMissedCallsBanner()
                         contactsCountLabel.text = if (list.isEmpty()) {
                             AppLang.tr("รายชื่อเพื่อน", "Contacts")
                         } else {
@@ -1555,6 +1650,12 @@ class MainActivity : AppCompatActivity() {
     private fun buildContactCard(contact: ContactSummary): View {
         val displayName = resolveContactDisplayName(contact)
         val unreadCount = TalkEngineManager.getUnreadCount(contact.peerFingerprint)
+        val unseenMissedCount = MissedCallStore.getUnseenCount(applicationContext, contact.peerFingerprint)
+        val latestMissedTs = if (unseenMissedCount > 0) {
+            MissedCallStore.getLatestUnseenTs(applicationContext, contact.peerFingerprint)
+        } else {
+            null
+        }
         val isExpanded = expandedContactFp == contact.peerFingerprint
         val card = makeCard().apply {
             setPadding(dp(14), dp(12), dp(12), dp(12))
@@ -1614,8 +1715,44 @@ class MainActivity : AppCompatActivity() {
             infoCol.addView(origSub)
         }
 
+        if (unseenMissedCount > 0) {
+            val timeStr = if (latestMissedTs != null && latestMissedTs > 0L) {
+                SimpleDateFormat("HH:mm", Locale.US).format(Date(latestMissedTs * 1000L))
+            } else {
+                ""
+            }
+            val missedSub = TextView(this).apply {
+                text = if (timeStr.isNotEmpty()) {
+                    AppLang.tr("📵 สายที่ไม่ได้รับ · $timeStr", "📵 Missed call · $timeStr")
+                } else {
+                    AppLang.tr("📵 สายที่ไม่ได้รับ", "📵 Missed call")
+                }
+                textSize = 11.5f
+                setTextColor(COL_DANGER)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            infoCol.addView(missedSub)
+        }
+
         headerRow.addView(avatarView)
         headerRow.addView(infoCol)
+
+        if (unseenMissedCount > 0) {
+            val missedPill = TextView(this).apply {
+                text = "📵 $unseenMissedCount"
+                textSize = 11f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(Color.WHITE)
+                background = pillDrawable(COL_DANGER, COL_DANGER)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = dp(6) }
+            }
+            headerRow.addView(missedPill)
+        }
 
         if (unreadCount > 0) {
             val unreadPill = TextView(this).apply {
@@ -3601,6 +3738,10 @@ class MainActivity : AppCompatActivity() {
 
         val displayName = resolveContactDisplayName(contact)
         CallForegroundService.dismissMissedCallNotification(applicationContext, contact.peerFingerprint)
+        if (MissedCallStore.markSeenForPeer(applicationContext, contact.peerFingerprint)) {
+            refreshMissedCallsBanner()
+            renderContactListFromCache()
+        }
         activeCallPeerFingerprint = contact.peerFingerprint
         hangupRequested = false
         showActiveCallOverlay(displayName, isDialing = true)
@@ -4111,6 +4252,8 @@ class MainActivity : AppCompatActivity() {
                             directChatRecords.clear()
                             audioRowBindings.clear()
                             expandedContactFp = null
+                            MissedCallStore.clearAll(applicationContext)
+                            refreshMissedCallsBanner()
                             if (::directChatOverlay.isInitialized) {
                                 directChatOverlay.visibility = View.GONE
                             }
@@ -5563,7 +5706,10 @@ class MainActivity : AppCompatActivity() {
         activeDirectChatContact = contact
         val key = contact.peerFingerprint.lowercase(Locale.US)
         CallForegroundService.dismissMissedCallNotification(applicationContext, contact.peerFingerprint)
-        if (TalkEngineManager.clearUnread(contact.peerFingerprint)) {
+        val unreadCleared = TalkEngineManager.clearUnread(contact.peerFingerprint)
+        val missedMarkedSeen = MissedCallStore.markSeenForPeer(applicationContext, contact.peerFingerprint)
+        refreshMissedCallsBanner()
+        if (unreadCleared || missedMarkedSeen) {
             renderContactListFromCache()
         }
         unreadChatCount = 0
@@ -5581,6 +5727,7 @@ class MainActivity : AppCompatActivity() {
         val ttlSec = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, contact.peerFingerprint)
         if (ttlSec > 0L) {
             worker.execute {
+                MissedCallStore.pruneForPeer(applicationContext, contact.peerFingerprint, ttlSec)
                 val prunedRes = TalkEngineManager.pruneChatHistory(contact.peerFingerprint, ttlSec)
                 runOnUiThread {
                     if (!isDestroyed &&
@@ -5778,7 +5925,29 @@ class MainActivity : AppCompatActivity() {
             directChatFlushBtn.text = AppLang.tr("🔄 ส่งคิว ($pendingCount)", "🔄 Flush ($pendingCount)")
         }
 
-        if (directChatRecords.isEmpty()) {
+        val activePeerFp = activeDirectChatContact?.peerFingerprint
+        val missedItems = if (!activePeerFp.isNullOrBlank()) {
+            MissedCallStore.listForPeer(applicationContext, activePeerFp).map { entry ->
+                ChatRecordItem(
+                    id = entry.id,
+                    peerFingerprint = entry.peerFingerprint,
+                    direction = "in",
+                    kind = "call_missed",
+                    text = entry.callerName,
+                    fileName = null,
+                    filePath = null,
+                    fileSize = null,
+                    sha256 = null,
+                    ts = entry.ts,
+                    status = "missed",
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val timelineRecords = (directChatRecords + missedItems).sortedBy { it.ts }
+
+        if (timelineRecords.isEmpty()) {
             val emptyBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -5812,7 +5981,7 @@ class MainActivity : AppCompatActivity() {
         val msgCal = Calendar.getInstance()
         var lastDayKey: String? = null
 
-        for (rec in directChatRecords) {
+        for (rec in timelineRecords) {
             msgCal.timeInMillis = rec.ts * 1000L
             val dayKey = "${msgCal.get(Calendar.YEAR)}-${msgCal.get(Calendar.DAY_OF_YEAR)}"
             if (dayKey != lastDayKey) {
@@ -5832,13 +6001,64 @@ class MainActivity : AppCompatActivity() {
                 directChatMessagesContainer.addView(buildDateSeparatorPill(label))
             }
 
-            if (rec.kind == "file") {
-                directChatMessagesContainer.addView(buildDirectFileCardView(rec))
-            } else {
-                directChatMessagesContainer.addView(buildDirectTextBubbleView(rec))
+            when (rec.kind) {
+                "call_missed" -> directChatMessagesContainer.addView(buildMissedCallChatPillView(rec))
+                "file" -> directChatMessagesContainer.addView(buildDirectFileCardView(rec))
+                else -> directChatMessagesContainer.addView(buildDirectTextBubbleView(rec))
             }
         }
         directChatScrollView.post { directChatScrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun buildMissedCallChatPillView(rec: ChatRecordItem): View {
+        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(rec.ts * 1000L))
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        }
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(0xFF29151B.toInt(), COL_DANGER, 14)
+            setPadding(dp(12), dp(7), dp(10), dp(7))
+        }
+        val labelTv = TextView(this).apply {
+            text = AppLang.tr("📵 สายที่ไม่ได้รับ · $timeStr", "📵 Missed call · $timeStr")
+            textSize = 12.5f
+            setTextColor(COL_TEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(10) }
+        }
+        val callBackChip = TextView(this).apply {
+            text = AppLang.tr("📞 โทรกลับ", "📞 Call back")
+            textSize = 11.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.WHITE)
+            background = pillDrawable(COL_DANGER, COL_DANGER)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val target = activeDirectChatContact ?: return@setOnClickListener
+                setEmojiPickerVisible(false)
+                setAttachTrayVisible(false)
+                hideKeyboard(directChatInput)
+                dialContact(target)
+            }
+        }
+        pill.addView(labelTv)
+        pill.addView(callBackChip)
+        wrapper.addView(pill)
+        return wrapper
     }
 
     private fun buildDateSeparatorPill(label: String): View {
@@ -7882,12 +8102,21 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (chosenTtl > 0L) {
                     worker.execute {
+                        val missedPruned = MissedCallStore.pruneForPeer(
+                            applicationContext,
+                            contact.peerFingerprint,
+                            chosenTtl,
+                        )
                         val prunedRes = TalkEngineManager.pruneChatHistory(
                             contact.peerFingerprint,
                             chosenTtl,
                         )
                         runOnUiThread {
                             if (isDestroyed) return@runOnUiThread
+                            if (missedPruned > 0) {
+                                refreshMissedCallsBanner()
+                                renderContactListFromCache()
+                            }
                             if (activeDirectChatContact?.peerFingerprint?.equals(
                                     contact.peerFingerprint,
                                     ignoreCase = true,
@@ -7937,6 +8166,8 @@ class MainActivity : AppCompatActivity() {
                         when (res) {
                             is NativeTalkBridge.JniResult.Ok -> {
                                 TalkEngineManager.clearUnread(contact.peerFingerprint)
+                                MissedCallStore.clearForPeer(applicationContext, contact.peerFingerprint)
+                                refreshMissedCallsBanner()
                                 renderContactListFromCache()
                                 refreshReceivedStorageStatsAsync()
                                 if (activeDirectChatContact?.peerFingerprint?.equals(
@@ -8287,9 +8518,11 @@ class MainActivity : AppCompatActivity() {
             for (c in contactsSnapshot) {
                 val ttl = PrivacyPrefs.getDisappearTtlSeconds(applicationContext, c.peerFingerprint)
                 if (ttl > 0L) {
+                    val missedPruned = MissedCallStore.pruneForPeer(applicationContext, c.peerFingerprint, ttl)
                     val res = TalkEngineManager.pruneChatHistory(c.peerFingerprint, ttl)
-                    if (res is NativeTalkBridge.JniResult.Ok && res.data > 0) {
-                        totalPruned += res.data
+                    val chatPruned = if (res is NativeTalkBridge.JniResult.Ok) res.data else 0
+                    if (missedPruned > 0 || chatPruned > 0) {
+                        totalPruned += missedPruned + chatPruned
                         if (activePeerFp != null &&
                             activePeerFp.equals(c.peerFingerprint, ignoreCase = true)
                         ) {
@@ -8302,6 +8535,8 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
                     refreshReceivedStorageStatsAsync()
+                    refreshMissedCallsBanner()
+                    renderContactListFromCache()
                     val currentPeer = activeDirectChatContact
                     if (activePeerPruned && currentPeer != null) {
                         loadDirectChatHistoryAsync(currentPeer)
@@ -8309,6 +8544,51 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun resolveContactForMissedEntry(entry: MissedCallEntry?): ContactSummary? {
+        if (entry == null) return null
+        if (entry.peerFingerprint.isNotBlank()) {
+            cachedContacts.firstOrNull {
+                it.peerFingerprint.equals(entry.peerFingerprint, ignoreCase = true)
+            }?.let { return it }
+        }
+        if (entry.callerName.isNotBlank()) {
+            cachedContacts.firstOrNull {
+                it.effectiveName.equals(entry.callerName, ignoreCase = true) ||
+                    it.name.equals(entry.callerName, ignoreCase = true)
+            }?.let { return it }
+        }
+        return null
+    }
+
+    private fun refreshMissedCallsBanner() {
+        if (!::missedCallsBanner.isInitialized) return
+        val unseen = MissedCallStore.listUnseen(applicationContext)
+        if (unseen.isEmpty()) {
+            latestMissedBannerEntry = null
+            missedCallsBanner.visibility = View.GONE
+            return
+        }
+        val latest = unseen.first()
+        latestMissedBannerEntry = latest
+        val matched = resolveContactForMissedEntry(latest)
+        val displayName = matched?.let { resolveContactDisplayName(it) }
+            ?: resolveCallerDisplayName(latest.callerName, latest.peerFingerprint)
+        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(latest.ts * 1000L))
+        missedCallsBannerTitle.text = AppLang.tr(
+            "📵 สายที่ไม่ได้รับ (${unseen.size})",
+            "📵 Missed calls (${unseen.size})",
+        )
+        missedCallsBannerDesc.text = if (unseen.size > 1) {
+            AppLang.tr(
+                "$displayName · $timeStr (และอีก ${unseen.size - 1} สาย)",
+                "$displayName · $timeStr (+${unseen.size - 1} more)",
+            )
+        } else {
+            "$displayName · $timeStr"
+        }
+        missedCallsBanner.visibility = View.VISIBLE
     }
 
     private fun dp(value: Int): Int =

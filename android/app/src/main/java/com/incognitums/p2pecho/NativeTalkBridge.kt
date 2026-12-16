@@ -304,6 +304,15 @@ object TalkEngineManager {
     var onExternalHangupCallback: (() -> Unit)? = null
 
     @Volatile
+    var onMissedCallRecordedCallback: (() -> Unit)? = null
+
+    fun notifyMissedCallRecorded() {
+        onMissedCallRecordedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+    }
+
+    @Volatile
     var onUiEventListener: ((JSONObject) -> Unit)? = null
 
     private val pendingUiEvents = ArrayDeque<JSONObject>()

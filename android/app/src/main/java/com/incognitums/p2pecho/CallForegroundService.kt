@@ -773,6 +773,11 @@ class CallForegroundService : Service() {
             peerFp: String,
         ) {
             val appCtx = context.applicationContext
+            val resolvedName = callerName.trim().ifBlank { AppLang.tr("คู่สาย", "Peer") }
+            val cleanFp = peerFp.trim()
+            MissedCallStore.recordMissedCall(appCtx, cleanFp, resolvedName)
+            TalkEngineManager.notifyMissedCallRecorded()
+
             ensureNotificationChannels(appCtx)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (ContextCompat.checkSelfPermission(
@@ -783,9 +788,6 @@ class CallForegroundService : Service() {
                     return
                 }
             }
-
-            val resolvedName = callerName.trim().ifBlank { AppLang.tr("คู่สาย", "Peer") }
-            val cleanFp = peerFp.trim()
             val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
             val title = AppLang.tr(
                 "📞 สายที่ไม่ได้รับจาก $resolvedName",
