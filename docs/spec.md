@@ -1,6 +1,6 @@
 # p2pecho — Specification (v1.0-beta)
 
-**Status:** `v0.2.0` Released (`Phase 2` hardening & `v0.3.0-dev` / Phase 2B features in progress on `main`)  
+**Status:** `v0.3.0` Released (`Phase 2` & `Phase 2B` Privacy / Daily-Driver Pack Complete on `main`)  
 **Repository:** `https://github.com/incognitums/p2pecho`  
 **Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
 **License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
@@ -135,7 +135,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 ## 5. Voice & Audio Pipeline
 
-- **Current Audio Frame Format (`v0.2.0-dev`):** Pure-Rust **Opus `20 ms` VoIP** (`rusty-opus 1.2.1`, `16 kHz` mono, `24 kbps` target bitrate, in-band FEC + native Opus PLC, ARM NEON on `arm64-v8a`), reducing wire voice frames ~8–10x vs raw `640-byte` `PCM16`, with automatic backward-compatible `pcm16-passthrough` fallback for `v0.1.0-beta` peers.
+- **Current Audio Frame Format (`v0.2.0+`):** Pure-Rust **Opus `20 ms` VoIP** (`rusty-opus 1.2.1`, `16 kHz` mono, `24 kbps` target bitrate, in-band FEC + native Opus PLC, ARM NEON on `arm64-v8a`), reducing wire voice frames ~8–10x vs raw `640-byte` `PCM16`, with automatic backward-compatible `pcm16-passthrough` fallback for `v0.1.0-beta` peers.
 - **Jitter Buffer (`src/jitter.rs`):** Adaptive jitter buffer absorbing 4G/Wi-Fi packet jitter and out-of-order datagrams using `seq`.
 - **Android Audio Hardware (`VoiceAudioEngine.kt`):**
   - `AudioRecord` + `AudioTrack` in `AudioManager.MODE_IN_COMMUNICATION` with hardware `AcousticEchoCanceler` and `NoiseSuppressor` attached.
@@ -167,7 +167,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 ### Phase 0 — Rust PQ-Hybrid Crypto & QUIC Core — **DONE**
 - [x] `Cargo.toml` + `src/pq_crypto.rs`, `src/wire.rs`, `src/transport.rs`, `src/jitter.rs`, `src/pairing.rs`, `src/storage.rs`, `src/call.rs`, `src/engine.rs`, `src/chat_store.rs`, `src/android_jni.rs`.
 - [x] `X25519 + ML-KEM-768 + PSK`, `Ed25519 + ML-DSA-65`, `AES-256-GCM`, 128-packet anti-replay window, `zeroize`, `180s` auto-rekey + manual rekey.
-- [x] **32/32** Rust unit & integration tests passing (`call_session_test`, `direct_chat_test`, `engine_test`, `iroh_e2e_test`, `jitter_test`, `pairing_test`, `pq_crypto_test`).
+- [x] **41/41** Rust unit & integration tests passing (`call_session_test`, `direct_chat_test`, `engine_test`, `iroh_e2e_test`, `jitter_test`, `pairing_test`, `pq_crypto_test`, `storage_backup_test`).
 
 ### Phase 1 — Android `arm64-v8a` App (`v0.1.0-beta`) — **DONE**
 - [x] `ECHO1.` QR pairing (CameraX live scan + gallery decode) & local identity store.
@@ -182,7 +182,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] **Boot / Package-Update Auto-Start (`ORDER-P`):** `BootReceiver` (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`), cold-start identity/preference guards in `CallForegroundService`, and Advanced UI toggle.
 - [x] **OEM Auto-Launch Guidance & Cold-Boot Hardening (`ORDER-S`):** Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network listener recovery, `BOOT_COUNT` missed-boot banner, and device-specific OEM setup guide.
 - [x] **Bilingual EN/TH UI (`ORDER-T1` / `ORDER-T2`):** `AppLang` manager (`Auto` / `TH` / `EN`), top header & Advanced switcher, and full translation of all 8 Android Kotlin files.
-- [~] **Phase 2B / `v0.3.0-dev` Hardening & Packaging (`ORDER-U` / `ORDER-V` / `ORDER-W`):** Encrypted `.p2pecho-backup` export/import, Biometric/PIN app lock & `FLAG_SECURE`, disappearing message pruning & safety number check, custom `iroh-relay` URL (`relay_config.json`), missed call notifications with quick actions, opt-in manual GitHub update check, and Obtainium manifest (`docs/obtainium-p2pecho.json`).
+- [x] **Phase 2B / `v0.3.0` Privacy & Daily-Driver Pack (`ORDER-U` / `ORDER-V` / `ORDER-W` + In-App Missed Calls):** Encrypted `.p2pecho-backup` export/import, Biometric/PIN app lock & `FLAG_SECURE`, disappearing message pruning & joint safety number check, custom `iroh-relay` URL (`relay_config.json`), missed-call notifications with quick actions plus in-app banner/badges/chat timeline history, opt-in manual GitHub update check, and Obtainium manifest (`docs/obtainium-p2pecho.json`).
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client and encrypted multi-party rooms.
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 

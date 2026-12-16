@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
-  <img src="https://img.shields.io/badge/Version-v0.2.0-10B981.svg" alt="Version: v0.2.0" />
+  <img src="https://img.shields.io/badge/Version-v0.3.0-10B981.svg" alt="Version: v0.3.0" />
   <img src="https://img.shields.io/badge/Rust-Core-black.svg" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Android-arm64--v8a-green.svg" alt="Android arm64-v8a" />
   <img src="https://img.shields.io/badge/Crypto-X25519%20%2B%20ML--KEM--768-10B981.svg" alt="PQ-Hybrid E2EE" />
@@ -18,7 +18,7 @@
 
 ---
 
-## Features / ความสามารถหลัก (`v0.2.0`)
+## Features / ความสามารถหลัก (`v0.3.0`)
 
 - **Post-Quantum Hybrid E2EE from Day 1:**
   - Key exchange: **`X25519 + ML-KEM-768 (FIPS 203) + 256-bit PSK`**
@@ -37,7 +37,9 @@
   - **In-App Background & Auto-Launch Guide:** Detects unconfigured OEM power controls (Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, Samsung) and shows an actionable setup checklist.
   - **Bilingual EN / TH UI (`AppLang`):** Supports `Auto` (system locale), `English (EN)`, and `ไทย (TH)` with a 1-tap `🌐` switcher across all screens, dialogs, and notifications.
   - **Live Network/Relay Badge, Custom Relay & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`), self-hosted custom `iroh-relay` URL configuration (`relay_config.json`), opt-in manual GitHub release check, and privacy-safe 500-line diagnostics log.
-- **Missed Call Notifications with Quick Actions:** Missed incoming and cancelled call-waiting notifications with `📞 Call Back` and `💬 Message` quick actions while suppressing missed-call alerts on local declines.
+- **Encrypted Backup & Atomic Restore (`.p2pecho-backup`):** Export and restore identity keys, contacts, and optional chat history protected with `scrypt` + `AES-256-GCM` via Android SAF.
+- **On-Device Privacy Hardening:** Biometric/PIN App Lock with `FLAG_SECURE` screen protection, per-contact disappearing messages, clear chat history, and joint Safety Number verification.
+- **Missed Call Notifications & In-App History:** Missed-call notifications (`📞 Call Back`, `💬 Message`), plus in-app missed-call banner, unread contact badges, and persisted chat timeline entries (while suppressing alerts on local declines).
 - **Signed Release APKs & Automated CI:**
   - R8-minified ~6.2 MB release APKs with reproducible GitHub Actions builds, `SHA256SUMS.txt`, and `apksigner` verification ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
 - **Zero-Server `ECHO1.` Pairing:**
@@ -47,17 +49,17 @@
 
 ## Security & Release Notice
 
-`p2pecho` is currently at **`v0.2.0`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`) and pass the automated E2E/negative test suite (`cargo test`, `32/32`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
+`p2pecho` is currently at **`v0.3.0`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`) and pass the automated E2E/negative test suite (`cargo test`, `41/41`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
 
 ---
 
-## Android Quick Start (`v0.2.0`)
+## Android Quick Start (`v0.3.0`)
 
-1. **Upgrading from `v0.1.0-beta`:** Because `v0.1.0-beta` used a debug signing key, **uninstall `v0.1.0-beta` once** before installing the signed `v0.2.0` release APK (future `v0.2.x+` releases will upgrade in-place while preserving data).
+1. **Upgrading from `v0.2.0` / `v0.1.0-beta`:** If you are already on a signed `v0.2.0+` release APK, you can **upgrade to `v0.3.0` in-place** while preserving data. Because `v0.1.0-beta` used a debug signing key, uninstall `v0.1.0-beta` once (or export a `.p2pecho-backup` first on newer builds) before installing the signed release APK.
 2. **Verify your download** (recommended):
    ```bash
    sha256sum -c SHA256SUMS.txt
-   apksigner verify --print-certs p2pecho-android-0.2.0-arm64-v8a-release.apk
+   apksigner verify --print-certs p2pecho-android-0.3.0-arm64-v8a-release.apk
    ```
    Confirm that `Signer #1 certificate SHA-256 digest` matches the official `p2pecho` release signing key:
    - **SHA-256 (`apksigner`):** `4e403797f416466de8f893170f9fc0cf030ca8e093b888b8880ab3a93b65a0ae`
@@ -71,12 +73,6 @@
 ### Obtainium Auto-Update & In-App Check
 - For automated Android release tracking on your device, import [`docs/obtainium-p2pecho.json`](docs/obtainium-p2pecho.json) into [Obtainium](https://github.com/ImranR98/Obtainium) or point Obtainium at `https://github.com/incognitums/p2pecho` (filtering release assets matching `p2pecho-android-.*-arm64-v8a-release\.apk`).
 - You can also trigger a manual release check anytime inside **My QR → Advanced Settings → Check for Updates (GitHub)**. The app never queries GitHub automatically on startup or in the background; always verify `SHA256SUMS.txt` and the `apksigner` SHA-256 certificate fingerprint before installing.
-
-### Phase 2B / `v0.3.0-dev` Capabilities in Progress
-- **Encrypted Backup (`.p2pecho-backup`):** Export and restore identity keys, contacts, and optional chat history (`scrypt` + `AES-256-GCM`).
-- **Biometric / PIN App Lock & Screen Security:** Optional lock screen authentication and `FLAG_SECURE` window protection.
-- **Disappearing Messages & Safety Number:** Per-contact message retention pruning and out-of-band fingerprint/safety-number verification.
-- **Custom `iroh-relay` URL & Missed Call Notifications:** Self-hosted `iroh-relay` endpoint selection (`http://` / `https://`) and missed-call notifications with call-back/message quick actions.
 
 ---
 
