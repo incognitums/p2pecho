@@ -21,6 +21,7 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             return
         }
+        AppLang.init(ctx.applicationContext)
         DebugLogStore.init(ctx.applicationContext)
         DebugLogStore.log("BOOT", "Received $action")
         CallForegroundService.startStandbyFromBoot(ctx)

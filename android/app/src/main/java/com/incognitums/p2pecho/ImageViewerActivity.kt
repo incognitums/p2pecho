@@ -72,12 +72,12 @@ class ImageViewerActivity : AppCompatActivity() {
         private const val COL_TEXT = 0xFFF1F5F9.toInt()
         private const val COL_SUBTEXT = 0xFF94A3B8.toInt()
 
-        private val ANNOTATE_COLORS = listOf(
-            COL_DANGER to "แดง",
-            COL_YELLOW to "เหลือง",
-            COL_EMERALD to "เขียว",
-            COL_ACCENT to "ฟ้า",
-            Color.WHITE to "ขาว",
+        private fun annotateColorOptions(): List<Pair<Int, String>> = listOf(
+            COL_DANGER to AppLang.tr("แดง", "Red"),
+            COL_YELLOW to AppLang.tr("เหลือง", "Yellow"),
+            COL_EMERALD to AppLang.tr("เขียว", "Green"),
+            COL_ACCENT to AppLang.tr("ฟ้า", "Blue"),
+            Color.WHITE to AppLang.tr("ขาว", "White"),
         )
 
         fun createIntent(
@@ -114,10 +114,11 @@ class ImageViewerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLang.init(applicationContext)
 
         val rawPath = intent?.getStringExtra(EXTRA_IMAGE_PATH)?.trim().orEmpty()
         if (rawPath.isEmpty()) {
-            toast("ไม่พบเส้นทางไฟล์รูปภาพ")
+            toast(AppLang.tr("ไม่พบเส้นทางไฟล์รูปภาพ", "Image file path not found"))
             setResult(Activity.RESULT_CANCELED)
             finish()
             return
@@ -125,7 +126,7 @@ class ImageViewerActivity : AppCompatActivity() {
 
         imageFile = File(rawPath)
         if (!imageFile.exists() || !imageFile.isFile) {
-            toast("ไม่พบไฟล์รูปภาพในเครื่อง")
+            toast(AppLang.tr("ไม่พบไฟล์รูปภาพในเครื่อง", "Image file not found on device"))
             setResult(Activity.RESULT_CANCELED)
             finish()
             return
@@ -160,13 +161,18 @@ class ImageViewerActivity : AppCompatActivity() {
         if (isExporting) return
         if (::zoomAnnotateView.isInitialized && zoomAnnotateView.hasStrokes()) {
             AlertDialog.Builder(this)
-                .setTitle("ยกเลิกการขีดเขียน?")
-                .setMessage("คุณมีเส้นที่วาดไว้บนรูปภาพ ต้องการละทิ้งและปิดหน้าต่างนี้หรือไม่?")
-                .setPositiveButton("ละทิ้งและปิด") { _, _ ->
+                .setTitle(AppLang.tr("ยกเลิกการขีดเขียน?", "Discard annotations?"))
+                .setMessage(
+                    AppLang.tr(
+                        "คุณมีเส้นที่วาดไว้บนรูปภาพ ต้องการละทิ้งและปิดหน้าต่างนี้หรือไม่?",
+                        "You have drawings on this image. Discard them and close?",
+                    )
+                )
+                .setPositiveButton(AppLang.tr("ละทิ้งและปิด", "Discard & Close")) { _, _ ->
                     setResult(Activity.RESULT_CANCELED)
                     finish()
                 }
-                .setNegativeButton("วาดต่อ", null)
+                .setNegativeButton(AppLang.tr("วาดต่อ", "Keep Editing"), null)
                 .show()
         } else {
             setResult(Activity.RESULT_CANCELED)
@@ -196,7 +202,7 @@ class ImageViewerActivity : AppCompatActivity() {
             )
         }
 
-        val closeBtn = makeActionButton("← ปิด", COL_SURFACE_ALT, COL_TEXT).apply {
+        val closeBtn = makeActionButton(AppLang.tr("← ปิด", "← Close"), COL_SURFACE_ALT, COL_TEXT).apply {
             textSize = 13f
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener { handleCloseRequested() }
@@ -217,7 +223,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 }
         }
 
-        modeToggleBtn = makeActionButton("✏️ ขีดเขียน", COL_SURFACE_ALT, COL_ACCENT).apply {
+        modeToggleBtn = makeActionButton(AppLang.tr("✏️ ขีดเขียน", "✏️ Annotate"), COL_SURFACE_ALT, COL_ACCENT).apply {
             textSize = 13f
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener { setAnnotateMode(!isAnnotateMode) }
@@ -285,7 +291,7 @@ class ImageViewerActivity : AppCompatActivity() {
             )
         }
 
-        val annotateReplyBtn = makeActionButton("✏️ วาดส่งกลับ", COL_ACCENT, COL_BG).apply {
+        val annotateReplyBtn = makeActionButton(AppLang.tr("✏️ วาดส่งกลับ", "✏️ Annotate & Reply"), COL_ACCENT, COL_BG).apply {
             textSize = 13f
             setPadding(dp(10), dp(11), dp(10), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
@@ -293,7 +299,7 @@ class ImageViewerActivity : AppCompatActivity() {
             setOnClickListener { setAnnotateMode(true) }
         }
 
-        saveGalleryBtn = makeActionButton("💾 บันทึก", COL_SURFACE_ALT, COL_TEXT).apply {
+        saveGalleryBtn = makeActionButton(AppLang.tr("💾 บันทึก", "💾 Save"), COL_SURFACE_ALT, COL_TEXT).apply {
             textSize = 13f
             setPadding(dp(10), dp(11), dp(10), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -301,7 +307,7 @@ class ImageViewerActivity : AppCompatActivity() {
             setOnClickListener { saveImageToGallery() }
         }
 
-        shareImageBtn = makeActionButton("📤 แชร์", COL_SURFACE_ALT, COL_TEXT).apply {
+        shareImageBtn = makeActionButton(AppLang.tr("📤 แชร์", "📤 Share"), COL_SURFACE_ALT, COL_TEXT).apply {
             textSize = 13f
             setPadding(dp(10), dp(11), dp(10), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
@@ -341,9 +347,9 @@ class ImageViewerActivity : AppCompatActivity() {
         }
 
         colorSwatchViews.clear()
-        for ((colorInt, colorName) in ANNOTATE_COLORS) {
+        for ((colorInt, colorName) in annotateColorOptions()) {
             val swatch = View(this).apply {
-                contentDescription = "สี$colorName"
+                contentDescription = AppLang.tr("สี$colorName", "$colorName color")
                 layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
                     rightMargin = dp(8)
                 }
@@ -356,7 +362,7 @@ class ImageViewerActivity : AppCompatActivity() {
         }
         refreshColorSwatchesUi()
 
-        undoBtn = makeActionButton("↩ ย้อนกลับ", COL_SURFACE_ALT, COL_TEXT).apply {
+        undoBtn = makeActionButton(AppLang.tr("↩ ย้อนกลับ", "↩ Undo"), COL_SURFACE_ALT, COL_TEXT).apply {
             textSize = 12f
             isEnabled = false
             alpha = 0.45f
@@ -370,7 +376,7 @@ class ImageViewerActivity : AppCompatActivity() {
             }
         }
 
-        clearBtn = makeActionButton("ล้าง", COL_SURFACE_ALT, COL_DANGER).apply {
+        clearBtn = makeActionButton(AppLang.tr("ล้าง", "Clear"), COL_SURFACE_ALT, COL_DANGER).apply {
             textSize = 12f
             isEnabled = false
             alpha = 0.45f
@@ -390,7 +396,7 @@ class ImageViewerActivity : AppCompatActivity() {
         annotateModeBottomBar.addView(toolsRow)
 
         sendAnnotatedBtn = Button(this).apply {
-            text = "📤 ส่งกลับในแชท"
+            text = AppLang.tr("📤 ส่งกลับในแชท", "📤 Send in Chat")
             isAllCaps = false
             textSize = 15f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -418,13 +424,13 @@ class ImageViewerActivity : AppCompatActivity() {
         isAnnotateMode = enabled
         zoomAnnotateView.isAnnotateMode = enabled
         if (enabled) {
-            modeToggleBtn.text = "👁️ ดูภาพ"
+            modeToggleBtn.text = AppLang.tr("👁️ ดูภาพ", "👁️ View")
             modeToggleBtn.background = pillDrawable(COL_ACCENT, COL_ACCENT)
             modeToggleBtn.setTextColor(COL_BG)
             viewModeBottomBar.visibility = View.GONE
             annotateModeBottomBar.visibility = View.VISIBLE
         } else {
-            modeToggleBtn.text = "✏️ ขีดเขียน"
+            modeToggleBtn.text = AppLang.tr("✏️ ขีดเขียน", "✏️ Annotate")
             modeToggleBtn.background = pillDrawable(COL_SURFACE_ALT, COL_ACCENT)
             modeToggleBtn.setTextColor(COL_ACCENT)
             annotateModeBottomBar.visibility = View.GONE
@@ -476,7 +482,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 }
                 loadingSpinner.visibility = View.GONE
                 if (bitmap == null) {
-                    toast("ไม่สามารถเปิดรูปภาพนี้ได้")
+                    toast(AppLang.tr("ไม่สามารถเปิดรูปภาพนี้ได้", "Unable to open this image"))
                     setResult(Activity.RESULT_CANCELED)
                     finish()
                     return@runOnUiThread
@@ -568,13 +574,13 @@ class ImageViewerActivity : AppCompatActivity() {
         if (isExporting) return
         val rendered = zoomAnnotateView.renderAnnotatedBitmap()
         if (rendered == null) {
-            toast("รูปภาพยังไม่พร้อมสำหรับส่ง")
+            toast(AppLang.tr("รูปภาพยังไม่พร้อมสำหรับส่ง", "Image is not ready to send"))
             return
         }
 
         isExporting = true
         sendAnnotatedBtn.isEnabled = false
-        sendAnnotatedBtn.text = "กำลังเตรียมรูปภาพ..."
+        sendAnnotatedBtn.text = AppLang.tr("กำลังเตรียมรูปภาพ...", "Preparing image...")
 
         ioExecutor.execute {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -585,11 +591,11 @@ class ImageViewerActivity : AppCompatActivity() {
                     val ok = rendered.compress(Bitmap.CompressFormat.JPEG, 90, fos)
                     fos.flush()
                     if (!ok) {
-                        saveError = "บีบอัดไฟล์ JPEG ไม่สำเร็จ"
+                        saveError = AppLang.tr("บีบอัดไฟล์ JPEG ไม่สำเร็จ", "Failed to compress JPEG file")
                     }
                 }
             } catch (e: Exception) {
-                saveError = e.message ?: "บันทึกไฟล์ชั่วคราวไม่สำเร็จ"
+                saveError = e.message ?: AppLang.tr("บันทึกไฟล์ชั่วคราวไม่สำเร็จ", "Failed to save temporary file")
             } finally {
                 if (!rendered.isRecycled) {
                     rendered.recycle()
@@ -599,11 +605,17 @@ class ImageViewerActivity : AppCompatActivity() {
             runOnUiThread {
                 isExporting = false
                 sendAnnotatedBtn.isEnabled = true
-                sendAnnotatedBtn.text = "📤 ส่งกลับในแชท"
+                sendAnnotatedBtn.text = AppLang.tr("📤 ส่งกลับในแชท", "📤 Send in Chat")
 
                 if (saveError != null || !outFile.exists() || outFile.length() <= 0L) {
                     outFile.delete()
-                    toast("เตรียมรูปภาพไม่สำเร็จ: ${saveError ?: "ไฟล์ว่าง"}")
+                    val fallbackErr = AppLang.tr("ไฟล์ว่าง", "empty file")
+                    toast(
+                        AppLang.tr(
+                            "เตรียมรูปภาพไม่สำเร็จ: ${saveError ?: fallbackErr}",
+                            "Failed to prepare image: ${saveError ?: fallbackErr}",
+                        )
+                    )
                     return@runOnUiThread
                 }
 
@@ -622,12 +634,12 @@ class ImageViewerActivity : AppCompatActivity() {
         val hasAnnotations = zoomAnnotateView.hasStrokes()
         val annotatedSnapshot = if (hasAnnotations) zoomAnnotateView.renderAnnotatedBitmap() else null
         if (hasAnnotations && annotatedSnapshot == null) {
-            toast("ไม่สามารถเตรียมรูปภาพสำหรับบันทึกได้")
+            toast(AppLang.tr("ไม่สามารถเตรียมรูปภาพสำหรับบันทึกได้", "Unable to prepare image for saving"))
             return
         }
 
         saveGalleryBtn.isEnabled = false
-        toast("กำลังบันทึกรูปภาพลงแกลเลอรี...")
+        toast(AppLang.tr("กำลังบันทึกรูปภาพลงแกลเลอรี...", "Saving image to gallery..."))
 
         ioExecutor.execute {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -663,11 +675,15 @@ class ImageViewerActivity : AppCompatActivity() {
                     val collection =
                         MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                     val itemUri = contentResolver.insert(collection, values)
-                        ?: throw IllegalStateException("ไม่สามารถสร้างไฟล์ใน MediaStore ได้")
+                        ?: throw IllegalStateException(
+                            AppLang.tr("ไม่สามารถสร้างไฟล์ใน MediaStore ได้", "Unable to create file in MediaStore")
+                        )
                     try {
                         contentResolver.openOutputStream(itemUri)?.use { out ->
                             writeImagePayloadToStream(out, annotatedSnapshot)
-                        } ?: throw IllegalStateException("ไม่สามารถเปิดสตรีมบันทึกไฟล์ได้")
+                        } ?: throw IllegalStateException(
+                            AppLang.tr("ไม่สามารถเปิดสตรีมบันทึกไฟล์ได้", "Unable to open output stream")
+                        )
 
                         values.clear()
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
@@ -700,7 +716,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     )
                 }
             } catch (e: Exception) {
-                errorMsg = e.message ?: "เกิดข้อผิดพลาดในการบันทึก"
+                errorMsg = e.message ?: AppLang.tr("เกิดข้อผิดพลาดในการบันทึก", "Error while saving")
             } finally {
                 if (annotatedSnapshot != null && !annotatedSnapshot.isRecycled) {
                     annotatedSnapshot.recycle()
@@ -710,9 +726,14 @@ class ImageViewerActivity : AppCompatActivity() {
             runOnUiThread {
                 saveGalleryBtn.isEnabled = true
                 if (errorMsg == null) {
-                    toast("บันทึกรูปภาพลง Pictures/p2pecho แล้ว")
+                    toast(AppLang.tr("บันทึกรูปภาพลง Pictures/p2pecho แล้ว", "Saved image to Pictures/p2pecho"))
                 } else {
-                    toast("บันทึกรูปภาพไม่สำเร็จ: $errorMsg")
+                    toast(
+                        AppLang.tr(
+                            "บันทึกรูปภาพไม่สำเร็จ: $errorMsg",
+                            "Failed to save image: $errorMsg",
+                        )
+                    )
                 }
             }
         }
@@ -723,7 +744,7 @@ class ImageViewerActivity : AppCompatActivity() {
             val ok = annotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
             out.flush()
             if (!ok) {
-                throw IllegalStateException("บีบอัด JPEG ไม่สำเร็จ")
+                throw IllegalStateException(AppLang.tr("บีบอัด JPEG ไม่สำเร็จ", "Failed to compress JPEG"))
             }
         } else {
             FileInputStream(imageFile).use { input ->
@@ -749,7 +770,7 @@ class ImageViewerActivity : AppCompatActivity() {
             val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "image/*"
             val shareFile = ensureFileProviderReachableFile(imageFile, displayImageName)
             if (shareFile == null) {
-                toast("ไม่สามารถเตรียมไฟล์สำหรับแชร์ได้")
+                toast(AppLang.tr("ไม่สามารถเตรียมไฟล์สำหรับแชร์ได้", "Unable to prepare file for sharing"))
                 return
             }
             launchShareChooser(shareFile, displayImageName, mimeType)
@@ -757,7 +778,7 @@ class ImageViewerActivity : AppCompatActivity() {
         }
 
         val annotatedSnapshot = zoomAnnotateView.renderAnnotatedBitmap() ?: run {
-            toast("ไม่สามารถเตรียมรูปภาพสำหรับแชร์ได้")
+            toast(AppLang.tr("ไม่สามารถเตรียมรูปภาพสำหรับแชร์ได้", "Unable to prepare image for sharing"))
             return
         }
         shareImageBtn.isEnabled = false
@@ -783,7 +804,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 shareImageBtn.isEnabled = true
                 if (!ok || !outFile.exists()) {
                     outFile.delete()
-                    toast("เตรียมไฟล์แชร์ไม่สำเร็จ")
+                    toast(AppLang.tr("เตรียมไฟล์แชร์ไม่สำเร็จ", "Failed to prepare share file"))
                     return@runOnUiThread
                 }
                 launchShareChooser(outFile, outName, "image/jpeg")
@@ -827,9 +848,14 @@ class ImageViewerActivity : AppCompatActivity() {
                 putExtra(Intent.EXTRA_SUBJECT, subjectName)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(sendIntent, "แชร์รูปภาพ $subjectName"))
+            startActivity(
+                Intent.createChooser(
+                    sendIntent,
+                    AppLang.tr("แชร์รูปภาพ $subjectName", "Share image $subjectName"),
+                )
+            )
         } catch (e: Exception) {
-            toast("ไม่สามารถแชร์รูปภาพได้: ${e.message}")
+            toast(AppLang.tr("ไม่สามารถแชร์รูปภาพได้: ${e.message}", "Unable to share image: ${e.message}"))
         }
     }
 

@@ -329,7 +329,7 @@ object TalkEngineManager {
                 }
             }
         }
-        return fallbackName.ifBlank { "คู่สาย" }
+        return fallbackName.ifBlank { AppLang.tr("คู่สาย", "Peer") }
     }
 
     fun attachUiEventListener(listener: (JSONObject) -> Unit) {
@@ -458,11 +458,11 @@ object TalkEngineManager {
             }
             "DirectMessage" -> {
                 val peerFp = ev.optString("peerFingerprint", "")
-                val rawName = ev.optString("peerName", "เพื่อน")
+                val rawName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val text = ev.optString("text", "")
                 val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp)
                 incrementUnread(peerFp)
-                val preview = text.ifBlank { "ข้อความใหม่" }
+                val preview = text.ifBlank { AppLang.tr("ข้อความใหม่", "New message") }
                 CallForegroundService.handleBackgroundDirectMessage(
                     appCtx,
                     peerFp,
@@ -472,13 +472,16 @@ object TalkEngineManager {
             }
             "DirectFileReceived" -> {
                 val peerFp = ev.optString("peerFingerprint", "")
-                val rawName = ev.optString("peerName", "เพื่อน")
+                val rawName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
                 val fileName = ev.optString("fileName", "file.bin")
                 val fileSize = ev.optLong("fileSize", 0L)
                 val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp)
                 incrementUnread(peerFp)
                 val sizeLabel = formatFileSizeCompact(fileSize)
-                val preview = "📎 ส่งไฟล์: $fileName ($sizeLabel)"
+                val preview = AppLang.tr(
+                    "📎 ส่งไฟล์: $fileName ($sizeLabel)",
+                    "📎 Sent file: $fileName ($sizeLabel)",
+                )
                 CallForegroundService.handleBackgroundDirectMessage(
                     appCtx,
                     peerFp,
@@ -505,7 +508,7 @@ object TalkEngineManager {
                 pendingIncomingCaller = null
                 pendingIncomingFingerprint = null
                 CallForegroundService.dismissIncomingCallAlert(appCtx)
-                val rawPeerName = ev.optString("peerName", "คู่สาย")
+                val rawPeerName = ev.optString("peerName", AppLang.tr("คู่สาย", "Peer"))
                 val peerName = resolvePeerDisplayName(appCtx, rawPeerName, "")
                 if (!inCall) {
                     startCallMedia(appCtx, peerName)
@@ -529,6 +532,7 @@ object TalkEngineManager {
 
     fun ensureInitialized(context: Context): Result<IdentitySummary> {
         val appCtx = context.applicationContext
+        AppLang.init(appCtx)
         DebugLogStore.init(appCtx)
         synchronized(lock) {
             // Mandatory: initialize ndk-context BEFORE creating TalkEngine / iroh endpoint.
@@ -640,7 +644,7 @@ object TalkEngineManager {
     }
 
     fun getActiveAudioRouteLabel(): Pair<String, String> {
-        val eng = audioEngine ?: return "🔊" to "ลำโพง"
+        val eng = audioEngine ?: return "🔊" to AppLang.tr("ลำโพง", "Speaker")
         return eng.getActiveRouteIcon() to eng.getActiveRouteShortLabel()
     }
 
@@ -743,7 +747,7 @@ object DebugLogStore {
             if (!header.endsWith('\n')) append('\n')
             append("--- Log Lines (${snapshot.size}) ---\n")
             if (snapshot.isEmpty()) {
-                append("(ยังไม่มี log ในรอบนี้)\n")
+                append(AppLang.tr("(ยังไม่มี log ในรอบนี้)\n", "(No log entries yet)\n"))
             } else {
                 for (l in snapshot) {
                     append(l).append('\n')

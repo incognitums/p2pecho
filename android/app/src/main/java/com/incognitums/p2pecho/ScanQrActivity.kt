@@ -168,7 +168,10 @@ class ScanQrActivity : AppCompatActivity() {
         if (granted) {
             startCameraPreview()
         } else {
-            hintTextView.text = "ไม่ได้รับสิทธิ์กล้อง — กด 'เลือกรูป QR' ด้านล่างเพื่อเพิ่มเพื่อนจากรูปภาพได้"
+            hintTextView.text = AppLang.tr(
+                "ไม่ได้รับสิทธิ์กล้อง — กด 'เลือกรูป QR' ด้านล่างเพื่อเพิ่มเพื่อนจากรูปภาพได้",
+                "Camera permission denied — tap 'Pick QR Image' below to add a friend from a photo",
+            )
         }
     }
 
@@ -176,22 +179,36 @@ class ScanQrActivity : AppCompatActivity() {
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri == null || finished.get()) return@registerForActivityResult
-        hintTextView.text = "กำลังอ่าน QR จากรูปภาพ..."
+        hintTextView.text = AppLang.tr("กำลังอ่าน QR จากรูปภาพ...", "Reading QR from image...")
         executor.execute {
             val decoded = decodeQrFromUri(applicationContext, uri)?.trim()
             runOnUiThread {
                 if (finished.get()) return@runOnUiThread
                 when {
                     decoded.isNullOrEmpty() -> {
-                        hintTextView.text = "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ"
-                        Toast.makeText(this, "ไม่พบ QR Code ในรูปภาพที่เลือก", Toast.LENGTH_SHORT).show()
+                        hintTextView.text = AppLang.tr(
+                            "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ",
+                            "Point camera at QR Code (ECHO1.) or pick an image",
+                        )
+                        Toast.makeText(
+                            this,
+                            AppLang.tr("ไม่พบ QR Code ในรูปภาพที่เลือก", "No QR Code found in selected image"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     }
                     decoded.startsWith(TALK1_PREFIX) -> {
                         deliverQrResult(decoded)
                     }
                     else -> {
-                        hintTextView.text = "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ"
-                        Toast.makeText(this, "QR นี้ไม่ใช่โค้ด ECHO1. ของ p2pecho", Toast.LENGTH_SHORT).show()
+                        hintTextView.text = AppLang.tr(
+                            "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ",
+                            "Point camera at QR Code (ECHO1.) or pick an image",
+                        )
+                        Toast.makeText(
+                            this,
+                            AppLang.tr("QR นี้ไม่ใช่โค้ด ECHO1. ของ p2pecho", "This QR is not a p2pecho ECHO1. code"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     }
                 }
             }
@@ -200,6 +217,7 @@ class ScanQrActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLang.init(applicationContext)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(COL_BG)
@@ -226,7 +244,7 @@ class ScanQrActivity : AppCompatActivity() {
             )
         }
         val closeBtn = Button(this).apply {
-            text = "✕ ปิด"
+            text = AppLang.tr("✕ ปิด", "✕ Close")
             isAllCaps = false
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -241,7 +259,7 @@ class ScanQrActivity : AppCompatActivity() {
             }
         }
         val titleTv = TextView(this).apply {
-            text = "สแกน QR ของเพื่อน"
+            text = AppLang.tr("สแกน QR ของเพื่อน", "Scan Friend QR")
             textSize = 17f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
@@ -276,14 +294,17 @@ class ScanQrActivity : AppCompatActivity() {
             )
         }
         hintTextView = TextView(this).apply {
-            text = "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ"
+            text = AppLang.tr(
+                "เล็งกล้องไปที่ QR Code (ECHO1.) หรือเลือกรูปภาพ",
+                "Point camera at QR Code (ECHO1.) or pick an image",
+            )
             textSize = 13f
             setTextColor(COL_SUBTEXT)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(12))
         }
         val pickImageBtn = Button(this).apply {
-            text = "🖼️ เลือกรูป QR"
+            text = AppLang.tr("🖼️ เลือกรูป QR", "🖼️ Pick QR Image")
             isAllCaps = false
             textSize = 15f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -319,7 +340,10 @@ class ScanQrActivity : AppCompatActivity() {
             val provider = try {
                 future.get()
             } catch (_: Exception) {
-                hintTextView.text = "ไม่สามารถเปิดกล้องได้ — กด 'เลือกรูป QR' ด้านล่างแทนได้"
+                hintTextView.text = AppLang.tr(
+                    "ไม่สามารถเปิดกล้องได้ — กด 'เลือกรูป QR' ด้านล่างแทนได้",
+                    "Unable to open camera — tap 'Pick QR Image' below instead",
+                )
                 return@addListener
             }
 
@@ -355,7 +379,7 @@ class ScanQrActivity : AppCompatActivity() {
                                     runOnUiThread {
                                         Toast.makeText(
                                             this,
-                                            "พบ QR แต่ไม่ใช่โค้ด ECHO1.",
+                                            AppLang.tr("พบ QR แต่ไม่ใช่โค้ด ECHO1.", "QR found, but not an ECHO1. code"),
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -372,7 +396,10 @@ class ScanQrActivity : AppCompatActivity() {
                 provider.unbindAll()
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
             } catch (_: Exception) {
-                hintTextView.text = "ไม่พบกล้องหลัง — กด 'เลือกรูป QR' ด้านล่างแทนได้"
+                hintTextView.text = AppLang.tr(
+                    "ไม่พบกล้องหลัง — กด 'เลือกรูป QR' ด้านล่างแทนได้",
+                    "Rear camera unavailable — tap 'Pick QR Image' below instead",
+                )
             }
         }, ContextCompat.getMainExecutor(this))
     }

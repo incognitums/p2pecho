@@ -142,12 +142,14 @@ class CallForegroundService : Service() {
                 .apply()
         }
 
-        fun getLastBootStatus(context: Context): String =
-            context.applicationContext
+        fun getLastBootStatus(context: Context): String {
+            AppLang.isThai(context)
+            return context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_LAST_BOOT_STATUS, null)
                 ?.takeIf { it.isNotBlank() }
-                ?: "ยังไม่มีบันทึกการบูต"
+                ?: AppLang.tr("ยังไม่มีบันทึกการบูต", "No boot record yet")
+        }
 
         fun markBootReceiverTriggered(context: Context) {
             val count = getCurrentBootCount(context)
@@ -225,8 +227,18 @@ class CallForegroundService : Service() {
                 )
                 val notif = NotificationCompat.Builder(appCtx, MESSAGE_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-                    .setContentTitle("p2pecho ยังไม่เริ่มรับสายหลังรีบูต")
-                    .setContentText("แตะเพื่อเปิดโหมดพร้อมรับสาย และตั้งค่าเปิดใช้งานอัตโนมัติ")
+                    .setContentTitle(
+                        AppLang.tr(
+                            "p2pecho ยังไม่เริ่มรับสายหลังรีบูต",
+                            "p2pecho standby did not start after reboot",
+                        )
+                    )
+                    .setContentText(
+                        AppLang.tr(
+                            "แตะเพื่อเปิดโหมดพร้อมรับสาย และตั้งค่าเปิดใช้งานอัตโนมัติ",
+                            "Tap to enable standby and configure auto-start",
+                        )
+                    )
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setAutoCancel(true)
                     .setContentIntent(pendingIntent)
@@ -247,15 +259,35 @@ class CallForegroundService : Service() {
             }
         }
 
+        fun refreshStandbyNotification(context: Context) {
+            val appCtx = context.applicationContext
+            if (!isRunning || TalkEngineManager.inCall) return
+            val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+                action = ACTION_START_STANDBY
+            }
+            try {
+                appCtx.startService(intent)
+            } catch (_: Exception) {
+                try {
+                    ContextCompat.startForegroundService(appCtx, intent)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         fun startStandbyFromBoot(context: Context): Boolean {
             val appCtx = context.applicationContext
+            AppLang.init(appCtx)
             DebugLogStore.init(appCtx)
             markBootReceiverTriggered(appCtx)
             val hasId = hasExistingIdentity(appCtx)
             val autoStart = isAutoStartEnabled(appCtx)
             val standbyDesired = isStandbyDesired(appCtx)
             if (!hasId || !autoStart || !standbyDesired) {
-                val reason = "ข้าม auto-start (identity=$hasId, autoStart=$autoStart, standby=$standbyDesired)"
+                val reason = AppLang.tr(
+                    "ข้าม auto-start (identity=$hasId, autoStart=$autoStart, standby=$standbyDesired)",
+                    "Skipped auto-start (identity=$hasId, autoStart=$autoStart, standby=$standbyDesired)",
+                )
                 DebugLogStore.log(
                     "BOOT",
                     "Skipped auto-start (hasIdentity=$hasId, autoStart=$autoStart, standbyDesired=$standbyDesired)",
@@ -269,7 +301,7 @@ class CallForegroundService : Service() {
             return try {
                 ContextCompat.startForegroundService(appCtx, intent)
                 DebugLogStore.log("BOOT", "Dispatched ACTION_BOOT_START_STANDBY")
-                recordBootStatus(appCtx, "ปลุก Standby หลังบูตสำเร็จ")
+                recordBootStatus(appCtx, AppLang.tr("ปลุก Standby หลังบูตสำเร็จ", "Standby started after boot"))
                 true
             } catch (e: Exception) {
                 val errSummary = "${e.javaClass.simpleName}: ${e.message}"
@@ -277,7 +309,13 @@ class CallForegroundService : Service() {
                     "BOOT",
                     "Failed to start foreground service on boot: $errSummary",
                 )
-                recordBootStatus(appCtx, "ระบบบล็อก FGS หลังบูต ($errSummary)")
+                recordBootStatus(
+                    appCtx,
+                    AppLang.tr(
+                        "ระบบบล็อก FGS หลังบูต ($errSummary)",
+                        "OS blocked FGS on boot ($errSummary)",
+                    ),
+                )
                 showBootFallbackNotification(appCtx)
                 false
             }
@@ -354,7 +392,10 @@ class CallForegroundService : Service() {
                 "p2pecho Background Standby",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "โหมดรอรับสายและข้อความเข้ารหัส PQ-Hybrid เบื้องหลังแบบเงียบ"
+                description = AppLang.tr(
+                    "โหมดรอรับสายและข้อความเข้ารหัส PQ-Hybrid เบื้องหลังแบบเงียบ",
+                    "Silent background standby for PQ-Hybrid calls and messages",
+                )
                 setShowBadge(false)
                 enableVibration(false)
                 setSound(null, null)
@@ -382,7 +423,10 @@ class CallForegroundService : Service() {
                 "p2pecho Incoming Calls",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "แจ้งเตือนสายเรียกเข้าแบบเต็มหน้าจอแม้ล็อกจออยู่"
+                description = AppLang.tr(
+                    "แจ้งเตือนสายเรียกเข้าแบบเต็มหน้าจอแม้ล็อกจออยู่",
+                    "Full-screen incoming call alerts even on the lock screen",
+                )
                 setShowBadge(true)
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 600, 600)
@@ -405,7 +449,10 @@ class CallForegroundService : Service() {
                 "p2pecho Direct Messages & Files",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่"
+                description = AppLang.tr(
+                    "แจ้งเตือนข้อความและไฟล์เข้ารหัส PQ-Hybrid 1:1 ที่ส่งเข้ามาใหม่",
+                    "Alerts for new encrypted 1:1 PQ-Hybrid messages and files",
+                )
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 220, 120, 220)
                 setShowBadge(true)
@@ -518,7 +565,11 @@ class CallForegroundService : Service() {
             }
             if (TalkEngineManager.inCall && isRunning) {
                 val activePeer = TalkEngineManager.activePeerName ?: "Peer"
-                updateCall(appCtx, activePeer, "📞 สายซ้อนจาก $callerName")
+                updateCall(
+                    appCtx,
+                    activePeer,
+                    AppLang.tr("📞 สายซ้อนจาก $callerName", "📞 Call waiting from $callerName"),
+                )
             }
         }
 
@@ -596,8 +647,15 @@ class CallForegroundService : Service() {
 
                 val notification = NotificationCompat.Builder(appCtx, INCOMING_CALL_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-                    .setContentTitle("📞 สายเรียกเข้า · $callerName")
-                    .setContentText("สายสนทนาเข้ารหัส PQ-Hybrid 1:1")
+                    .setContentTitle(
+                        AppLang.tr("📞 สายเรียกเข้า · $callerName", "📞 Incoming call · $callerName")
+                    )
+                    .setContentText(
+                        AppLang.tr(
+                            "สายสนทนาเข้ารหัส PQ-Hybrid 1:1",
+                            "Encrypted 1:1 PQ-Hybrid voice call",
+                        )
+                    )
                     .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setCategory(NotificationCompat.CATEGORY_CALL)
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -607,12 +665,12 @@ class CallForegroundService : Service() {
                     .setFullScreenIntent(fullScreenPending, true)
                     .addAction(
                         android.R.drawable.ic_menu_close_clear_cancel,
-                        "ปฏิเสธ",
+                        AppLang.tr("ปฏิเสธ", "Decline"),
                         rejectPending,
                     )
                     .addAction(
                         android.R.drawable.ic_menu_call,
-                        "รับสาย",
+                        AppLang.tr("รับสาย", "Answer"),
                         acceptPending,
                     )
                     .build()
@@ -693,6 +751,7 @@ class CallForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        AppLang.init(applicationContext)
         ensureNotificationChannels(applicationContext)
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -906,7 +965,13 @@ class CallForegroundService : Service() {
             if (initRes.isFailure) {
                 val msg = initRes.exceptionOrNull()?.message ?: "unknown init error"
                 DebugLogStore.log("BOOT", "ensureInitialized failed on restart: $msg")
-                recordBootStatus(applicationContext, "เริ่มต้น engine หลังรีบูตไม่สำเร็จ: $msg")
+                recordBootStatus(
+                    applicationContext,
+                    AppLang.tr(
+                        "เริ่มต้น engine หลังรีบูตไม่สำเร็จ: $msg",
+                        "Failed to initialize engine after reboot: $msg",
+                    ),
+                )
                 return@execute
             }
             val handle = TalkEngineManager.engineHandle
@@ -918,7 +983,13 @@ class CallForegroundService : Service() {
                     is NativeTalkBridge.JniResult.Ok -> {
                         TalkEngineManager.isListening = true
                         DebugLogStore.log("BOOT", "Standby listener active after restart")
-                        recordBootStatus(applicationContext, "พร้อมรับสายอัตโนมัติ (Listener ทำงานแล้ว)")
+                        recordBootStatus(
+                            applicationContext,
+                            AppLang.tr(
+                                "พร้อมรับสายอัตโนมัติ (Listener ทำงานแล้ว)",
+                                "Auto-standby ready (listener active)",
+                            ),
+                        )
                         TalkEngineManager.notifyNetworkChangeAsync(scheduler)
                         for (delayMs in longArrayOf(5_000L, 15_000L)) {
                             try {
@@ -933,7 +1004,13 @@ class CallForegroundService : Service() {
                     }
                     is NativeTalkBridge.JniResult.Err -> {
                         DebugLogStore.log("BOOT", "nativeStartListen failed on restart: ${listenRes.error}")
-                        recordBootStatus(applicationContext, "เปิด Listener หลังรีบูตไม่สำเร็จ: ${listenRes.error}")
+                        recordBootStatus(
+                            applicationContext,
+                            AppLang.tr(
+                                "เปิด Listener หลังรีบูตไม่สำเร็จ: ${listenRes.error}",
+                                "Failed to start listener after reboot: ${listenRes.error}",
+                            ),
+                        )
                     }
                 }
             }
@@ -1066,8 +1143,18 @@ class CallForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, STANDBY_CHANNEL_ID)
-            .setContentTitle("p2pecho · พร้อมรับสายและแชท (PQ-Hybrid)")
-            .setContentText("รอรับสายสนทนาและข้อความเข้ารหัส 1:1")
+            .setContentTitle(
+                AppLang.tr(
+                    "p2pecho · พร้อมรับสายและแชท (PQ-Hybrid)",
+                    "p2pecho · Ready for calls & chat (PQ-Hybrid)",
+                )
+            )
+            .setContentText(
+                AppLang.tr(
+                    "รอรับสายสนทนาและข้อความเข้ารหัส 1:1",
+                    "Listening for encrypted 1:1 voice calls and messages",
+                )
+            )
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

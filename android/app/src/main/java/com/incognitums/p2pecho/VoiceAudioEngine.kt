@@ -60,18 +60,30 @@ class VoiceAudioEngine(context: Context) {
                     Triple("🎧", "$base (Bluetooth)", base.take(10))
                 }
                 device.type == AudioDeviceInfo.TYPE_USB_HEADSET -> {
-                    val base = rawName.ifBlank { "หูฟัง USB" }
-                    Triple("🎧", "$base (USB)", "หูฟัง USB")
+                    val base = rawName.ifBlank { AppLang.tr("หูฟัง USB", "USB Headset") }
+                    Triple("🎧", "$base (USB)", AppLang.tr("หูฟัง USB", "USB"))
                 }
                 device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                     device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> {
-                    Triple("🎧", "หูฟังมีสาย", "หูฟังสาย")
+                    Triple(
+                        "🎧",
+                        AppLang.tr("หูฟังมีสาย", "Wired Headset"),
+                        AppLang.tr("หูฟังสาย", "Wired"),
+                    )
                 }
                 device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> {
-                    Triple("🔊", "ลำโพงเครื่อง", "ลำโพงเปิด")
+                    Triple(
+                        "🔊",
+                        AppLang.tr("ลำโพงเครื่อง", "Speakerphone"),
+                        AppLang.tr("ลำโพงเปิด", "Speaker"),
+                    )
                 }
                 else -> {
-                    Triple("📱", "หูแนบโทรศัพท์", "หูแนบ")
+                    Triple(
+                        "📱",
+                        AppLang.tr("หูแนบโทรศัพท์", "Earpiece"),
+                        AppLang.tr("หูแนบ", "Earpiece"),
+                    )
                 }
             }
         }
@@ -142,6 +154,11 @@ class VoiceAudioEngine(context: Context) {
     }
 
     private val appContext = context.applicationContext
+
+    init {
+        AppLang.init(appContext)
+    }
+
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
@@ -160,7 +177,7 @@ class VoiceAudioEngine(context: Context) {
     private var activeRouteType: Int = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
 
     @Volatile
-    private var activeRouteShortLabel: String = "ลำโพง"
+    private var activeRouteShortLabel: String = AppLang.tr("ลำโพง", "Speaker")
 
     @Volatile
     private var activeRouteIcon: String = "🔊"
@@ -351,8 +368,8 @@ class VoiceAudioEngine(context: Context) {
                 AudioRouteOption(
                     id = -1,
                     type = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
-                    label = "หูแนบโทรศัพท์",
-                    shortLabel = "หูแนบ",
+                    label = AppLang.tr("หูแนบโทรศัพท์", "Earpiece"),
+                    shortLabel = AppLang.tr("หูแนบ", "Earpiece"),
                     icon = "📱",
                     isSelected = !speakerOn.get() && bt == null && wired == null,
                 )
@@ -361,8 +378,8 @@ class VoiceAudioEngine(context: Context) {
                 AudioRouteOption(
                     id = -2,
                     type = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-                    label = "ลำโพงเครื่อง",
-                    shortLabel = "ลำโพงเปิด",
+                    label = AppLang.tr("ลำโพงเครื่อง", "Speakerphone"),
+                    shortLabel = AppLang.tr("ลำโพงเปิด", "Speaker"),
                     icon = "🔊",
                     isSelected = speakerOn.get(),
                 )
@@ -475,8 +492,11 @@ class VoiceAudioEngine(context: Context) {
         activeRouteType = outType
         when (outType) {
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> activeRouteLabelUpdate("🎧", "Bluetooth")
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> activeRouteLabelUpdate("🔊", "ลำโพงเปิด")
-            else -> activeRouteLabelUpdate("🔊", "ลำโพง")
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> activeRouteLabelUpdate(
+                "🔊",
+                AppLang.tr("ลำโพงเปิด", "Speaker"),
+            )
+            else -> activeRouteLabelUpdate("🔊", AppLang.tr("ลำโพง", "Speaker"))
         }
         applyPreferredInputDevice(activeRecorder, outType)
     }
