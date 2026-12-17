@@ -1,6 +1,6 @@
 # p2pecho — Specification (v1.0-beta)
 
-**Status:** `v0.3.0` Released (`Phase 2` & `Phase 2B` Privacy / Daily-Driver Pack Complete on `main`)  
+**Status:** `v0.4.0` Released (`Phase 2` Complete on `main` — Private Profiles, Dual-Standby, At-Rest Encryption & Distribution Pack)  
 **Repository:** `https://github.com/incognitums/p2pecho`  
 **Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
 **License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
@@ -177,14 +177,14 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] Dual-mode Foreground Service background standby + lock-screen wakeup + `NetworkCallback` recovery + live relay health badge.
 - [x] Public GPL-3.0-or-later repository & `v0.1.0-beta` GitHub Release.
 
-### Phase 2 — Hardening, Codec Optimization & Multi-Platform Roadmap — **IN PROGRESS (Core Milestones Complete on `main`)**
+### Phase 2 — Hardening, Codec Optimization & Distribution Pack — **DONE (`v0.4.0`)**
 - [x] **Release Keystore Signing & GitHub Actions CI (`ORDER-Q`):** Env/properties release signing (unsigned fallback, zero debug-key fallback), R8 ProGuard rules, `scripts/gen-release-keystore.ps1`, `docs/RELEASE_SIGNING.md`, and `.github/workflows/ci-release.yml` (`SHA256SUMS.txt` + tagged releases).
 - [x] **Opus 20 ms Voice Codec (`ORDER-R`):** Pure-Rust `rusty-opus 1.2.1` (`24 kbps`, in-band FEC + native PLC) integrated into `CallSession`/`TalkEngine` with backward-compatible `RING`/`ACCEPT` negotiation for `v0.1.0-beta` peers.
 - [x] **Boot / Package-Update Auto-Start (`ORDER-P`):** `BootReceiver` (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`), cold-start identity/preference guards in `CallForegroundService`, and Advanced UI toggle.
 - [x] **OEM Auto-Launch Guidance & Cold-Boot Hardening (`ORDER-S`):** Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network listener recovery, `BOOT_COUNT` missed-boot banner, and device-specific OEM setup guide.
 - [x] **Bilingual EN/TH UI (`ORDER-T1` / `ORDER-T2`):** `AppLang` manager (`Auto` / `TH` / `EN`), top header & Advanced switcher, and full translation of all 8 Android Kotlin files.
 - [x] **Phase 2B / `v0.3.0` Privacy & Daily-Driver Pack (`ORDER-U` / `ORDER-V` / `ORDER-W` + In-App Missed Calls):** Encrypted `.p2pecho-backup` export/import, Biometric/PIN app lock & `FLAG_SECURE`, disappearing message pruning & joint safety number check, custom `iroh-relay` URL (`relay_config.json`), missed-call notifications with quick actions plus in-app banner/badges/chat timeline history, opt-in manual GitHub update check, and Obtainium manifest (`docs/obtainium-p2pecho.json`).
-- [x] **Post-`v0.3.0` Hardening & Distribution Prep on `main`:** Proximity/AudioFocus/AGC + completed call log + auto EXIF strip, at-rest storage encryption (`contacts.json` `P2PECHO_CT1\x01` + per-line `ENC1.` `chats/*.jsonl`), reply/delete/search/mute/block/quick lock, isolated Private Profiles (Virtual Crypto SIM) + optional Dual-Standby watch (SIM 1 / SIM 2), 3-tab Settings UI, self-hosted `iroh-relay` Docker kit (`deploy/iroh-relay/`), and Fastlane metadata (`fastlane/metadata/android/{en-US,th}/`).
+- [x] **`v0.4.0` Release — Hardening, Profiles, Dual-Standby & Distribution Pack (`ORDER-X`–`ORDER-AB`):** Proximity/AudioFocus/AGC + completed call log + auto EXIF strip, at-rest storage encryption (`contacts.json` `P2PECHO_CT1\x01` + per-line `ENC1.` `chats/*.jsonl`), reply/delete/search/mute/block/quick lock, isolated Private Profiles (Virtual Crypto SIM) + optional Dual-Standby watch (SIM 1 / SIM 2 independent), 3-tab Settings UI, self-hosted `iroh-relay` Docker kit (`deploy/iroh-relay/`), and Fastlane metadata (`fastlane/metadata/android/{en-US,th}/`).
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client and encrypted multi-party rooms.
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 

@@ -14,7 +14,7 @@ Always verify file integrity and the signing certificate before installing:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-apksigner verify --print-certs p2pecho-android-0.3.0-arm64-v8a-release.apk
+apksigner verify --print-certs p2pecho-android-0.4.0-arm64-v8a-release.apk
 ```
 
 Expected official release certificate fingerprint (`v0.2.0+`):

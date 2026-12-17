@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
-  <img src="https://img.shields.io/badge/Version-v0.3.0-10B981.svg" alt="Version: v0.3.0" />
+  <img src="https://img.shields.io/badge/Version-v0.4.0-10B981.svg" alt="Version: v0.4.0" />
   <img src="https://img.shields.io/badge/Rust-Core-black.svg" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Android-arm64--v8a-green.svg" alt="Android arm64-v8a" />
   <img src="https://img.shields.io/badge/Crypto-X25519%20%2B%20ML--KEM--768-10B981.svg" alt="PQ-Hybrid E2EE" />
@@ -18,7 +18,7 @@
 
 ---
 
-## Features / ความสามารถหลัก (`v0.3.0`)
+## Features / ความสามารถหลัก (`v0.4.0`)
 
 - **Post-Quantum Hybrid E2EE from Day 1:**
   - Key exchange: **`X25519 + ML-KEM-768 (FIPS 203) + 256-bit PSK`**
@@ -27,18 +27,23 @@
 - **Pure-Rust Opus 20 ms VoIP Voice & Call Controls:**
   - Compressed with pure-Rust **`rusty-opus 1.2.1`** (`16 kHz` mono VoIP @ `24 kbps`, in-band FEC + native Opus PLC, ARM NEON on `arm64-v8a`), saving **~8–10x cellular bandwidth** on 4G/5G while automatically falling back to `pcm16-passthrough` for `v0.1.0-beta` peers.
   - Runs over **QUIC Unreliable Datagrams (RFC 9221)** to avoid TCP head-of-line blocking, with automatic `VOICE_STREAM` fallback.
-  - **Call Waiting** banner with reject / switch-call support, plus **Audio Output & Mic Picker** (`🎧 Bluetooth/AirPods`, `USB-C`, `Wired`, `📱 Earpiece`, `🔊 Speaker`) with `AudioRecord.preferredDevice` mic binding.
+  - **Call Waiting** banner with reject / switch-call support, **Proximity screen-off WakeLock** for earpiece calls, **AudioFocus** pause/resume, **AGC**, **Audio Output & Mic Picker** (`🎧 Bluetooth/AirPods`, `USB-C`, `Wired`, `📱 Earpiece`, `🔊 Speaker`) with `AudioRecord.preferredDevice` mic binding, and **Completed Call Log** timeline pills in 1:1 chat.
+- **Isolated Private Profiles ("Virtual Crypto SIM") & Optional Dual-Standby Watch:**
+  - Create up to 8 isolated profiles with separate identity keys, contacts, chat history, custom relays, and optional per-profile passphrase.
+  - Optional session-only **Dual-Standby Watch** (`1 Active + 1 Standby`, OFF by default) with independent SIM 1 / SIM 2 standby controls, quick toggle pill & Settings Switch, atomic handle-swap answer, and honest shared-IP privacy notice.
 - **Direct 1:1 Encrypted Chat & Streaming File Transfer (No Ringing Required):**
-  - Send UTF-8 messages, quick emoji picker, camera photos, gallery images, documents, and **AAC Voice Notes (`🎙️`)**.
+  - Send UTF-8 messages, **Reply/Quote**, **single-message delete**, **inline in-memory search (`🔍`)**, quick emoji picker, camera photos, gallery images (**automatic EXIF stripping** on `.jpg`/`.png`/`.webp` before send), documents, and **AAC Voice Notes (`🎙️`)**.
   - **Streaming File Transfer** (`<= 64 KiB` chunks, constant RAM, end-to-end **SHA-256** verification) + offline outbox with automatic flush on network recovery.
-  - **LINE-style Unified Chat UI** with inline previews, in-app zoomable image viewer + quick draw/annotate-and-reply, inline audio player, and return-to-call banner during active calls.
-- **Boot Auto-Start, OEM Setup Guidance & Bilingual UI:**
-  - **Boot & Package-Update Auto-Start (`BootReceiver`):** Resumes standby listening after reboot/app update (Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network recovery, and `BOOT_COUNT` missed-boot detection).
-  - **In-App Background & Auto-Launch Guide:** Detects unconfigured OEM power controls (Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, Samsung) and shows an actionable setup checklist.
+  - **LINE-style Unified Chat UI** with inline previews, in-app zoomable image viewer + quick draw/annotate-and-reply, inline audio player, per-peer Mute/Block/Rename, and return-to-call banner during active calls.
+- **3-Tab UI (`Contacts` | `My QR` | `Settings`), Boot Auto-Start & Bilingual EN/TH:**
+  - Dedicated **Settings** tab organized into Privacy & Security, Background & Standby, Profile Backup & Storage, App & Updates, and collapsible Advanced & Diagnostics, keeping **My QR** focused cleanly on pairing identity.
+  - **Boot & Package-Update Auto-Start (`BootReceiver`):** Resumes standby listening after reboot/app update (Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network recovery, and `BOOT_COUNT` missed-boot detection) plus OEM Auto-Launch guidance.
   - **Bilingual EN / TH UI (`AppLang`):** Supports `Auto` (system locale), `English (EN)`, and `ไทย (TH)` with a 1-tap `🌐` switcher across all screens, dialogs, and notifications.
-  - **Live Network/Relay Badge, Custom Relay & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`), self-hosted custom `iroh-relay` URL configuration (`Settings → Advanced & Diagnostics`, see [`deploy/iroh-relay/README.md`](deploy/iroh-relay/README.md)), opt-in manual GitHub release check, and privacy-safe 500-line diagnostics log.
-- **Encrypted Backup & Atomic Restore (`.p2pecho-backup`):** Export and restore identity keys, contacts, and optional chat history protected with `scrypt` + `AES-256-GCM` via Android SAF.
-- **On-Device Privacy Hardening:** Biometric/PIN App Lock with `FLAG_SECURE` screen protection, per-contact disappearing messages, clear chat history, and joint Safety Number verification.
+  - **Live Network/Relay Badge, Self-Hosted Custom Relay & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`), self-hosted custom `iroh-relay` URL configuration (`Settings → Advanced & Diagnostics`, see [`deploy/iroh-relay/README.md`](deploy/iroh-relay/README.md)), opt-in manual GitHub release check, and privacy-safe 500-line diagnostics log.
+- **At-Rest Storage Encryption & `.p2pecho-backup` Export/Restore:**
+  - Encrypts local `contacts.json` (`P2PECHO_CT1\x01`) and per-line `chats/*.jsonl` (`ENC1.` peer-bound `AES-256-GCM`) via HKDF-SHA256 derived storage key with transparent auto-migration.
+  - Export and atomically restore identity keys, contacts, and optional chat history as `.p2pecho-backup` (`scrypt` + `AES-256-GCM`) via Android SAF.
+- **On-Device Privacy Hardening:** Biometric/PIN App Lock with `🔒` Quick Lock & `FLAG_SECURE` screen protection, per-contact disappearing messages, clear chat history, and joint Safety Number verification.
 - **Missed Call Notifications & In-App History:** Missed-call notifications (`📞 Call Back`, `💬 Message`), plus in-app missed-call banner, unread contact badges, and persisted chat timeline entries (while suppressing alerts on local declines).
 - **Signed Release APKs & Automated CI:**
   - R8-minified ~6.2 MB release APKs with reproducible GitHub Actions builds, `SHA256SUMS.txt`, and `apksigner` verification ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
@@ -49,17 +54,17 @@
 
 ## Security & Release Notice
 
-`p2pecho` is currently at **`v0.3.0`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`) and pass the automated E2E/negative test suite (`cargo test`, `41/41`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
+`p2pecho` is currently at **`v0.4.0`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`, `scrypt`) and pass the automated E2E/negative test suite (`cargo test`, `51/51`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
 
 ---
 
-## Android Quick Start (`v0.3.0`)
+## Android Quick Start (`v0.4.0`)
 
-1. **Upgrading from `v0.2.0` / `v0.1.0-beta`:** If you are already on a signed `v0.2.0+` release APK, you can **upgrade to `v0.3.0` in-place** while preserving data. Because `v0.1.0-beta` used a debug signing key, uninstall `v0.1.0-beta` once (or export a `.p2pecho-backup` first on newer builds) before installing the signed release APK.
+1. **Upgrading from `v0.3.0` / `v0.2.0`:** If you are already on a signed `v0.2.0+` release APK, you can **upgrade to `v0.4.0` in-place** while preserving existing data (plaintext `contacts.json` and `chats/*.jsonl` from `v0.3.0` auto-migrate transparently to encrypted at-rest storage on startup). Because `v0.1.0-beta` used a debug signing key, uninstall `v0.1.0-beta` once before installing the signed release APK.
 2. **Verify your download** (recommended):
    ```bash
    sha256sum -c SHA256SUMS.txt
-   apksigner verify --print-certs p2pecho-android-0.3.0-arm64-v8a-release.apk
+   apksigner verify --print-certs p2pecho-android-0.4.0-arm64-v8a-release.apk
    ```
    Confirm that `Signer #1 certificate SHA-256 digest` matches the official `p2pecho` release signing key:
    - **SHA-256 (`apksigner`):** `4e403797f416466de8f893170f9fc0cf030ca8e093b888b8880ab3a93b65a0ae`
