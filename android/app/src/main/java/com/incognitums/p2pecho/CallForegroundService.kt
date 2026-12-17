@@ -1192,7 +1192,7 @@ class CallForegroundService : Service() {
             ACTION_HANGUP -> {
                 dismissIncomingCallAlert(applicationContext)
                 TalkEngineManager.hangupActiveCall(applicationContext)
-                return if (TalkEngineManager.isListening) {
+                return if (TalkEngineManager.hasAnyActiveListener()) {
                     enterStandbyMode()
                 } else {
                     shutdownServiceCompletely()
@@ -1216,7 +1216,7 @@ class CallForegroundService : Service() {
                 TalkEngineManager.onExternalHangupCallback?.invoke()
                 return if (TalkEngineManager.inCall) {
                     START_STICKY
-                } else if (TalkEngineManager.isListening) {
+                } else if (TalkEngineManager.hasAnyActiveListener()) {
                     enterStandbyMode()
                 } else {
                     shutdownServiceCompletely()
@@ -1232,12 +1232,16 @@ class CallForegroundService : Service() {
                 if (TalkEngineManager.inCall) {
                     return START_STICKY
                 }
-                return shutdownServiceCompletely()
+                return if (TalkEngineManager.hasAnyActiveListener()) {
+                    enterStandbyMode()
+                } else {
+                    shutdownServiceCompletely()
+                }
             }
 
             ACTION_STOP_CALL -> {
                 dismissIncomingCallAlert(applicationContext)
-                return if (TalkEngineManager.isListening) {
+                return if (TalkEngineManager.hasAnyActiveListener()) {
                     enterStandbyMode()
                 } else {
                     shutdownServiceCompletely()
@@ -1256,7 +1260,20 @@ class CallForegroundService : Service() {
                 return enterActiveCallMode(peerName, subtitle)
             }
 
-            ACTION_START_STANDBY, ACTION_BOOT_START_STANDBY -> {
+            ACTION_START_STANDBY -> {
+                if (TalkEngineManager.inCall) {
+                    val peerName = TalkEngineManager.activePeerName ?: "Peer"
+                    return enterActiveCallMode(peerName, "🔒 X25519+ML-KEM-768 · Active Call")
+                }
+                if (isStandbyDesired(applicationContext) &&
+                    (TalkEngineManager.engineHandle == 0L || !TalkEngineManager.isListening)
+                ) {
+                    ensureEngineListeningOnRestart()
+                }
+                return enterStandbyMode()
+            }
+
+            ACTION_BOOT_START_STANDBY -> {
                 if (TalkEngineManager.inCall) {
                     val peerName = TalkEngineManager.activePeerName ?: "Peer"
                     return enterActiveCallMode(peerName, "🔒 X25519+ML-KEM-768 · Active Call")
@@ -1338,7 +1355,7 @@ class CallForegroundService : Service() {
         stopEventPoller()
         dismissIncomingCallAlert(applicationContext)
         dismissStandbyIncomingCallAlert(applicationContext)
-        TalkEngineManager.stopStandbyWatch(applicationContext)
+        TalkEngineManager.stopStandbyWatch(applicationContext, syncService = false)
         releaseCallWakeLock()
         releaseWifiLock()
         stopForegroundCompat()
@@ -1548,8 +1565,13 @@ class CallForegroundService : Service() {
             null
         }
         val appTitle = when {
-            standbyMeta != null ->
+            TalkEngineManager.isListening && standbyMeta != null ->
                 "p2pecho [${ProfileStore.displayLabel(activeMeta)} + 📡 ${ProfileStore.displayLabel(standbyMeta)}]"
+            !TalkEngineManager.isListening && standbyMeta != null ->
+                AppLang.tr(
+                    "p2pecho [📡 เฝ้ารอสาย: ${ProfileStore.displayLabel(standbyMeta)}]",
+                    "p2pecho [📡 Watching: ${ProfileStore.displayLabel(standbyMeta)}]",
+                )
             activeMeta.id != ProfileStore.DEFAULT_PROFILE_ID ->
                 "p2pecho [${ProfileStore.displayLabel(activeMeta)}]"
             else ->

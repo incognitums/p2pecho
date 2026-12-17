@@ -65,6 +65,7 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -289,6 +290,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var quickLockBadge: TextView
     private lateinit var langSwitchBadge: TextView
     private lateinit var profileSwitchPill: TextView
+    private lateinit var standbyWatchPill: TextView
+    private lateinit var dualStandbySwitch: Switch
+    private lateinit var dualStandbySwitchDesc: TextView
+    private var isUpdatingDualStandbySwitch: Boolean = false
     private lateinit var standbyIncomingBanner: LinearLayout
     private lateinit var standbyIncomingBannerText: TextView
     private lateinit var standbyIncomingAcceptBtn: Button
@@ -1130,8 +1135,14 @@ class MainActivity : AppCompatActivity() {
                         updateListenBadgeUi()
                         refreshNetworkHealthAsync(forceNotifyChange = nextEnable)
                         toast(
-                            if (nextEnable) AppLang.tr("เปิดโหมดพร้อมรับสายแล้ว", "Standby mode enabled")
-                            else AppLang.tr("ปิดรับสายชั่วคราว", "Standby paused"),
+                            when {
+                                nextEnable -> AppLang.tr("เปิดโหมดพร้อมรับสายแล้ว", "Standby mode enabled")
+                                TalkEngineManager.standbyProfileId != null -> AppLang.tr(
+                                    "ปิดรับสายซิมหลักชั่วคราว (ซิมรองยังเฝ้ารอสายอยู่)",
+                                    "Active SIM paused (Watching profile stays active)",
+                                )
+                                else -> AppLang.tr("ปิดรับสายชั่วคราว", "Standby paused")
+                            }
                         )
                     }
                     is NativeTalkBridge.JniResult.Err -> {
@@ -1412,6 +1423,14 @@ class MainActivity : AppCompatActivity() {
         headerRow.addView(listenStatusBadge)
         mainHomeLayout.addView(headerRow)
 
+        val profileBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
         profileSwitchPill = TextView(this).apply {
             textSize = 12f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -1422,13 +1441,37 @@ class MainActivity : AppCompatActivity() {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
+                0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(10) }
+                1f,
+            ).apply { marginEnd = dp(6) }
             setOnClickListener { showProfileManagerDialog() }
         }
+        standbyWatchPill = TextView(this).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_SUBTEXT)
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                if (TalkEngineManager.standbyProfileId != null) {
+                    stopStandbyWatchAsync()
+                } else {
+                    handleEnableStandbyWatchRequest()
+                }
+            }
+        }
         updateProfileSwitchPillUi()
-        mainHomeLayout.addView(profileSwitchPill)
+        profileBarRow.addView(profileSwitchPill)
+        profileBarRow.addView(standbyWatchPill)
+        mainHomeLayout.addView(profileBarRow)
 
         standbyIncomingBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1550,6 +1593,7 @@ class MainActivity : AppCompatActivity() {
             refreshReceivedStorageStatsAsync()
             refreshCustomRelayLabelAsync()
             updateNetworkAndDebugUi()
+            updateDualStandbyUi()
             updateSettingsProfileScopeLabels()
         }
     }
@@ -2980,6 +3024,54 @@ class MainActivity : AppCompatActivity() {
             allProfilesBadge,
             isProfileScoped = false,
         )
+        val dualStandbyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 10)
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
+        val dualStandbyCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(10) }
+        }
+        val dualStandbyTitleTv = TextView(this).apply {
+            text = AppLang.tr("📡 เฝ้ารอสายโปรไฟล์รอง (Dual-Standby)", "📡 Dual-Standby Watch")
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+        }
+        dualStandbySwitchDesc = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(COL_SUBTEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) }
+        }
+        dualStandbyCol.addView(dualStandbyTitleTv)
+        dualStandbyCol.addView(dualStandbySwitchDesc)
+        dualStandbySwitch = Switch(this).apply {
+            setOnCheckedChangeListener { _, isChecked ->
+                if (isUpdatingDualStandbySwitch) return@setOnCheckedChangeListener
+                if (!isChecked) {
+                    stopStandbyWatchAsync()
+                } else {
+                    isUpdatingDualStandbySwitch = true
+                    dualStandbySwitch.isChecked = false
+                    isUpdatingDualStandbySwitch = false
+                    handleEnableStandbyWatchRequest()
+                }
+            }
+        }
+        dualStandbyRow.addView(dualStandbyCol)
+        dualStandbyRow.addView(dualStandbySwitch)
+        backgroundCard.addView(dualStandbyRow)
+
         val batteryOptBtn = makeActionButton(
             AppLang.tr("🔋 ตั้งค่าทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)", "🔋 Background & Battery Setup"),
             COL_SURFACE_ALT,
@@ -3342,6 +3434,7 @@ class MainActivity : AppCompatActivity() {
         advCard.addView(advancedContentContainer)
         col.addView(advCard)
 
+        updateDualStandbyUi()
         updateSettingsProfileScopeLabels()
         refreshReceivedStorageStatsAsync()
         scroll.addView(col)
@@ -9804,22 +9897,108 @@ class MainActivity : AppCompatActivity() {
             ProfileStore.getStateDir(applicationContext, active.id)
         )
         val lockBadge = if (isLocked) " 🔐" else ""
+        profileSwitchPill.text = AppLang.tr(
+            "${active.icon} $label$lockBadge · สลับ ▾",
+            "${active.icon} $label$lockBadge · Switch ▾",
+        )
+        updateDualStandbyUi()
+        updateSettingsProfileScopeLabels()
+    }
+
+    private fun updateDualStandbyUi() {
+        val profiles = ProfileStore.listProfiles(applicationContext)
         val sProfileId = TalkEngineManager.standbyProfileId
         val standbyMeta = if (!sProfileId.isNullOrBlank()) {
-            ProfileStore.listProfiles(applicationContext).firstOrNull { it.id == sProfileId }
+            profiles.firstOrNull { it.id == sProfileId }
         } else {
             null
         }
-        if (standbyMeta != null) {
-            val standbyLabel = ProfileStore.displayLabel(standbyMeta)
-            profileSwitchPill.text = "${active.icon} $label$lockBadge + 📡 $standbyLabel ▾"
-        } else {
-            profileSwitchPill.text = AppLang.tr(
-                "${active.icon} $label$lockBadge · สลับโปรไฟล์ ▾",
-                "${active.icon} $label$lockBadge · Switch ▾",
-            )
+        if (::standbyWatchPill.isInitialized) {
+            if (standbyMeta != null) {
+                val standbyLabel = ProfileStore.displayLabel(standbyMeta)
+                standbyWatchPill.text = AppLang.tr("📡 เฝ้า: $standbyLabel", "📡 Watch: $standbyLabel")
+                standbyWatchPill.setTextColor(COL_EMERALD)
+                standbyWatchPill.background = pillDrawable(COL_EMERALD_BG, COL_EMERALD)
+            } else {
+                standbyWatchPill.text = AppLang.tr("📡 เฝ้า: ปิด", "📡 Watch: OFF")
+                standbyWatchPill.setTextColor(COL_SUBTEXT)
+                standbyWatchPill.background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            }
         }
-        updateSettingsProfileScopeLabels()
+        if (::dualStandbySwitch.isInitialized && ::dualStandbySwitchDesc.isInitialized) {
+            isUpdatingDualStandbySwitch = true
+            dualStandbySwitch.isChecked = (standbyMeta != null)
+            isUpdatingDualStandbySwitch = false
+            if (standbyMeta != null) {
+                val standbyLabel = ProfileStore.displayLabel(standbyMeta)
+                dualStandbySwitchDesc.setTextColor(COL_EMERALD)
+                dualStandbySwitchDesc.text = AppLang.tr(
+                    "กำลังเฝ้า: ${standbyMeta.icon} $standbyLabel (แยกอิสระจากซิมหลัก)",
+                    "Watching: ${standbyMeta.icon} $standbyLabel (independent from active SIM)",
+                )
+            } else if (profiles.size > 1) {
+                dualStandbySwitchDesc.setTextColor(COL_SUBTEXT)
+                dualStandbySwitchDesc.text = AppLang.tr(
+                    "ปิดอยู่ · เปิดสวิตช์เพื่อรับสาย/แชทจากโปรไฟล์รองพร้อมกัน",
+                    "OFF · Turn on to stay reachable on a 2nd profile",
+                )
+            } else {
+                dualStandbySwitchDesc.setTextColor(COL_SUBTEXT)
+                dualStandbySwitchDesc.text = AppLang.tr(
+                    "ต้องสร้างโปรไฟล์ที่ 2 ก่อนใช้งาน",
+                    "Create a 2nd profile first to enable",
+                )
+            }
+        }
+    }
+
+    private fun stopStandbyWatchAsync() {
+        worker.execute {
+            TalkEngineManager.stopStandbyWatch(applicationContext)
+            runOnUiThread {
+                updateProfileSwitchPillUi()
+                refreshStandbyIncomingBanner()
+                toast(AppLang.tr("ปิดการเฝ้ารอสายสำรองแล้ว", "Standby watch stopped"))
+            }
+        }
+    }
+
+    private fun handleEnableStandbyWatchRequest() {
+        if (TalkEngineManager.inCall) {
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถเปลี่ยนการเฝ้ารอสายขณะกำลังโทรได้",
+                    "Cannot change standby watch during a call",
+                )
+            )
+            return
+        }
+        val activeId = ProfileStore.getActiveProfileId(applicationContext)
+        val others = ProfileStore.listProfiles(applicationContext).filter { it.id != activeId }
+        if (others.isEmpty()) {
+            toast(
+                AppLang.tr(
+                    "สร้างโปรไฟล์ที่ 2 ก่อนเปิดโหมดเฝ้ารอสาย (Dual-Standby)",
+                    "Create a 2nd profile first to enable Dual-Standby",
+                )
+            )
+            showProfileManagerDialog()
+            return
+        }
+        if (others.size == 1) {
+            confirmEnableStandbyWatch(others[0])
+            return
+        }
+        val labels = others.map { "${it.icon} ${ProfileStore.displayLabel(it)}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("เลือกโปรไฟล์ที่จะเฝ้ารอสาย", "Choose Profile to Watch"))
+            .setItems(labels) { _, which ->
+                if (which in others.indices) {
+                    confirmEnableStandbyWatch(others[which])
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
     }
 
     private fun refreshStandbyIncomingBanner() {

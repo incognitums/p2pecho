@@ -346,6 +346,8 @@ object TalkEngineManager {
     @Volatile
     var isListening: Boolean = false
 
+    fun hasAnyActiveListener(): Boolean = isListening || standbyEngineHandle != 0L
+
     @Volatile
     var inCall: Boolean = false
 
@@ -1210,8 +1212,10 @@ object TalkEngineManager {
             // Fast O(1) swap if target profile is already unlocked and running in standby
             if (!inCall && standbyEngineHandle != 0L && targetProfileId == standbyProfileId) {
                 var swappedHandle = 0L
+                var demotedNeedsListenHandle = 0L
                 synchronized(pollLock) {
                     if (!inCall && standbyEngineHandle != 0L && targetProfileId == standbyProfileId) {
+                        val wasActiveListening = isListening
                         val oldActiveHandle = engineHandle
                         val oldActiveProfileId = activeProfileId
                         val newActiveHandle = standbyEngineHandle
@@ -1219,6 +1223,9 @@ object TalkEngineManager {
                         activeProfileId = targetProfileId
                         standbyEngineHandle = oldActiveHandle
                         standbyProfileId = if (oldActiveHandle != 0L) oldActiveProfileId else null
+                        if (!wasActiveListening && oldActiveHandle != 0L) {
+                            demotedNeedsListenHandle = oldActiveHandle
+                        }
                         swapUnreadMapsLocked()
                         pendingIncomingCaller = null
                         pendingIncomingFingerprint = null
@@ -1233,6 +1240,12 @@ object TalkEngineManager {
                         isListening = true
                         isProfileLockedByPassphrase = false
                         swappedHandle = newActiveHandle
+                    }
+                }
+                if (demotedNeedsListenHandle != 0L) {
+                    try {
+                        NativeTalkBridge.nativeStartListen(demotedNeedsListenHandle)
+                    } catch (_: Exception) {
                     }
                 }
                 if (swappedHandle != 0L) {
@@ -1606,14 +1619,18 @@ object TalkEngineManager {
             }
         }
         DebugLogStore.log("STBY", "Dual-standby watch started for profile=$targetProfileId")
-        CallForegroundService.refreshStandbyNotification(appCtx)
+        if (CallForegroundService.isRunning) {
+            CallForegroundService.refreshStandbyNotification(appCtx)
+        } else {
+            CallForegroundService.startStandby(appCtx)
+        }
         onStandbyStateChangedCallback?.let { cb ->
             mainHandler.post { cb.invoke() }
         }
         return ProfileInitResult.Unlocked(IdentitySummary.fromJson(unlocked.data), targetProfileId)
     }
 
-    fun stopStandbyWatch(context: Context) {
+    fun stopStandbyWatch(context: Context, syncService: Boolean = true) {
         val appCtx = context.applicationContext
         var oldStandby = 0L
         synchronized(lock) {
@@ -1639,7 +1656,13 @@ object TalkEngineManager {
             }
             DebugLogStore.log("STBY", "Dual-standby watch stopped")
         }
-        CallForegroundService.refreshStandbyNotification(appCtx)
+        if (syncService) {
+            if (!inCall && !hasAnyActiveListener()) {
+                CallForegroundService.stopStandby(appCtx)
+            } else {
+                CallForegroundService.refreshStandbyNotification(appCtx)
+            }
+        }
         onStandbyStateChangedCallback?.let { cb ->
             mainHandler.post { cb.invoke() }
         }
