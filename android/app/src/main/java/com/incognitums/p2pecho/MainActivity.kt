@@ -113,6 +113,9 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_AUTO_ACCEPT = "auto_accept_incoming"
         const val ACTION_SHOW_INCOMING = "com.incognitums.p2pecho.ACTION_SHOW_INCOMING"
         const val ACTION_ACCEPT_INCOMING = "com.incognitums.p2pecho.ACTION_ACCEPT_INCOMING"
+        const val ACTION_SWITCH_ACCEPT_STANDBY = "com.incognitums.p2pecho.ACTION_SWITCH_ACCEPT_STANDBY"
+        const val ACTION_SWITCH_TO_PROFILE = "com.incognitums.p2pecho.ACTION_SWITCH_TO_PROFILE"
+        const val EXTRA_TARGET_PROFILE_ID = "extra_target_profile_id"
 
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif")
         private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "wav", "opus")
@@ -279,6 +282,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var quickLockBadge: TextView
     private lateinit var langSwitchBadge: TextView
     private lateinit var profileSwitchPill: TextView
+    private lateinit var standbyIncomingBanner: LinearLayout
+    private lateinit var standbyIncomingBannerText: TextView
+    private lateinit var standbyIncomingAcceptBtn: Button
+    private lateinit var standbyIncomingRejectBtn: Button
+    private var pendingSwitchProfileId: String? = null
+    private var pendingSwitchAcceptStandby: Boolean = false
     private lateinit var languageSettingBtn: Button
     private lateinit var appLockSettingBtn: Button
     private lateinit var screenSecuritySettingBtn: Button
@@ -809,6 +818,36 @@ class MainActivity : AppCompatActivity() {
                 syncCallControlsUi()
             }
         }
+        TalkEngineManager.onStandbyStateChangedCallback = {
+            if (!isDestroyed) {
+                runOnUiThread {
+                    updateProfileSwitchPillUi()
+                    refreshStandbyIncomingBanner()
+                }
+            }
+        }
+        TalkEngineManager.onStandbyIncomingCallCallback = { _, _, _ ->
+            if (!isDestroyed) {
+                runOnUiThread {
+                    refreshStandbyIncomingBanner()
+                }
+            }
+        }
+        TalkEngineManager.onStandbyIncomingEndedCallback = {
+            if (!isDestroyed) {
+                runOnUiThread {
+                    refreshStandbyIncomingBanner()
+                }
+            }
+        }
+        TalkEngineManager.onStandbyProfileSwappedCallback = { _, _ ->
+            if (!isDestroyed) {
+                runOnUiThread {
+                    updateProfileSwitchPillUi()
+                    refreshStandbyIncomingBanner()
+                }
+            }
+        }
 
         initializeEngineAsync()
     }
@@ -834,6 +873,8 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(networkStatusPoller)
         mainHandler.post(networkStatusPoller)
         updateListenBadgeUi()
+        updateProfileSwitchPillUi()
+        refreshStandbyIncomingBanner()
         updateNetworkAndDebugUi()
         refreshBackgroundSetupBanner()
         if (::bootStatusText.isInitialized) {
@@ -905,6 +946,10 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.onCallLogRecordedCallback = null
         TalkEngineManager.onAudioFocusInterruptedCallback = null
         TalkEngineManager.setOnAudioRouteChangedListener(null)
+        TalkEngineManager.onStandbyStateChangedCallback = null
+        TalkEngineManager.onStandbyIncomingCallCallback = null
+        TalkEngineManager.onStandbyIncomingEndedCallback = null
+        TalkEngineManager.onStandbyProfileSwappedCallback = null
         activeAddFriendDialog?.dismiss()
         worker.shutdown()
         controlExecutor.shutdown()
@@ -1377,6 +1422,60 @@ class MainActivity : AppCompatActivity() {
         }
         updateProfileSwitchPillUi()
         mainHomeLayout.addView(profileSwitchPill)
+
+        standbyIncomingBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(0xFF1E293B.toInt(), COL_AMBER, 12)
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
+        standbyIncomingBannerText = TextView(this).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        standbyIncomingAcceptBtn = Button(this).apply {
+            text = AppLang.tr("📞 สลับและรับ", "📞 Switch & Answer")
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = pillDrawable(COL_EMERALD, COL_EMERALD)
+            minHeight = dp(32)
+            minimumHeight = dp(32)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener { performSwitchAndAcceptStandbyCall() }
+        }
+        standbyIncomingRejectBtn = Button(this).apply {
+            text = "✕"
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = pillDrawable(COL_DANGER, COL_DANGER)
+            minWidth = dp(32)
+            minimumWidth = dp(32)
+            minHeight = dp(32)
+            minimumHeight = dp(32)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { TalkEngineManager.rejectStandbyIncomingCall(applicationContext) }
+        }
+        standbyIncomingBanner.addView(standbyIncomingBannerText)
+        standbyIncomingBanner.addView(standbyIncomingAcceptBtn)
+        standbyIncomingBanner.addView(standbyIncomingRejectBtn)
+        mainHomeLayout.addView(standbyIncomingBanner)
 
         // 2-Tab Navigation Bar: รายชื่อ | QR ของฉัน
         val tabBar = LinearLayout(this).apply {
@@ -4158,6 +4257,25 @@ class MainActivity : AppCompatActivity() {
         if (intent == null) return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val action = intent.action
+        if (action == ACTION_SWITCH_ACCEPT_STANDBY) {
+            intent.action = null
+            intent.removeExtra(EXTRA_TARGET_PROFILE_ID)
+            intent.removeExtra(EXTRA_INCOMING_CALLER)
+            intent.removeExtra(EXTRA_INCOMING_FP)
+            applyLockScreenWakeupFlags()
+            pendingSwitchAcceptStandby = true
+            return
+        }
+        val targetPid = intent.getStringExtra(EXTRA_TARGET_PROFILE_ID)
+        if (action == ACTION_SHOW_INCOMING && !targetPid.isNullOrBlank()) {
+            intent.action = null
+            intent.removeExtra(EXTRA_TARGET_PROFILE_ID)
+            intent.removeExtra(EXTRA_INCOMING_CALLER)
+            intent.removeExtra(EXTRA_INCOMING_FP)
+            applyLockScreenWakeupFlags()
+            refreshStandbyIncomingBanner()
+            return
+        }
         val hasIncomingFlag = intent.getBooleanExtra(EXTRA_INCOMING_CALL, false) ||
             action == ACTION_SHOW_INCOMING ||
             action == ACTION_ACCEPT_INCOMING
@@ -5287,6 +5405,21 @@ class MainActivity : AppCompatActivity() {
         val action = intent.action
         val fp = intent.getStringExtra(EXTRA_OPEN_CHAT_PEER_FP)?.trim()
         val name = intent.getStringExtra(EXTRA_OPEN_CHAT_PEER_NAME)?.trim()
+        if (action == ACTION_SWITCH_TO_PROFILE) {
+            val targetProfile = intent.getStringExtra(EXTRA_TARGET_PROFILE_ID)?.trim()
+            if (!targetProfile.isNullOrEmpty()) {
+                pendingSwitchProfileId = targetProfile
+            }
+            if (!fp.isNullOrEmpty() || !name.isNullOrEmpty()) {
+                pendingOpenChatPeerFp = fp
+                pendingOpenChatPeerName = name
+            }
+            intent.action = null
+            intent.removeExtra(EXTRA_TARGET_PROFILE_ID)
+            intent.removeExtra(EXTRA_OPEN_CHAT_PEER_FP)
+            intent.removeExtra(EXTRA_OPEN_CHAT_PEER_NAME)
+            return
+        }
         if (action == ACTION_CALLBACK_PEER && (!fp.isNullOrEmpty() || !name.isNullOrEmpty())) {
             pendingCallbackPeerFp = fp
             pendingCallbackPeerName = name
@@ -5313,6 +5446,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun tryConsumePendingNavigationIntents() {
         if (isAppCurrentlyLocked()) return
+        if (pendingSwitchAcceptStandby) {
+            pendingSwitchAcceptStandby = false
+            performSwitchAndAcceptStandbyCall()
+            return
+        }
+        val targetPid = pendingSwitchProfileId
+        if (!targetPid.isNullOrEmpty()) {
+            pendingSwitchProfileId = null
+            if (targetPid != ProfileStore.getActiveProfileId(applicationContext)) {
+                val isProtected = ProfileStore.isIdentityPassphraseProtected(
+                    ProfileStore.getStateDir(applicationContext, targetPid)
+                )
+                val inStandby = targetPid == TalkEngineManager.standbyProfileId
+                if (isProtected && !inStandby) {
+                    showUnlockProfileDialog(targetPid, isColdStart = false)
+                    return
+                }
+                performProfileSwitch(targetPid, null)
+                return
+            }
+        }
         tryOpenPendingDirectChatFromIntent()
         tryOpenPendingCallbackFromIntent()
     }
@@ -9470,10 +9624,112 @@ class MainActivity : AppCompatActivity() {
             ProfileStore.getStateDir(applicationContext, active.id)
         )
         val lockBadge = if (isLocked) " 🔐" else ""
-        profileSwitchPill.text = AppLang.tr(
-            "${active.icon} $label$lockBadge · สลับโปรไฟล์ ▾",
-            "${active.icon} $label$lockBadge · Switch ▾",
-        )
+        val sProfileId = TalkEngineManager.standbyProfileId
+        val standbyMeta = if (!sProfileId.isNullOrBlank()) {
+            ProfileStore.listProfiles(applicationContext).firstOrNull { it.id == sProfileId }
+        } else {
+            null
+        }
+        if (standbyMeta != null) {
+            val standbyLabel = ProfileStore.displayLabel(standbyMeta)
+            profileSwitchPill.text = "${active.icon} $label$lockBadge + 📡 $standbyLabel ▾"
+        } else {
+            profileSwitchPill.text = AppLang.tr(
+                "${active.icon} $label$lockBadge · สลับโปรไฟล์ ▾",
+                "${active.icon} $label$lockBadge · Switch ▾",
+            )
+        }
+    }
+
+    private fun refreshStandbyIncomingBanner() {
+        if (!::standbyIncomingBanner.isInitialized) return
+        val caller = TalkEngineManager.standbyPendingIncomingCaller
+        val sProfileId = TalkEngineManager.standbyProfileId
+        if (!caller.isNullOrBlank() && !sProfileId.isNullOrBlank()) {
+            val standbyLabel = ProfileStore.listProfiles(applicationContext)
+                .firstOrNull { it.id == sProfileId }
+                ?.let { ProfileStore.displayLabel(it) }
+                ?: sProfileId
+            standbyIncomingBannerText.text = AppLang.tr(
+                "📡 [$standbyLabel] สายเรียกเข้า: $caller",
+                "📡 [$standbyLabel] Incoming: $caller",
+            )
+            standbyIncomingBanner.visibility = View.VISIBLE
+        } else {
+            standbyIncomingBanner.visibility = View.GONE
+        }
+    }
+
+    private fun performSwitchAndAcceptStandbyCall() {
+        stopAndReleaseAudioPlayer()
+        cancelVoiceNoteRecording(silent = true)
+        CallForegroundService.dismissStandbyIncomingCallAlert(applicationContext)
+        if (!hasMicPermission()) {
+            requestRequiredPermissions()
+            toast(
+                AppLang.tr(
+                    "กรุณาอนุญาตไมโครโฟนก่อนรับสาย",
+                    "Please allow microphone permission before answering",
+                )
+            )
+            return
+        }
+        if (TalkEngineManager.inCall) {
+            toast(
+                AppLang.tr(
+                    "กำลังสนทนาอยู่ ไม่สามารถสลับไปรับสายสำรองได้",
+                    "Cannot answer standby call during an active call",
+                )
+            )
+            return
+        }
+        val caller = TalkEngineManager.standbyPendingIncomingCaller ?: AppLang.tr("คู่สาย", "Peer")
+        val acceptedFp = TalkEngineManager.standbyPendingIncomingFingerprint.orEmpty()
+        worker.execute {
+            when (val res = TalkEngineManager.acceptStandbyIncomingCall(applicationContext)) {
+                is TalkEngineManager.ProfileInitResult.Unlocked -> {
+                    runOnUiThread {
+                        cachedContacts = emptyList()
+                        directChatRecords.clear()
+                        imagePreviewCache.evictAll()
+                        closeDirectChatOverlay()
+                        hangupRequested = false
+                        activeCallPeerFingerprint = acceptedFp.ifBlank { null }
+                        currentEpoch = 0
+                        currentRoute = "DIRECT"
+                        currentRttMs = null
+                        unreadChatCount = 0
+                        currentIdentity = res.summary
+                        bindIdentityUi(res.summary)
+                        updateProfileSwitchPillUi()
+                        refreshStandbyIncomingBanner()
+                        updateListenBadgeUi()
+                        updateNetworkAndDebugUi()
+                        refreshContactsAsync()
+                        refreshMissedCallsBanner()
+                        refreshReceivedStorageStatsAsync()
+                        refreshCustomRelayLabelAsync()
+                        showActiveCallOverlay(caller, isDialing = false)
+                        startCallTimerIfNeeded()
+                        updateCallStatusBadge()
+                        syncCallControlsUi()
+                        syncDirectChatCallStateUi()
+                    }
+                }
+                is TalkEngineManager.ProfileInitResult.Error -> runOnUiThread {
+                    refreshStandbyIncomingBanner()
+                    toast(
+                        AppLang.tr(
+                            "สลับไปรับสายไม่สำเร็จ: ${res.message}",
+                            "Failed to switch and answer: ${res.message}",
+                        )
+                    )
+                }
+                is TalkEngineManager.ProfileInitResult.PassphraseRequired -> runOnUiThread {
+                    refreshStandbyIncomingBanner()
+                }
+            }
+        }
     }
 
     private fun showProfileManagerDialog() {
@@ -9487,10 +9743,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         val hint = TextView(this).apply {
-            text = AppLang.tr(
+            val baseHint = AppLang.tr(
                 "แต่ละโปรไฟล์มีคีย์ตัวตน รายชื่อเพื่อน แชท และไฟล์แยกขาดจากกัน (สูงสุด ${ProfileStore.MAX_PROFILES} โปรไฟล์)",
                 "Each profile has isolated identity keys, contacts, chats, and files (up to ${ProfileStore.MAX_PROFILES} profiles).",
             )
+            text = if (profiles.size > 1) {
+                baseHint + "\n" + AppLang.tr(
+                    "เปิดเฝ้ารอสายพร้อมกันได้สูงสุด 1 โปรไฟล์สำรอง (Dual-Standby)",
+                    "You can watch up to 1 extra profile in Dual-Standby at a time.",
+                )
+            } else {
+                baseHint
+            }
             textSize = 12f
             setTextColor(COL_MUTED)
             layoutParams = LinearLayout.LayoutParams(
@@ -9534,7 +9798,7 @@ class MainActivity : AppCompatActivity() {
                         return@setOnClickListener
                     }
                     dialogRef?.dismiss()
-                    if (isProtected) {
+                    if (isProtected && meta.id != TalkEngineManager.standbyProfileId) {
                         showUnlockProfileDialog(meta.id, isColdStart = false)
                     } else {
                         performProfileSwitch(meta.id, null)
@@ -9563,6 +9827,46 @@ class MainActivity : AppCompatActivity() {
                 nameCol.addView(activeTv)
             }
             row.addView(nameCol)
+
+            if (!isActive) {
+                val isStandby = meta.id == TalkEngineManager.standbyProfileId
+                val standbyBtn = TextView(this).apply {
+                    text = if (isStandby) {
+                        AppLang.tr("📡 กำลังเฝ้า (ปิด)", "📡 Watching (Off)")
+                    } else {
+                        AppLang.tr("📡 เฝ้ารอสาย", "📡 Standby")
+                    }
+                    textSize = 11f
+                    setTypeface(Typeface.DEFAULT_BOLD)
+                    setTextColor(if (isStandby) COL_EMERALD else COL_ACCENT)
+                    background = pillDrawable(
+                        if (isStandby) COL_EMERALD_BG else COL_SURFACE_ALT,
+                        if (isStandby) COL_EMERALD else COL_BORDER,
+                    )
+                    maxLines = 1
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(4) }
+                    setOnClickListener {
+                        dialogRef?.dismiss()
+                        if (isStandby) {
+                            worker.execute {
+                                TalkEngineManager.stopStandbyWatch(applicationContext)
+                                runOnUiThread {
+                                    updateProfileSwitchPillUi()
+                                    refreshStandbyIncomingBanner()
+                                    toast(AppLang.tr("ปิดการเฝ้ารอสายสำรองแล้ว", "Standby watch stopped"))
+                                }
+                            }
+                        } else {
+                            confirmEnableStandbyWatch(meta)
+                        }
+                    }
+                }
+                row.addView(standbyBtn)
+            }
 
             val editBtn = TextView(this).apply {
                 text = "✏️"
@@ -9882,13 +10186,147 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } else {
-                    ProfileStore.deleteProfileData(applicationContext, meta.id)
-                    updateProfileSwitchPillUi()
-                    toast(AppLang.tr("ลบโปรไฟล์แล้ว", "Profile deleted"))
+                    worker.execute {
+                        TalkEngineManager.stopStandbyIfMatching(applicationContext, meta.id)
+                        ProfileStore.deleteProfileData(applicationContext, meta.id)
+                        runOnUiThread {
+                            updateProfileSwitchPillUi()
+                            refreshStandbyIncomingBanner()
+                            toast(AppLang.tr("ลบโปรไฟล์แล้ว", "Profile deleted"))
+                        }
+                    }
                 }
             }
             .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
             .show()
+    }
+
+    private fun confirmEnableStandbyWatch(meta: ProfileMeta) {
+        val label = ProfileStore.displayLabel(meta)
+        AlertDialog.Builder(this)
+            .setTitle(
+                AppLang.tr(
+                    "เปิดเฝ้ารอสายพร้อมกัน (Dual-Standby)?",
+                    "Enable Dual-Standby Watch?",
+                )
+            )
+            .setMessage(
+                AppLang.tr(
+                    "โปรไฟล์ \"$label\" จะเปิดรับสายควบคู่กับโปรไฟล์ปัจจุบัน โดยโปรดทราบ:\n\n" +
+                        "1. ทั้งสองโปรไฟล์จะใช้ IP และเครือข่ายเดียวกันขณะเปิดโหมดนี้ (ผู้ให้บริการ/Relay อาจเชื่อมโยงช่วงเวลาออนไลน์ของทั้งสองโปรไฟล์ได้)\n" +
+                        "2. การเปิดฟัง QUIC 2 ตัวพร้อมกันใช้แบตเตอรี่เพิ่มขึ้นเล็กน้อย\n" +
+                        "3. โหมดนี้ทำงานเฉพาะรอบปัจจุบันเท่านั้น (Session-only) และจะปิดอัตโนมัติหลังรีสตาร์ตเครื่อง",
+                    "Profile \"$label\" will stay reachable alongside your active profile. Please note:\n\n" +
+                        "1. Both profiles share the same IP and network while enabled (observers/relays may correlate their online timing).\n" +
+                        "2. Running two QUIC listeners uses slightly more battery.\n" +
+                        "3. Session-only: Dual-Standby turns off automatically after reboot.",
+                )
+            )
+            .setPositiveButton(AppLang.tr("เปิดเฝ้ารอสาย", "Enable Watch")) { _, _ ->
+                val stateDir = ProfileStore.getStateDir(applicationContext, meta.id)
+                val idFile = File(stateDir, "identity.enc")
+                if (!idFile.isFile) {
+                    toast(
+                        AppLang.tr(
+                            "โปรไฟล์นี้ยังไม่ได้สร้างคีย์ กรุณาสลับเข้าไปใช้งาน 1 ครั้งก่อน",
+                            "Profile not initialized yet — switch to it once first",
+                        )
+                    )
+                    return@setPositiveButton
+                }
+                if (ProfileStore.isIdentityPassphraseProtected(stateDir)) {
+                    showUnlockStandbyProfileDialog(meta)
+                } else {
+                    worker.execute {
+                        when (val res = TalkEngineManager.startStandbyWatch(applicationContext, meta.id, null)) {
+                            is TalkEngineManager.ProfileInitResult.Unlocked -> runOnUiThread {
+                                updateProfileSwitchPillUi()
+                                toast(
+                                    AppLang.tr(
+                                        "เปิดเฝ้ารอสาย \"$label\" แล้ว",
+                                        "Standby watch enabled for \"$label\"",
+                                    )
+                                )
+                            }
+                            is TalkEngineManager.ProfileInitResult.PassphraseRequired -> runOnUiThread {
+                                showUnlockStandbyProfileDialog(meta)
+                            }
+                            is TalkEngineManager.ProfileInitResult.Error -> runOnUiThread {
+                                toast(
+                                    AppLang.tr(
+                                        "เปิดเฝ้ารอสายไม่สำเร็จ: ${res.message}",
+                                        "Failed to start standby watch: ${res.message}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun showUnlockStandbyProfileDialog(meta: ProfileMeta) {
+        val label = ProfileStore.displayLabel(meta)
+        val pwInput = EditText(this).apply {
+            hint = AppLang.tr("รหัสผ่านโปรไฟล์", "Profile passphrase")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+            addView(pwInput)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🔐 ปลดล็อกเพื่อเฝ้ารอสาย · $label", "🔐 Unlock for Standby · $label"))
+            .setMessage(
+                AppLang.tr(
+                    "กรุณากรอกรหัสผ่านของโปรไฟล์ \"$label\" (ไม่บันทึกรหัสผ่านลงเครื่อง)",
+                    "Enter passphrase for \"$label\" (never saved to disk).",
+                )
+            )
+            .setView(wrap)
+            .setPositiveButton(AppLang.tr("เปิดเฝ้ารอสาย", "Enable Watch"), null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val pw = pwInput.text.toString()
+                if (pw.isEmpty()) {
+                    toast(AppLang.tr("กรุณากรอกรหัสผ่าน", "Please enter passphrase"))
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                worker.execute {
+                    when (val res = TalkEngineManager.startStandbyWatch(applicationContext, meta.id, pw)) {
+                        is TalkEngineManager.ProfileInitResult.Unlocked -> runOnUiThread {
+                            updateProfileSwitchPillUi()
+                            toast(
+                                AppLang.tr(
+                                    "เปิดเฝ้ารอสาย \"$label\" แล้ว",
+                                    "Standby watch enabled for \"$label\"",
+                                )
+                            )
+                        }
+                        is TalkEngineManager.ProfileInitResult.PassphraseRequired -> runOnUiThread {
+                            toast(AppLang.tr("รหัสผ่านไม่ถูกต้อง", "Incorrect passphrase"))
+                            showUnlockStandbyProfileDialog(meta)
+                        }
+                        is TalkEngineManager.ProfileInitResult.Error -> runOnUiThread {
+                            toast(
+                                AppLang.tr(
+                                    "เปิดเฝ้ารอสายไม่สำเร็จ: ${res.message}",
+                                    "Failed to start standby watch: ${res.message}",
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun showUnlockProfileDialog(profileId: String, isColdStart: Boolean) {

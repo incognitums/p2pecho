@@ -14,10 +14,14 @@ object PeerPrefs {
     private fun normalizeFp(peerFingerprint: String): String =
         peerFingerprint.trim().lowercase(Locale.US)
 
-    fun isPeerMuted(context: Context, peerFingerprint: String): Boolean {
+    fun isPeerMuted(
+        context: Context,
+        peerFingerprint: String,
+        profileId: String = ProfileStore.getActiveProfileId(context),
+    ): Boolean {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return false
-        return ProfileStore.getActiveProfilePrefs(context)
+        return ProfileStore.getProfilePrefs(context, profileId)
             .getBoolean(KEY_MUTED_PREFIX + key, false)
     }
 
@@ -32,10 +36,14 @@ object PeerPrefs {
         }
     }
 
-    fun isPeerBlocked(context: Context, peerFingerprint: String): Boolean {
+    fun isPeerBlocked(
+        context: Context,
+        peerFingerprint: String,
+        profileId: String = ProfileStore.getActiveProfileId(context),
+    ): Boolean {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return false
-        return ProfileStore.getActiveProfilePrefs(context)
+        return ProfileStore.getProfilePrefs(context, profileId)
             .getBoolean(KEY_BLOCKED_PREFIX + key, false)
     }
 

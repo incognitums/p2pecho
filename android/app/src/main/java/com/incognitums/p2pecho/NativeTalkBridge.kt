@@ -309,6 +309,37 @@ object TalkEngineManager {
         private set
 
     @Volatile
+    var standbyEngineHandle: Long = 0L
+        private set
+
+    @Volatile
+    var standbyProfileId: String? = null
+        private set
+
+    @Volatile
+    var standbyPendingIncomingCaller: String? = null
+
+    @Volatile
+    var standbyPendingIncomingFingerprint: String? = null
+
+    @Volatile
+    private var localStandbyRejectInProgress: Boolean = false
+
+    private val standbyUnreadCountsByPeer = ConcurrentHashMap<String, Int>()
+
+    @Volatile
+    var onStandbyStateChangedCallback: (() -> Unit)? = null
+
+    @Volatile
+    var onStandbyIncomingCallCallback: ((profileId: String, callerName: String, fingerprint: String) -> Unit)? = null
+
+    @Volatile
+    var onStandbyIncomingEndedCallback: (() -> Unit)? = null
+
+    @Volatile
+    var onStandbyProfileSwappedCallback: ((newActiveProfileId: String, autoAcceptedCall: Boolean) -> Unit)? = null
+
+    @Volatile
     var isProfileLockedByPassphrase: Boolean = false
         private set
 
@@ -519,13 +550,15 @@ object TalkEngineManager {
         context: Context,
         fallbackName: String,
         fingerprint: String,
+        handle: Long = engineHandle,
+        profileId: String = activeProfileId,
     ): String {
         val appCtx = context.applicationContext
         val fpKey = fingerprint.trim().lowercase(Locale.US)
         if (fpKey.isNotEmpty()) {
-            val scoped = ProfileStore.getActiveProfilePrefs(appCtx)
+            val scoped = ProfileStore.getProfilePrefs(appCtx, profileId)
             scoped.getString("contact_nick_$fpKey", null)?.takeIf { it.isNotBlank() }?.let { return it }
-            if (ProfileStore.getActiveProfileId(appCtx) == ProfileStore.DEFAULT_PROFILE_ID) {
+            if (profileId == ProfileStore.DEFAULT_PROFILE_ID) {
                 val legacy = appCtx.getSharedPreferences(
                     PREFS_NICKNAMES,
                     Context.MODE_PRIVATE,
@@ -533,7 +566,6 @@ object TalkEngineManager {
                 legacy.getString(fpKey, null)?.takeIf { it.isNotBlank() }?.let { return it }
             }
 
-            val handle = engineHandle
             if (handle != 0L) {
                 val res = NativeTalkBridge.parseArrayEnvelope(
                     NativeTalkBridge.nativeListContactsJson(handle)
@@ -592,44 +624,182 @@ object TalkEngineManager {
      * polling across ForegroundService and Activity can never occur.
      */
     fun pollAndDispatchEvents(context: Context) {
-        if (engineHandle == 0L) return
+        if (engineHandle == 0L && standbyEngineHandle == 0L) return
         val appCtx = context.applicationContext
 
         synchronized(pollLock) {
             val handle = engineHandle
-            if (handle == 0L) return
-            val raw = NativeTalkBridge.nativePollEventsJson(handle)
-            val parsed = NativeTalkBridge.parseArrayEnvelope(raw)
-            if (parsed !is NativeTalkBridge.JniResult.Ok) return
+            if (handle != 0L) {
+                val raw = NativeTalkBridge.nativePollEventsJson(handle)
+                val parsed = NativeTalkBridge.parseArrayEnvelope(raw)
+                if (parsed is NativeTalkBridge.JniResult.Ok) {
+                    val events: JSONArray = parsed.data
+                    if (events.length() > 0) {
+                        val foregroundUnlocked = isForegroundUnlocked(appCtx)
+                        val activeListener = onUiEventListener
 
-            val events: JSONArray = parsed.data
-            if (events.length() == 0) return
-
-            val foregroundUnlocked = isForegroundUnlocked(appCtx)
-            val activeListener = onUiEventListener
-
-            for (i in 0 until events.length()) {
-                val ev = events.optJSONObject(i) ?: continue
-                val evType = ev.optString("type", "")
-                if (evType == "IncomingCall" || evType == "CallWaiting") {
-                    val fp = ev.optString("fingerprint", "")
-                    if (PeerPrefs.isPeerBlocked(appCtx, fp)) {
-                        silentlyRejectBlockedCall(fp)
-                        continue
-                    }
-                }
-                logEngineEventMetadata(ev)
-                if (foregroundUnlocked && activeListener != null) {
-                    mainHandler.post {
-                        val currentListener = onUiEventListener
-                        if (currentListener != null) {
-                            currentListener.invoke(ev)
-                        } else {
-                            enqueueUiEvent(ev)
+                        for (i in 0 until events.length()) {
+                            val ev = events.optJSONObject(i) ?: continue
+                            val evType = ev.optString("type", "")
+                            if (evType == "IncomingCall" || evType == "CallWaiting") {
+                                val fp = ev.optString("fingerprint", "")
+                                if (PeerPrefs.isPeerBlocked(appCtx, fp)) {
+                                    silentlyRejectBlockedCall(fp)
+                                    continue
+                                }
+                            }
+                            logEngineEventMetadata(ev)
+                            if (foregroundUnlocked && activeListener != null) {
+                                mainHandler.post {
+                                    val currentListener = onUiEventListener
+                                    if (currentListener != null) {
+                                        currentListener.invoke(ev)
+                                    } else {
+                                        enqueueUiEvent(ev)
+                                    }
+                                }
+                            } else {
+                                handleBackgroundOrLockedEvent(appCtx, ev)
+                            }
                         }
                     }
-                } else {
-                    handleBackgroundOrLockedEvent(appCtx, ev)
+                }
+            }
+
+            // Read standby handle & profileId strictly inside pollLock to avoid UAF
+            val sHandle = standbyEngineHandle
+            val sProfileId = standbyProfileId
+            if (sHandle != 0L && sProfileId != null) {
+                val sRaw = NativeTalkBridge.nativePollEventsJson(sHandle)
+                val sParsed = NativeTalkBridge.parseArrayEnvelope(sRaw)
+                if (sParsed is NativeTalkBridge.JniResult.Ok) {
+                    val sEvents: JSONArray = sParsed.data
+                    for (i in 0 until sEvents.length()) {
+                        val ev = sEvents.optJSONObject(i) ?: continue
+                        handleStandbyEvent(appCtx, sHandle, sProfileId, ev)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleStandbyEvent(
+        appCtx: Context,
+        sHandle: Long,
+        sProfileId: String,
+        ev: JSONObject,
+    ) {
+        when (ev.optString("type", "")) {
+            "IncomingCall" -> {
+                val rawCaller = ev.optString("callerName", "Unknown")
+                val fp = ev.optString("fingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, fp, sProfileId)) {
+                    localStandbyRejectInProgress = true
+                    DebugLogStore.log("STBY", "Silently rejected call from blocked peer (${fp.take(8)})")
+                    try {
+                        silentRejectExecutor.execute {
+                            synchronized(pollLock) {
+                                val h = if (standbyEngineHandle == sHandle) standbyEngineHandle else 0L
+                                if (h != 0L) {
+                                    try {
+                                        NativeTalkBridge.nativeRejectIncoming(h, "blocked")
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
+                val displayName = resolvePeerDisplayName(appCtx, rawCaller, fp, sHandle, sProfileId)
+                val activeBusy = inCall ||
+                    !pendingIncomingCaller.isNullOrBlank() ||
+                    !pendingIncomingFingerprint.isNullOrBlank()
+                if (activeBusy) {
+                    localStandbyRejectInProgress = true
+                    DebugLogStore.log("STBY", "Active busy — auto-rejecting standby incoming call")
+                    try {
+                        silentRejectExecutor.execute {
+                            synchronized(pollLock) {
+                                val h = if (standbyEngineHandle == sHandle) standbyEngineHandle else 0L
+                                if (h != 0L) {
+                                    try {
+                                        NativeTalkBridge.nativeRejectIncoming(h, "busy")
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    MissedCallStore.recordMissedCall(appCtx, fp, displayName, profileId = sProfileId)
+                    CallForegroundService.showStandbyMissedCallNotification(appCtx, sProfileId, displayName, fp)
+                    return
+                }
+                localStandbyRejectInProgress = false
+                standbyPendingIncomingCaller = displayName
+                standbyPendingIncomingFingerprint = fp
+                DebugLogStore.log("STBY", "IncomingCall on standby profile=$sProfileId")
+                CallForegroundService.handleStandbyIncomingCall(appCtx, sProfileId, displayName, fp)
+                onStandbyIncomingCallCallback?.let { cb ->
+                    mainHandler.post { cb.invoke(sProfileId, displayName, fp) }
+                }
+            }
+            "Hangup" -> {
+                val hadPending = !standbyPendingIncomingCaller.isNullOrBlank() ||
+                    !standbyPendingIncomingFingerprint.isNullOrBlank()
+                val missedRaw = standbyPendingIncomingCaller.orEmpty()
+                val missedFp = standbyPendingIncomingFingerprint.orEmpty()
+                standbyPendingIncomingCaller = null
+                standbyPendingIncomingFingerprint = null
+                CallForegroundService.dismissStandbyIncomingCallAlert(appCtx)
+                onStandbyIncomingEndedCallback?.let { cb ->
+                    mainHandler.post { cb.invoke() }
+                }
+                if (hadPending && !localStandbyRejectInProgress) {
+                    val missedName = resolvePeerDisplayName(appCtx, missedRaw, missedFp, sHandle, sProfileId)
+                    MissedCallStore.recordMissedCall(appCtx, missedFp, missedName, profileId = sProfileId)
+                    CallForegroundService.showStandbyMissedCallNotification(appCtx, sProfileId, missedName, missedFp)
+                }
+                localStandbyRejectInProgress = false
+                DebugLogStore.log("STBY", "Hangup on standby profile=$sProfileId")
+            }
+            "DirectMessage" -> {
+                val peerFp = ev.optString("peerFingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, peerFp, sProfileId)) return
+                val rawName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
+                val text = ev.optString("text", "")
+                val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp, sHandle, sProfileId)
+                val key = peerFp.trim().lowercase(Locale.US)
+                if (key.isNotEmpty()) {
+                    standbyUnreadCountsByPeer[key] = (standbyUnreadCountsByPeer[key] ?: 0) + 1
+                }
+                DebugLogStore.log("STBY", "DirectMessage on standby profile=$sProfileId")
+                if (!PeerPrefs.isPeerMuted(appCtx, peerFp, sProfileId)) {
+                    val preview = text.ifBlank { AppLang.tr("ข้อความใหม่", "New message") }
+                    CallForegroundService.handleStandbyDirectMessage(appCtx, sProfileId, peerFp, displayPeer, preview)
+                }
+            }
+            "DirectFileReceived" -> {
+                val peerFp = ev.optString("peerFingerprint", "")
+                if (PeerPrefs.isPeerBlocked(appCtx, peerFp, sProfileId)) return
+                val rawName = ev.optString("peerName", AppLang.tr("เพื่อน", "Friend"))
+                val fileName = ev.optString("fileName", "file.bin")
+                val fileSize = ev.optLong("fileSize", 0L)
+                val displayPeer = resolvePeerDisplayName(appCtx, rawName, peerFp, sHandle, sProfileId)
+                val key = peerFp.trim().lowercase(Locale.US)
+                if (key.isNotEmpty()) {
+                    standbyUnreadCountsByPeer[key] = (standbyUnreadCountsByPeer[key] ?: 0) + 1
+                }
+                DebugLogStore.log("STBY", "DirectFileReceived size=${fileSize}B on standby profile=$sProfileId")
+                if (!PeerPrefs.isPeerMuted(appCtx, peerFp, sProfileId)) {
+                    val sizeLabel = formatFileSizeCompact(fileSize)
+                    val preview = AppLang.tr(
+                        "📎 ส่งไฟล์: $fileName ($sizeLabel)",
+                        "📎 Sent file: $fileName ($sizeLabel)",
+                    )
+                    CallForegroundService.handleStandbyDirectMessage(appCtx, sProfileId, peerFp, displayPeer, preview)
                 }
             }
         }
@@ -1018,7 +1188,8 @@ object TalkEngineManager {
         val stateDir = ProfileStore.getStateDir(appCtx, targetProfileId).apply { mkdirs() }
         val idFile = File(stateDir, "identity.enc")
         val needsPassphrase = idFile.isFile && ProfileStore.isIdentityPassphraseProtected(stateDir)
-        if (needsPassphrase && passphrase.isNullOrEmpty()) {
+        val alreadyInStandby = standbyEngineHandle != 0L && targetProfileId == standbyProfileId
+        if (needsPassphrase && passphrase.isNullOrEmpty() && !alreadyInStandby) {
             return ProfileInitResult.PassphraseRequired(targetProfileId)
         }
 
@@ -1034,6 +1205,59 @@ object TalkEngineManager {
                     isProfileLockedByPassphrase = false
                     return ProfileInitResult.Unlocked(IdentitySummary.fromJson(whoami.data), targetProfileId)
                 }
+            }
+
+            // Fast O(1) swap if target profile is already unlocked and running in standby
+            if (!inCall && standbyEngineHandle != 0L && targetProfileId == standbyProfileId) {
+                var swappedHandle = 0L
+                synchronized(pollLock) {
+                    if (!inCall && standbyEngineHandle != 0L && targetProfileId == standbyProfileId) {
+                        val oldActiveHandle = engineHandle
+                        val oldActiveProfileId = activeProfileId
+                        val newActiveHandle = standbyEngineHandle
+                        engineHandle = newActiveHandle
+                        activeProfileId = targetProfileId
+                        standbyEngineHandle = oldActiveHandle
+                        standbyProfileId = if (oldActiveHandle != 0L) oldActiveProfileId else null
+                        swapUnreadMapsLocked()
+                        pendingIncomingCaller = null
+                        pendingIncomingFingerprint = null
+                        pendingCallWaitingCaller = null
+                        pendingCallWaitingFingerprint = null
+                        standbyPendingIncomingCaller = null
+                        standbyPendingIncomingFingerprint = null
+                        localStandbyRejectInProgress = false
+                        synchronized(uiQueueLock) {
+                            pendingUiEvents.clear()
+                        }
+                        isListening = true
+                        isProfileLockedByPassphrase = false
+                        swappedHandle = newActiveHandle
+                    }
+                }
+                if (swappedHandle != 0L) {
+                    if (audioEngine == null) {
+                        audioEngine = VoiceAudioEngine(appCtx).also { attachAudioEngineListeners(it) }
+                    }
+                    ProfileStore.setActiveProfileId(appCtx, targetProfileId)
+                    val whoami = NativeTalkBridge.parseObjectEnvelope(
+                        NativeTalkBridge.nativeWhoamiJson(swappedHandle)
+                    )
+                    val summary = if (whoami is NativeTalkBridge.JniResult.Ok) {
+                        IdentitySummary.fromJson(whoami.data)
+                    } else {
+                        IdentitySummary("Unknown", "", "", "")
+                    }
+                    CallForegroundService.refreshStandbyNotification(appCtx)
+                    onStandbyStateChangedCallback?.let { cb ->
+                        mainHandler.post { cb.invoke() }
+                    }
+                    return ProfileInitResult.Unlocked(summary, targetProfileId)
+                }
+            }
+
+            if (needsPassphrase && passphrase.isNullOrEmpty()) {
+                return ProfileInitResult.PassphraseRequired(targetProfileId)
             }
 
             val ctxRes = NativeTalkBridge.parseObjectEnvelope(
@@ -1267,18 +1491,297 @@ object TalkEngineManager {
         onExternalHangupCallback?.invoke()
     }
 
+    private fun swapUnreadMapsLocked() {
+        val activeSnap = HashMap(unreadCountsByPeer)
+        val standbySnap = HashMap(standbyUnreadCountsByPeer)
+        unreadCountsByPeer.clear()
+        standbyUnreadCountsByPeer.clear()
+        unreadCountsByPeer.putAll(standbySnap)
+        standbyUnreadCountsByPeer.putAll(activeSnap)
+    }
+
+    fun startStandbyWatch(
+        context: Context,
+        targetProfileId: String,
+        passphrase: String? = null,
+    ): ProfileInitResult {
+        val appCtx = context.applicationContext
+        AppLang.init(appCtx)
+        DebugLogStore.init(appCtx)
+        if (!ProfileStore.isValidProfileId(targetProfileId)) {
+            return ProfileInitResult.Error("Invalid profile id")
+        }
+        val exists = ProfileStore.listProfiles(appCtx).any { it.id == targetProfileId }
+        if (!exists) {
+            return ProfileInitResult.Error("Profile does not exist")
+        }
+        if (targetProfileId == activeProfileId) {
+            return ProfileInitResult.Error("Cannot watch active profile in standby")
+        }
+        val stateDir = ProfileStore.getStateDir(appCtx, targetProfileId)
+        val idFile = File(stateDir, "identity.enc")
+        if (!idFile.isFile) {
+            return ProfileInitResult.Error("Profile not initialized yet — switch to it once first")
+        }
+        val needsPassphrase = ProfileStore.isIdentityPassphraseProtected(stateDir)
+        if (needsPassphrase && passphrase.isNullOrEmpty()) {
+            return ProfileInitResult.PassphraseRequired(targetProfileId)
+        }
+
+        val ctxRes = NativeTalkBridge.parseObjectEnvelope(
+            NativeTalkBridge.nativeInitAndroidContext(appCtx)
+        )
+        if (ctxRes is NativeTalkBridge.JniResult.Err) {
+            return ProfileInitResult.Error("Context init failed: ${ctxRes.error}")
+        }
+
+        val tempHandle = NativeTalkBridge.nativeCreateEngine(stateDir.absolutePath)
+        if (tempHandle == 0L) {
+            return ProfileInitResult.Error("nativeCreateEngine returned null handle")
+        }
+
+        val unlocked = NativeTalkBridge.parseObjectEnvelope(
+            NativeTalkBridge.nativeUnlockIdentity(tempHandle, passphrase?.ifEmpty { null })
+        )
+        if (unlocked !is NativeTalkBridge.JniResult.Ok) {
+            val errMsg = (unlocked as NativeTalkBridge.JniResult.Err).error
+            try {
+                NativeTalkBridge.nativeDestroyEngine(tempHandle)
+            } catch (_: Exception) {
+            }
+            return if (needsPassphrase || isPassphraseError(errMsg)) {
+                ProfileInitResult.PassphraseRequired(targetProfileId)
+            } else {
+                ProfileInitResult.Error(errMsg)
+            }
+        }
+
+        val listenRes = NativeTalkBridge.parseObjectEnvelope(
+            NativeTalkBridge.nativeStartListen(tempHandle)
+        )
+        if (listenRes is NativeTalkBridge.JniResult.Err) {
+            try {
+                NativeTalkBridge.nativeDestroyEngine(tempHandle)
+            } catch (_: Exception) {
+            }
+            return ProfileInitResult.Error("Standby listen failed: ${listenRes.error}")
+        }
+
+        var oldStandby = 0L
+        var conflictWithActive = false
+        synchronized(lock) {
+            synchronized(pollLock) {
+                if (targetProfileId == activeProfileId) {
+                    conflictWithActive = true
+                } else {
+                    oldStandby = standbyEngineHandle
+                    standbyEngineHandle = tempHandle
+                    standbyProfileId = targetProfileId
+                    standbyPendingIncomingCaller = null
+                    standbyPendingIncomingFingerprint = null
+                    localStandbyRejectInProgress = false
+                    standbyUnreadCountsByPeer.clear()
+                }
+            }
+        }
+        if (conflictWithActive) {
+            try {
+                NativeTalkBridge.nativeStopListen(tempHandle)
+            } catch (_: Exception) {
+            }
+            try {
+                NativeTalkBridge.nativeDestroyEngine(tempHandle)
+            } catch (_: Exception) {
+            }
+            return ProfileInitResult.Error("Cannot watch active profile in standby")
+        }
+        if (oldStandby != 0L) {
+            try {
+                NativeTalkBridge.nativeStopListen(oldStandby)
+            } catch (_: Exception) {
+            }
+            try {
+                NativeTalkBridge.nativeDestroyEngine(oldStandby)
+            } catch (_: Exception) {
+            }
+        }
+        DebugLogStore.log("STBY", "Dual-standby watch started for profile=$targetProfileId")
+        CallForegroundService.refreshStandbyNotification(appCtx)
+        onStandbyStateChangedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+        return ProfileInitResult.Unlocked(IdentitySummary.fromJson(unlocked.data), targetProfileId)
+    }
+
+    fun stopStandbyWatch(context: Context) {
+        val appCtx = context.applicationContext
+        var oldStandby = 0L
+        synchronized(lock) {
+            synchronized(pollLock) {
+                oldStandby = standbyEngineHandle
+                standbyEngineHandle = 0L
+                standbyProfileId = null
+                standbyPendingIncomingCaller = null
+                standbyPendingIncomingFingerprint = null
+                localStandbyRejectInProgress = false
+                standbyUnreadCountsByPeer.clear()
+            }
+        }
+        CallForegroundService.dismissStandbyIncomingCallAlert(appCtx)
+        if (oldStandby != 0L) {
+            try {
+                NativeTalkBridge.nativeStopListen(oldStandby)
+            } catch (_: Exception) {
+            }
+            try {
+                NativeTalkBridge.nativeDestroyEngine(oldStandby)
+            } catch (_: Exception) {
+            }
+            DebugLogStore.log("STBY", "Dual-standby watch stopped")
+        }
+        CallForegroundService.refreshStandbyNotification(appCtx)
+        onStandbyStateChangedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+        onStandbyIncomingEndedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+    }
+
+    fun stopStandbyIfMatching(context: Context, profileId: String) {
+        val matches = synchronized(pollLock) { standbyProfileId == profileId }
+        if (matches) {
+            stopStandbyWatch(context)
+        }
+    }
+
+    fun acceptStandbyIncomingCall(context: Context): ProfileInitResult {
+        val appCtx = context.applicationContext
+        if (inCall) {
+            return ProfileInitResult.Error("Cannot answer standby call during an active call")
+        }
+        var newActiveHandle = 0L
+        var newActiveProfileId = ""
+        var callerName = AppLang.tr("คู่สาย", "Peer")
+        var callerFp = ""
+        var acceptErr: String? = null
+
+        synchronized(lock) {
+            synchronized(pollLock) {
+                if (inCall) {
+                    return ProfileInitResult.Error("Cannot answer standby call during an active call")
+                }
+                val sHandle = standbyEngineHandle
+                val sProfileId = standbyProfileId
+                if (sHandle == 0L || sProfileId == null) {
+                    return ProfileInitResult.Error("No active standby engine")
+                }
+                val acceptRes = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeAcceptIncoming(sHandle)
+                )
+                if (acceptRes is NativeTalkBridge.JniResult.Err) {
+                    standbyPendingIncomingCaller = null
+                    standbyPendingIncomingFingerprint = null
+                    acceptErr = acceptRes.error
+                } else {
+                    val oldActiveHandle = engineHandle
+                    val oldActiveProfileId = activeProfileId
+                    callerName = standbyPendingIncomingCaller ?: AppLang.tr("คู่สาย", "Peer")
+                    callerFp = standbyPendingIncomingFingerprint.orEmpty()
+                    engineHandle = sHandle
+                    activeProfileId = sProfileId
+                    standbyEngineHandle = oldActiveHandle
+                    standbyProfileId = if (oldActiveHandle != 0L) oldActiveProfileId else null
+                    swapUnreadMapsLocked()
+                    pendingIncomingCaller = null
+                    pendingIncomingFingerprint = null
+                    pendingCallWaitingCaller = null
+                    pendingCallWaitingFingerprint = null
+                    standbyPendingIncomingCaller = null
+                    standbyPendingIncomingFingerprint = null
+                    localStandbyRejectInProgress = false
+                    synchronized(uiQueueLock) {
+                        pendingUiEvents.clear()
+                    }
+                    isListening = true
+                    isProfileLockedByPassphrase = false
+                    ProfileStore.setActiveProfileId(appCtx, sProfileId)
+                    newActiveHandle = sHandle
+                    newActiveProfileId = sProfileId
+                }
+            }
+        }
+        CallForegroundService.dismissStandbyIncomingCallAlert(appCtx)
+        if (acceptErr != null) {
+            return ProfileInitResult.Error(acceptErr!!)
+        }
+        recordConnectedCallContext(callerFp, callerName, "in", null, null)
+        startCallMedia(appCtx, callerName)
+        val whoami = NativeTalkBridge.parseObjectEnvelope(
+            NativeTalkBridge.nativeWhoamiJson(newActiveHandle)
+        )
+        val summary = if (whoami is NativeTalkBridge.JniResult.Ok) {
+            IdentitySummary.fromJson(whoami.data)
+        } else {
+            IdentitySummary("Unknown", "", "", "")
+        }
+        CallForegroundService.refreshStandbyNotification(appCtx)
+        onStandbyProfileSwappedCallback?.let { cb ->
+            mainHandler.post { cb.invoke(newActiveProfileId, true) }
+        }
+        onStandbyStateChangedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+        return ProfileInitResult.Unlocked(summary, newActiveProfileId)
+    }
+
+    fun rejectStandbyIncomingCall(context: Context) {
+        val appCtx = context.applicationContext
+        localStandbyRejectInProgress = true
+        standbyPendingIncomingCaller = null
+        standbyPendingIncomingFingerprint = null
+        CallForegroundService.dismissStandbyIncomingCallAlert(appCtx)
+        onStandbyIncomingEndedCallback?.let { cb ->
+            mainHandler.post { cb.invoke() }
+        }
+        try {
+            silentRejectExecutor.execute {
+                synchronized(pollLock) {
+                    val h = standbyEngineHandle
+                    if (h != 0L) {
+                        try {
+                            NativeTalkBridge.nativeRejectIncoming(h, "declined")
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun notifyNetworkChangeAsync(executor: java.util.concurrent.Executor?) {
-        val handle = engineHandle
-        if (handle == 0L || executor == null) return
+        if (executor == null) return
         try {
             executor.execute {
-                val h = engineHandle
-                if (h != 0L) {
-                    try {
-                        NativeTalkBridge.nativeNetworkChange(h)
-                        DebugLogStore.log("NET", "nativeNetworkChange() notified iroh")
-                    } catch (e: Exception) {
-                        DebugLogStore.log("NET", "nativeNetworkChange() failed: ${e.message}")
+                synchronized(pollLock) {
+                    val h1 = engineHandle
+                    if (h1 != 0L) {
+                        try {
+                            NativeTalkBridge.nativeNetworkChange(h1)
+                            DebugLogStore.log("NET", "nativeNetworkChange() notified iroh (active)")
+                        } catch (e: Exception) {
+                            DebugLogStore.log("NET", "nativeNetworkChange() failed (active): ${e.message}")
+                        }
+                    }
+                    val h2 = standbyEngineHandle
+                    if (h2 != 0L) {
+                        try {
+                            NativeTalkBridge.nativeNetworkChange(h2)
+                            DebugLogStore.log("NET", "nativeNetworkChange() notified iroh (standby)")
+                        } catch (e: Exception) {
+                            DebugLogStore.log("NET", "nativeNetworkChange() failed (standby): ${e.message}")
+                        }
                     }
                 }
             }

@@ -29,13 +29,14 @@ object MissedCallStore {
         peerFingerprint: String,
         callerName: String,
         tsSeconds: Long = System.currentTimeMillis() / 1000L,
+        profileId: String = ProfileStore.getActiveProfileId(context),
     ) {
         val cleanFp = peerFingerprint.trim().lowercase(Locale.US)
         val cleanName = callerName.trim()
         if (cleanFp.isEmpty() && cleanName.isEmpty()) return
 
         synchronized(lock) {
-            val entries = loadInternal(context).toMutableList()
+            val entries = loadInternal(context, profileId).toMutableList()
             val last = entries.lastOrNull()
             if (last != null) {
                 val samePeer = if (cleanFp.isNotEmpty() && last.peerFingerprint.isNotEmpty()) {
@@ -60,7 +61,7 @@ object MissedCallStore {
             while (entries.size > MAX_ENTRIES) {
                 entries.removeAt(0)
             }
-            saveInternal(context, entries)
+            saveInternal(context, entries, profileId)
         }
     }
 
@@ -94,8 +95,11 @@ object MissedCallStore {
         }
     }
 
-    fun getTotalUnseenCount(context: Context): Int = synchronized(lock) {
-        loadInternal(context).count { !it.seen }
+    fun getTotalUnseenCount(
+        context: Context,
+        profileId: String = ProfileStore.getActiveProfileId(context),
+    ): Int = synchronized(lock) {
+        loadInternal(context, profileId).count { !it.seen }
     }
 
     fun getLatestUnseenTs(context: Context, peerFingerprint: String): Long? {
@@ -192,8 +196,11 @@ object MissedCallStore {
         }
     }
 
-    private fun loadInternal(context: Context): List<MissedCallEntry> {
-        val raw = ProfileStore.getActiveProfilePrefs(context)
+    private fun loadInternal(
+        context: Context,
+        profileId: String = ProfileStore.getActiveProfileId(context),
+    ): List<MissedCallEntry> {
+        val raw = ProfileStore.getProfilePrefs(context, profileId)
             .getString(KEY_MISSED_CALLS, null)
             ?.trim()
             .orEmpty()
@@ -218,7 +225,11 @@ object MissedCallStore {
         }
     }
 
-    private fun saveInternal(context: Context, entries: List<MissedCallEntry>) {
+    private fun saveInternal(
+        context: Context,
+        entries: List<MissedCallEntry>,
+        profileId: String = ProfileStore.getActiveProfileId(context),
+    ) {
         val arr = JSONArray()
         for (entry in entries) {
             arr.put(
@@ -231,7 +242,7 @@ object MissedCallStore {
                 }
             )
         }
-        ProfileStore.getActiveProfilePrefs(context)
+        ProfileStore.getProfilePrefs(context, profileId)
             .edit()
             .putString(KEY_MISSED_CALLS, arr.toString())
             .apply()

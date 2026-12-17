@@ -58,9 +58,24 @@ class CallForegroundService : Service() {
         private const val FOREGROUND_NOTIF_ID = 3001
         const val INCOMING_CALL_NOTIF_ID = 3002
         private const val BOOT_FALLBACK_NOTIF_ID = 3004
+        const val STANDBY_INCOMING_CALL_NOTIF_ID = 3005
 
         private fun missedCallNotifId(peerFp: String): Int =
             3200 + (peerFp.lowercase(Locale.US).hashCode() and 0x1FF)
+
+        private fun standbyMissedCallNotifId(profileId: String, peerFp: String): Int =
+            0x4000 or ((profileId + "_" + peerFp.lowercase(Locale.US)).hashCode() and 0x0FFF)
+
+        private fun standbyMessageNotifId(profileId: String, peerFp: String, fallbackName: String): Int =
+            0x5000 or ((profileId + "_" + peerFp.lowercase(Locale.US).ifEmpty { fallbackName }).hashCode() and 0x0FFF)
+
+        private fun profileDisplayLabel(context: Context, profileId: String): String {
+            val appCtx = context.applicationContext
+            return ProfileStore.listProfiles(appCtx)
+                .firstOrNull { it.id == profileId }
+                ?.let { ProfileStore.displayLabel(it) }
+                ?: profileId
+        }
 
         private const val POLL_INTERVAL_MS = 200L
 
@@ -80,6 +95,7 @@ class CallForegroundService : Service() {
         const val ACTION_STOP_CALL = "com.incognitums.p2pecho.ACTION_STOP_CALL"
         const val ACTION_HANGUP = "com.incognitums.p2pecho.ACTION_HANGUP"
         const val ACTION_REJECT_INCOMING = "com.incognitums.p2pecho.ACTION_REJECT_INCOMING"
+        const val ACTION_REJECT_STANDBY_INCOMING = "com.incognitums.p2pecho.ACTION_REJECT_STANDBY_INCOMING"
 
         const val EXTRA_PEER_NAME = "peer_name"
         const val EXTRA_SUBTITLE = "subtitle"
@@ -868,6 +884,241 @@ class CallForegroundService : Service() {
             } catch (_: SecurityException) {
             }
         }
+
+        fun dismissStandbyIncomingCallAlert(context: Context) {
+            val appCtx = context.applicationContext
+            try {
+                NotificationManagerCompat.from(appCtx)
+                    .cancel(STANDBY_INCOMING_CALL_NOTIF_ID)
+            } catch (_: Exception) {
+            }
+            if (TalkEngineManager.pendingIncomingCaller.isNullOrBlank() &&
+                TalkEngineManager.pendingIncomingFingerprint.isNullOrBlank()
+            ) {
+                stopIncomingAlert()
+            }
+        }
+
+        fun handleStandbyIncomingCall(
+            context: Context,
+            profileId: String,
+            callerName: String,
+            fingerprint: String,
+        ) {
+            val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, fingerprint, profileId)) return
+            ensureNotificationChannels(appCtx)
+            startIncomingAlert(appCtx)
+
+            val profileLabel = profileDisplayLabel(appCtx, profileId)
+            val openBannerIntent = Intent(appCtx, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_SHOW_INCOMING
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_TARGET_PROFILE_ID, profileId)
+                putExtra(MainActivity.EXTRA_INCOMING_CALLER, callerName)
+                putExtra(MainActivity.EXTRA_INCOMING_FP, fingerprint)
+            }
+
+            val canNotify = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    appCtx,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+            if (!canNotify) return
+
+            val contentPending = PendingIntent.getActivity(
+                appCtx,
+                206,
+                openBannerIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val acceptIntent = Intent(appCtx, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_SWITCH_ACCEPT_STANDBY
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_TARGET_PROFILE_ID, profileId)
+                putExtra(MainActivity.EXTRA_INCOMING_CALLER, callerName)
+                putExtra(MainActivity.EXTRA_INCOMING_FP, fingerprint)
+            }
+            val acceptPending = PendingIntent.getActivity(
+                appCtx,
+                205,
+                acceptIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val rejectIntent = Intent(appCtx, CallForegroundService::class.java).apply {
+                action = ACTION_REJECT_STANDBY_INCOMING
+            }
+            val rejectPending = PendingIntent.getService(
+                appCtx,
+                204,
+                rejectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val notif = NotificationCompat.Builder(appCtx, INCOMING_CALL_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                .setContentTitle(
+                    AppLang.tr(
+                        "[$profileLabel] 📞 สายเรียกเข้า · $callerName",
+                        "[$profileLabel] 📞 Incoming call · $callerName",
+                    )
+                )
+                .setContentText(
+                    AppLang.tr(
+                        "แตะเพื่อสลับโปรไฟล์หรือกดรับสายด้านล่าง",
+                        "Tap to open or use Switch & Answer below",
+                    )
+                )
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setContentIntent(contentPending)
+                .setFullScreenIntent(contentPending, true)
+                .addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    AppLang.tr("ปฏิเสธ", "Decline"),
+                    rejectPending,
+                )
+                .addAction(
+                    android.R.drawable.ic_menu_call,
+                    AppLang.tr("📞 สลับและรับสาย", "📞 Switch & Answer"),
+                    acceptPending,
+                )
+                .build()
+
+            try {
+                NotificationManagerCompat.from(appCtx).notify(STANDBY_INCOMING_CALL_NOTIF_ID, notif)
+            } catch (_: SecurityException) {
+            }
+        }
+
+        fun handleStandbyDirectMessage(
+            context: Context,
+            profileId: String,
+            peerFingerprint: String,
+            displayPeerName: String,
+            bodyText: String,
+        ) {
+            val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, peerFingerprint, profileId) ||
+                PeerPrefs.isPeerMuted(appCtx, peerFingerprint, profileId)
+            ) {
+                return
+            }
+            ensureNotificationChannels(appCtx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+            }
+            val profileLabel = profileDisplayLabel(appCtx, profileId)
+            val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_SWITCH_TO_PROFILE
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_TARGET_PROFILE_ID, profileId)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_FP, peerFingerprint)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_NAME, displayPeerName)
+            }
+            val notifId = standbyMessageNotifId(profileId, peerFingerprint, displayPeerName)
+            val pendingIntent = PendingIntent.getActivity(
+                appCtx,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(appCtx, MESSAGE_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle("💬 [$profileLabel] $displayPeerName")
+                .setContentText(bodyText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+            try {
+                NotificationManagerCompat.from(appCtx).notify(notifId, notif)
+            } catch (_: SecurityException) {
+            }
+        }
+
+        fun showStandbyMissedCallNotification(
+            context: Context,
+            profileId: String,
+            callerName: String,
+            peerFp: String,
+        ) {
+            val appCtx = context.applicationContext
+            val resolvedName = callerName.trim().ifBlank { AppLang.tr("คู่สาย", "Peer") }
+            val cleanFp = peerFp.trim()
+            ensureNotificationChannels(appCtx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+            }
+            val profileLabel = profileDisplayLabel(appCtx, profileId)
+            val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+            val title = AppLang.tr(
+                "[$profileLabel] 📞 สายที่ไม่ได้รับจาก $resolvedName",
+                "[$profileLabel] 📞 Missed call from $resolvedName",
+            )
+            val body = AppLang.tr(
+                "แตะเพื่อสลับโปรไฟล์และเปิดแชท · $timeStr",
+                "Tap to switch profile and open chat · $timeStr",
+            )
+            val openChatIntent = Intent(appCtx, MainActivity::class.java).apply {
+                action = MainActivity.ACTION_SWITCH_TO_PROFILE
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_TARGET_PROFILE_ID, profileId)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_FP, cleanFp)
+                putExtra(MainActivity.EXTRA_OPEN_CHAT_PEER_NAME, resolvedName)
+            }
+            val notifId = standbyMissedCallNotifId(profileId, cleanFp.ifEmpty { resolvedName })
+            val pendingIntent = PendingIntent.getActivity(
+                appCtx,
+                notifId,
+                openChatIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(appCtx, MISSED_CALL_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+            try {
+                NotificationManagerCompat.from(appCtx).notify(notifId, notif)
+            } catch (_: SecurityException) {
+            }
+        }
     }
 
     private var callWakeLock: PowerManager.WakeLock? = null
@@ -970,6 +1221,11 @@ class CallForegroundService : Service() {
                 } else {
                     shutdownServiceCompletely()
                 }
+            }
+
+            ACTION_REJECT_STANDBY_INCOMING -> {
+                TalkEngineManager.rejectStandbyIncomingCall(applicationContext)
+                return START_STICKY
             }
 
             ACTION_STOP_STANDBY -> {
@@ -1081,6 +1337,8 @@ class CallForegroundService : Service() {
     private fun shutdownServiceCompletely(): Int {
         stopEventPoller()
         dismissIncomingCallAlert(applicationContext)
+        dismissStandbyIncomingCallAlert(applicationContext)
+        TalkEngineManager.stopStandbyWatch(applicationContext)
         releaseCallWakeLock()
         releaseWifiLock()
         stopForegroundCompat()
@@ -1207,7 +1465,7 @@ class CallForegroundService : Service() {
         pollTask = scheduler.scheduleWithFixedDelay(
             {
                 try {
-                    if (TalkEngineManager.engineHandle != 0L) {
+                    if (TalkEngineManager.engineHandle != 0L || TalkEngineManager.standbyEngineHandle != 0L) {
                         TalkEngineManager.pollAndDispatchEvents(applicationContext)
                     }
                 } catch (_: Exception) {
@@ -1283,10 +1541,19 @@ class CallForegroundService : Service() {
         )
 
         val activeMeta = ProfileStore.getActiveProfile(this)
-        val appTitle = if (activeMeta.id != ProfileStore.DEFAULT_PROFILE_ID) {
-            "p2pecho [${ProfileStore.displayLabel(activeMeta)}]"
+        val sProfileId = TalkEngineManager.standbyProfileId
+        val standbyMeta = if (!sProfileId.isNullOrBlank()) {
+            ProfileStore.listProfiles(this).firstOrNull { it.id == sProfileId }
         } else {
-            "p2pecho"
+            null
+        }
+        val appTitle = when {
+            standbyMeta != null ->
+                "p2pecho [${ProfileStore.displayLabel(activeMeta)} + 📡 ${ProfileStore.displayLabel(standbyMeta)}]"
+            activeMeta.id != ProfileStore.DEFAULT_PROFILE_ID ->
+                "p2pecho [${ProfileStore.displayLabel(activeMeta)}]"
+            else ->
+                "p2pecho"
         }
 
         return NotificationCompat.Builder(this, STANDBY_CHANNEL_ID)
