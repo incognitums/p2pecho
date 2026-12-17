@@ -189,12 +189,14 @@ class MainActivity : AppCompatActivity() {
     private var isRecordingVoiceNote: Boolean = false
     private var voiceNoteStartedAtElapsedMs: Long = 0L
 
-    // Navigation (2 tabs: 0 = รายชื่อ, 1 = QR ของฉัน)
+    // Navigation (3 tabs: 0 = รายชื่อ, 1 = QR ของฉัน, 2 = ตั้งค่า)
     private var activeTab = 0
     private lateinit var tabBtnContacts: Button
     private lateinit var tabBtnMe: Button
+    private lateinit var tabBtnSettings: Button
     private lateinit var pageContacts: ScrollView
     private lateinit var pageMe: ScrollView
+    private lateinit var pageSettings: ScrollView
     private lateinit var listenStatusBadge: TextView
 
     // Live Network / Relay Health & Debug Log UI
@@ -265,9 +267,14 @@ class MainActivity : AppCompatActivity() {
     private var activeDialogEcho1Input: EditText? = null
     private var activeDialogAliasInput: EditText? = null
 
-    // Tab 1: QR ของฉัน
+    // Tab 1: QR ของฉัน & Tab 2: ตั้งค่า
     private lateinit var meNameText: TextView
     private lateinit var meQrImageView: ImageView
+    private var keyDetailsExpanded: Boolean = false
+    private lateinit var keyDetailsChevronText: TextView
+    private lateinit var keyDetailsContainer: LinearLayout
+    private lateinit var settingsProfileDataTitle: TextView
+    private lateinit var settingsCustomRelayScopeHint: TextView
     private lateinit var advancedChevronText: TextView
     private lateinit var advancedContentContainer: LinearLayout
     private lateinit var meFingerprintText: TextView
@@ -1477,7 +1484,7 @@ class MainActivity : AppCompatActivity() {
         standbyIncomingBanner.addView(standbyIncomingRejectBtn)
         mainHomeLayout.addView(standbyIncomingBanner)
 
-        // 2-Tab Navigation Bar: รายชื่อ | QR ของฉัน
+        // 3-Tab Navigation Bar: รายชื่อ | QR ของฉัน | ตั้งค่า
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = cardDrawable(COL_SURFACE, COL_BORDER, 14)
@@ -1489,8 +1496,10 @@ class MainActivity : AppCompatActivity() {
         }
         tabBtnContacts = makeTabButton(AppLang.tr("รายชื่อ", "Contacts")) { selectTab(0) }
         tabBtnMe = makeTabButton(AppLang.tr("QR ของฉัน", "My QR")) { selectTab(1) }
+        tabBtnSettings = makeTabButton(AppLang.tr("ตั้งค่า", "Settings")) { selectTab(2) }
         tabBar.addView(tabBtnContacts)
         tabBar.addView(tabBtnMe)
+        tabBar.addView(tabBtnSettings)
         mainHomeLayout.addView(tabBar)
 
         // Content Host
@@ -1503,9 +1512,11 @@ class MainActivity : AppCompatActivity() {
         }
         pageContacts = buildContactsPage()
         pageMe = buildMyQrPage()
+        pageSettings = buildSettingsPage()
 
         contentHost.addView(pageContacts)
         contentHost.addView(pageMe)
+        contentHost.addView(pageSettings)
         mainHomeLayout.addView(contentHost)
 
         rootFrame.addView(mainHomeLayout)
@@ -1530,11 +1541,16 @@ class MainActivity : AppCompatActivity() {
         activeTab = index
         pageContacts.visibility = if (index == 0) View.VISIBLE else View.GONE
         pageMe.visibility = if (index == 1) View.VISIBLE else View.GONE
+        pageSettings.visibility = if (index == 2) View.VISIBLE else View.GONE
 
         styleTabButton(tabBtnContacts, index == 0)
         styleTabButton(tabBtnMe, index == 1)
-        if (index == 1) {
+        styleTabButton(tabBtnSettings, index == 2)
+        if (index == 2) {
             refreshReceivedStorageStatsAsync()
+            refreshCustomRelayLabelAsync()
+            updateNetworkAndDebugUi()
+            updateSettingsProfileScopeLabels()
         }
     }
 
@@ -2723,37 +2739,37 @@ class MainActivity : AppCompatActivity() {
         mainQrCard.addView(btnRow)
         col.addView(mainQrCard)
 
-        // Collapsible "⚙️ ข้อมูลขั้นสูง (Advanced)" Card
-        val advCard = makeCard()
-        val advHeaderRow = LinearLayout(this).apply {
+        // Collapsible "🔑 รายละเอียดคีย์ตัวตน (Key Details)" Card (Identity only)
+        val keyDetailsCard = makeCard()
+        val keyDetailsHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(2), 0, dp(2))
         }
-        val advTitle = TextView(this).apply {
-            text = AppLang.tr("⚙️ ข้อมูลขั้นสูง (Advanced)", "⚙️ Advanced Settings")
+        val keyDetailsTitle = TextView(this).apply {
+            text = AppLang.tr("🔑 รายละเอียดคีย์ตัวตน (Key Details)", "🔑 Identity Key Details")
             textSize = 14f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_TEXT)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        advancedChevronText = TextView(this).apply {
+        keyDetailsChevronText = TextView(this).apply {
             text = "▸"
             textSize = 16f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_SUBTEXT)
         }
-        advHeaderRow.addView(advTitle)
-        advHeaderRow.addView(advancedChevronText)
-        advCard.addView(advHeaderRow)
+        keyDetailsHeaderRow.addView(keyDetailsTitle)
+        keyDetailsHeaderRow.addView(keyDetailsChevronText)
+        keyDetailsCard.addView(keyDetailsHeaderRow)
 
-        advancedContentContainer = LinearLayout(this).apply {
+        keyDetailsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             setPadding(0, dp(12), 0, 0)
         }
 
-        advancedContentContainer.addView(makeFieldLabel("Hybrid Fingerprint (Ed25519 + ML-DSA-65)"))
+        keyDetailsContainer.addView(makeFieldLabel("Hybrid Fingerprint (Ed25519 + ML-DSA-65)"))
         meFingerprintText = TextView(this).apply {
             text = "--"
             textSize = 12f
@@ -2762,9 +2778,9 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
             setPadding(0, dp(2), 0, dp(10))
         }
-        advancedContentContainer.addView(meFingerprintText)
+        keyDetailsContainer.addView(meFingerprintText)
 
-        advancedContentContainer.addView(makeFieldLabel("iroh Endpoint ID"))
+        keyDetailsContainer.addView(makeFieldLabel("iroh Endpoint ID"))
         meEndpointText = TextView(this).apply {
             text = "--"
             textSize = 11f
@@ -2773,9 +2789,9 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
             setPadding(0, dp(2), 0, dp(10))
         }
-        advancedContentContainer.addView(meEndpointText)
+        keyDetailsContainer.addView(meEndpointText)
 
-        advancedContentContainer.addView(makeFieldLabel(AppLang.tr("โค้ด ECHO1. ตัวเต็ม", "Full ECHO1. Code")))
+        keyDetailsContainer.addView(makeFieldLabel(AppLang.tr("โค้ด ECHO1. ตัวเต็ม", "Full ECHO1. Code")))
         meEcho1CodeText = TextView(this).apply {
             text = "ECHO1.--"
             textSize = 11f
@@ -2792,10 +2808,15 @@ class MainActivity : AppCompatActivity() {
                 bottomMargin = dp(12)
             }
         }
-        advancedContentContainer.addView(meEcho1CodeText)
+        keyDetailsContainer.addView(meEcho1CodeText)
 
-        advancedContentContainer.addView(
-            makeFieldLabel(AppLang.tr("เปลี่ยนชื่อแสดงผล / สร้างกุญแจใหม่", "Change Display Name / Regenerate Key"))
+        keyDetailsContainer.addView(
+            makeFieldLabel(
+                AppLang.tr(
+                    "เปลี่ยนชื่อและสร้างกุญแจใหม่ (รีเซ็ตตัวตน)",
+                    "Change Display Name & Regenerate Key (Resets ID)",
+                )
+            )
         )
         val renameRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2814,8 +2835,151 @@ class MainActivity : AppCompatActivity() {
         }
         renameRow.addView(renameInput)
         renameRow.addView(regenBtn)
-        advancedContentContainer.addView(renameRow)
+        keyDetailsContainer.addView(renameRow)
 
+        keyDetailsHeaderRow.setOnClickListener {
+            keyDetailsExpanded = !keyDetailsExpanded
+            keyDetailsContainer.visibility = if (keyDetailsExpanded) View.VISIBLE else View.GONE
+            keyDetailsChevronText.text = if (keyDetailsExpanded) "▾" else "▸"
+        }
+
+        keyDetailsCard.addView(keyDetailsContainer)
+        col.addView(keyDetailsCard)
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 2: ตั้งค่า (5-Card Settings with Scope Badges)
+    // -------------------------------------------------------------------------
+    private fun makeSettingsCard(
+        title: String,
+        scopeBadgeText: String,
+        isProfileScoped: Boolean,
+    ): Pair<LinearLayout, TextView> {
+        val card = makeCard()
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+        val titleTv = TextView(this).apply {
+            text = title
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+        }
+        val badgeTv = TextView(this).apply {
+            text = scopeBadgeText
+            textSize = 10.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            maxLines = 1
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            if (isProfileScoped) {
+                background = pillDrawable(COL_EMERALD_BG, COL_EMERALD)
+                setTextColor(COL_EMERALD)
+            } else {
+                background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+                setTextColor(COL_SUBTEXT)
+            }
+        }
+        headerRow.addView(titleTv)
+        headerRow.addView(badgeTv)
+        card.addView(headerRow)
+        return card to titleTv
+    }
+
+    private fun updateSettingsProfileScopeLabels() {
+        val activeMeta = ProfileStore.getActiveProfile(applicationContext)
+        val label = ProfileStore.displayLabel(activeMeta)
+        if (::settingsProfileDataTitle.isInitialized) {
+            settingsProfileDataTitle.text = AppLang.tr(
+                "💾 ข้อมูลและไฟล์สำรอง · $label",
+                "💾 Backup & Storage · $label",
+            )
+        }
+        if (::settingsCustomRelayScopeHint.isInitialized) {
+            settingsCustomRelayScopeHint.text = AppLang.tr(
+                "Custom Relay ผูกเฉพาะโปรไฟล์ \"$label\"",
+                "Custom Relay applies only to \"$label\"",
+            )
+        }
+    }
+
+    private fun buildSettingsPage(): ScrollView {
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(24))
+        }
+
+        val allProfilesBadge = AppLang.tr("ทั้งเครื่อง", "All Profiles")
+        val thisProfileBadge = AppLang.tr("เฉพาะโปรไฟล์นี้", "This Profile")
+
+        // Card 1: ความเป็นส่วนตัวและความปลอดภัย (All Profiles)
+        val (privacyCard, _) = makeSettingsCard(
+            AppLang.tr("🛡️ ความเป็นส่วนตัวและความปลอดภัย", "🛡️ Privacy & Security"),
+            allProfilesBadge,
+            isProfileScoped = false,
+        )
+        appLockSettingBtn = makeActionButton(
+            formatAppLockButtonLabel(),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { showAppLockSettingsDialog() }
+        }
+        privacyCard.addView(appLockSettingBtn)
+
+        screenSecuritySettingBtn = makeActionButton(
+            formatScreenSecurityButtonLabel(),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { toggleScreenSecuritySetting() }
+        }
+        privacyCard.addView(screenSecuritySettingBtn)
+
+        stripImageExifSettingBtn = makeActionButton(
+            formatStripImageExifButtonLabel(),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+            setOnClickListener { toggleStripImageExifSetting() }
+        }
+        privacyCard.addView(stripImageExifSettingBtn)
+        col.addView(privacyCard)
+
+        // Card 2: การรับสายเบื้องหลังและบูตเครื่อง (All Profiles)
+        val (backgroundCard, _) = makeSettingsCard(
+            AppLang.tr("🔋 การรับสายเบื้องหลังและบูตเครื่อง", "🔋 Background & Standby"),
+            allProfilesBadge,
+            isProfileScoped = false,
+        )
         val batteryOptBtn = makeActionButton(
             AppLang.tr("🔋 ตั้งค่าทำงานพื้นหลัง (ไม่จำกัดแบตเตอรี่)", "🔋 Background & Battery Setup"),
             COL_SURFACE_ALT,
@@ -2826,10 +2990,10 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(12) }
+            )
             setOnClickListener { showBackgroundSetupGuideDialog() }
         }
-        advancedContentContainer.addView(batteryOptBtn)
+        backgroundCard.addView(batteryOptBtn)
 
         val initialAutoStart = CallForegroundService.isAutoStartEnabled(applicationContext)
         val autoStartToggleBtn = makeActionButton(
@@ -2863,7 +3027,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-        advancedContentContainer.addView(autoStartToggleBtn)
+        backgroundCard.addView(autoStartToggleBtn)
 
         bootStatusText = TextView(this).apply {
             text = AppLang.tr(
@@ -2878,70 +3042,16 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) }
         }
-        advancedContentContainer.addView(bootStatusText)
+        backgroundCard.addView(bootStatusText)
+        col.addView(backgroundCard)
 
-        languageSettingBtn = makeActionButton(
-            AppLang.tr(
-                "🌐 ภาษา: ${AppLang.modeDisplayLabel(applicationContext)}",
-                "🌐 Language: ${AppLang.modeDisplayLabel(applicationContext)}",
-            ),
-            COL_SURFACE_ALT,
-            COL_ACCENT,
-        ).apply {
-            textSize = 13f
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
-            setOnClickListener { showLanguagePickerDialog() }
-        }
-        advancedContentContainer.addView(languageSettingBtn)
-
-        appLockSettingBtn = makeActionButton(
-            formatAppLockButtonLabel(),
-            COL_SURFACE_ALT,
-            COL_ACCENT,
-        ).apply {
-            textSize = 13f
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) }
-            setOnClickListener { showAppLockSettingsDialog() }
-        }
-        advancedContentContainer.addView(appLockSettingBtn)
-
-        screenSecuritySettingBtn = makeActionButton(
-            formatScreenSecurityButtonLabel(),
-            COL_SURFACE_ALT,
-            COL_ACCENT,
-        ).apply {
-            textSize = 13f
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) }
-            setOnClickListener { toggleScreenSecuritySetting() }
-        }
-        advancedContentContainer.addView(screenSecuritySettingBtn)
-
-        stripImageExifSettingBtn = makeActionButton(
-            formatStripImageExifButtonLabel(),
-            COL_SURFACE_ALT,
-            COL_ACCENT,
-        ).apply {
-            textSize = 13f
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) }
-            setOnClickListener { toggleStripImageExifSetting() }
-        }
-        advancedContentContainer.addView(stripImageExifSettingBtn)
+        // Card 3: ข้อมูลและไฟล์สำรองของโปรไฟล์ (This Profile)
+        val (profileDataCard, profileDataTitleTv) = makeSettingsCard(
+            AppLang.tr("💾 ข้อมูลและไฟล์สำรอง", "💾 Backup & Storage"),
+            thisProfileBadge,
+            isProfileScoped = true,
+        )
+        settingsProfileDataTitle = profileDataTitleTv
 
         exportBackupBtn = makeActionButton(
             AppLang.tr(
@@ -2956,10 +3066,10 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
+            )
             setOnClickListener { showExportBackupDialog() }
         }
-        advancedContentContainer.addView(exportBackupBtn)
+        profileDataCard.addView(exportBackupBtn)
 
         importBackupBtn = makeActionButton(
             AppLang.tr(
@@ -2977,10 +3087,10 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(8) }
             setOnClickListener { showRestoreBackupConfirmDialog() }
         }
-        advancedContentContainer.addView(importBackupBtn)
+        profileDataCard.addView(importBackupBtn)
 
         // L4: Storage usage & cleanup for received_files
-        advancedContentContainer.addView(
+        profileDataCard.addView(
             makeFieldLabel(AppLang.tr("พื้นที่จัดเก็บไฟล์ที่รับมา (received_files)", "Received Files Storage (received_files)")).apply {
                 setPadding(0, dp(14), 0, dp(4))
             }
@@ -2997,7 +3107,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(8) }
         }
-        advancedContentContainer.addView(receivedStorageStatsText)
+        profileDataCard.addView(receivedStorageStatsText)
 
         clearReceivedFilesBtn = makeActionButton(
             AppLang.tr("🧹 ล้างไฟล์ที่รับมา", "🧹 Clear Received Files"),
@@ -3012,11 +3122,20 @@ class MainActivity : AppCompatActivity() {
             )
             setOnClickListener { confirmAndClearReceivedFiles() }
         }
-        advancedContentContainer.addView(clearReceivedFilesBtn)
+        profileDataCard.addView(clearReceivedFilesBtn)
+        col.addView(profileDataCard)
 
-        // Custom iroh-relay URL configuration
-        customRelayBtn = makeActionButton(
-            formatCustomRelayButtonLabel(null),
+        // Card 4: แอปและการอัปเดต (All Profiles)
+        val (appUpdatesCard, _) = makeSettingsCard(
+            AppLang.tr("🌐 แอปและการอัปเดต", "🌐 App & Updates"),
+            allProfilesBadge,
+            isProfileScoped = false,
+        )
+        languageSettingBtn = makeActionButton(
+            AppLang.tr(
+                "🌐 ภาษา: ${AppLang.modeDisplayLabel(applicationContext)}",
+                "🌐 Language: ${AppLang.modeDisplayLabel(applicationContext)}",
+            ),
             COL_SURFACE_ALT,
             COL_ACCENT,
         ).apply {
@@ -3025,10 +3144,10 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
-            setOnClickListener { showCustomRelayDialog() }
+            )
+            setOnClickListener { showLanguagePickerDialog() }
         }
-        advancedContentContainer.addView(customRelayBtn)
+        appUpdatesCard.addView(languageSettingBtn)
 
         // Opt-in GitHub Release update check (only runs when user explicitly taps this button)
         checkUpdateBtn = makeActionButton(
@@ -3044,7 +3163,65 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(8) }
             setOnClickListener { checkForLatestReleaseOnGitHub() }
         }
-        advancedContentContainer.addView(checkUpdateBtn)
+        appUpdatesCard.addView(checkUpdateBtn)
+        col.addView(appUpdatesCard)
+
+        // Card 5: ขั้นสูงและการตรวจสอบ (Collapsible, default collapsed)
+        val advCard = makeCard()
+        val advHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        val advTitle = TextView(this).apply {
+            text = AppLang.tr("🔧 ขั้นสูงและการตรวจสอบ", "🔧 Advanced & Diagnostics")
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        advancedChevronText = TextView(this).apply {
+            text = "▸"
+            textSize = 16f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_SUBTEXT)
+        }
+        advHeaderRow.addView(advTitle)
+        advHeaderRow.addView(advancedChevronText)
+        advCard.addView(advHeaderRow)
+
+        advancedContentContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(12), 0, 0)
+        }
+
+        settingsCustomRelayScopeHint = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            setTextColor(COL_EMERALD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(6) }
+        }
+        advancedContentContainer.addView(settingsCustomRelayScopeHint)
+
+        // Custom iroh-relay URL configuration
+        customRelayBtn = makeActionButton(
+            formatCustomRelayButtonLabel(null),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 13f
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { showCustomRelayDialog() }
+        }
+        advancedContentContainer.addView(customRelayBtn)
 
         // Network Health Status & Manual Refresh
         advancedContentContainer.addView(
@@ -3165,6 +3342,7 @@ class MainActivity : AppCompatActivity() {
         advCard.addView(advancedContentContainer)
         col.addView(advCard)
 
+        updateSettingsProfileScopeLabels()
         refreshReceivedStorageStatsAsync()
         scroll.addView(col)
         return scroll
@@ -8621,12 +8799,14 @@ class MainActivity : AppCompatActivity() {
         Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 14f
+            textSize = 13f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTypeface(Typeface.DEFAULT_BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             minHeight = 0
             minimumHeight = 0
-            setPadding(dp(8), dp(10), dp(8), dp(10))
+            setPadding(dp(6), dp(9), dp(6), dp(9))
             setOnClickListener { onClick() }
         }
 
@@ -9639,6 +9819,7 @@ class MainActivity : AppCompatActivity() {
                 "${active.icon} $label$lockBadge · Switch ▾",
             )
         }
+        updateSettingsProfileScopeLabels()
     }
 
     private fun refreshStandbyIncomingBanner() {
