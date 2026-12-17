@@ -14,7 +14,7 @@ Always verify file integrity and the signing certificate before installing:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-apksigner verify --print-certs p2pecho-android-0.4.0-arm64-v8a-release.apk
+apksigner verify --print-certs p2pecho-android-0.5.0-arm64-v8a-release.apk
 ```
 
 Expected official release certificate fingerprint (`v0.2.0+`):
@@ -34,7 +34,10 @@ To receive update notifications directly from GitHub Releases on Android:
    ```regex
    p2pecho-android-.*-arm64-v8a-release\.apk
    ```
-3. You can also perform a manual, opt-in update check inside the app at **Settings → App & Updates → Check for Updates (GitHub)**. The app never queries GitHub automatically on startup or in the background.
+3. You can also check for updates directly inside **Settings → App & Updates**:
+   - **Manual Check (GitHub):** Queries GitHub Releases only when tapped.
+   - **Opt-In Daily Auto-Check (OFF by default):** When enabled, checks GitHub at most once per 24 hours on launch (never during active/ringing calls or while App Lock is locked) and surfaces a dismissible Home Update Banner.
+   - **3-Layer Verified In-App APK Installer (`REQUEST_INSTALL_PACKAGES`):** Downloads only over HTTPS from allowlisted GitHub hosts (`api.github.com`, `github.com`, `*.githubusercontent.com`) across redirects, verifies `SHA256SUMS.txt`, enforces anti-downgrade checks, and pins the official Release signing certificate (`4e403797...`) before opening Android's installer.
 
 ---
 
@@ -43,11 +46,11 @@ To receive update notifications directly from GitHub Releases on Android:
 The repository now includes the baseline metadata and licensing required for third-party open-source Android repositories:
 
 - **Free & Open-Source License:** `GPL-3.0-or-later` (`LICENSE`).
-- **Fastlane Android Metadata:** `fastlane/metadata/android/en-US/` and `fastlane/metadata/android/th/` (titles, short/full descriptions, changelogs for `versionCode` `3` and `4`, and `512x512` `icon.png` copied from `docs/logo.png`).
+- **Fastlane Android Metadata:** `fastlane/metadata/android/en-US/` and `fastlane/metadata/android/th/` (titles, short/full descriptions, changelogs for `versionCode` `3`, `4`, and `5`, and `512x512` `icon.png` copied from `docs/logo.png`).
 - **Zero Proprietary Trackers / Play Services:** No Google Play Services, Firebase, crash-reporting SDKs, or cloud push providers.
 - **Source-Buildable Workflow:** Both Rust (`aarch64-linux-android` `release-android`) and Android Gradle builds are documented and run via GitHub Actions (`.github/workflows/ci-release.yml`).
 
-> **Note:** Official GitHub Release APKs can be submitted to **IzzyOnDroid** (with verified developer signature or reproducible builds) and **F-Droid** in a dedicated submission step after the `v0.4.0` release bump.
+> **Note:** Official GitHub Release APKs (`v0.5.0+`) include `REQUEST_INSTALL_PACKAGES` for verified in-app GitHub updates (suitable for direct download, Obtainium, and IzzyOnDroid); an F-Droid main-repo flavor can simply omit `REQUEST_INSTALL_PACKAGES` and self-install in a dedicated submission step.
 
 ---
 

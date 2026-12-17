@@ -1,0 +1,4 @@
+- Opt-in daily GitHub Release update check (OFF by default; never checks during calls or while App Lock is locked)
+- Dismissible Home Update Banner with Skip version and Release Notes preview
+- 3-layer verified in-app APK updater: HTTPS GitHub host allowlist across redirects, SHA256SUMS.txt check, anti-downgrade guard, and official signing cert pinning
+- Dedicated background update executor so downloads never block call/chat operations
