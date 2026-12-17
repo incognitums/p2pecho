@@ -294,8 +294,22 @@ object TalkEngineManager {
     private val uiQueueLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    sealed class ProfileInitResult {
+        data class Unlocked(val summary: IdentitySummary, val profileId: String) : ProfileInitResult()
+        data class PassphraseRequired(val profileId: String) : ProfileInitResult()
+        data class Error(val message: String) : ProfileInitResult()
+    }
+
     @Volatile
     var engineHandle: Long = 0L
+        private set
+
+    @Volatile
+    var activeProfileId: String = ProfileStore.DEFAULT_PROFILE_ID
+        private set
+
+    @Volatile
+    var isProfileLockedByPassphrase: Boolean = false
         private set
 
     @Volatile
@@ -509,11 +523,15 @@ object TalkEngineManager {
         val appCtx = context.applicationContext
         val fpKey = fingerprint.trim().lowercase(Locale.US)
         if (fpKey.isNotEmpty()) {
-            val prefs = appCtx.getSharedPreferences(
-                PREFS_NICKNAMES,
-                Context.MODE_PRIVATE,
-            )
-            prefs.getString(fpKey, null)?.takeIf { it.isNotBlank() }?.let { return it }
+            val scoped = ProfileStore.getActiveProfilePrefs(appCtx)
+            scoped.getString("contact_nick_$fpKey", null)?.takeIf { it.isNotBlank() }?.let { return it }
+            if (ProfileStore.getActiveProfileId(appCtx) == ProfileStore.DEFAULT_PROFILE_ID) {
+                val legacy = appCtx.getSharedPreferences(
+                    PREFS_NICKNAMES,
+                    Context.MODE_PRIVATE,
+                )
+                legacy.getString(fpKey, null)?.takeIf { it.isNotBlank() }?.let { return it }
+            }
 
             val handle = engineHandle
             if (handle != 0L) {
@@ -574,11 +592,12 @@ object TalkEngineManager {
      * polling across ForegroundService and Activity can never occur.
      */
     fun pollAndDispatchEvents(context: Context) {
-        val handle = engineHandle
-        if (handle == 0L) return
+        if (engineHandle == 0L) return
         val appCtx = context.applicationContext
 
         synchronized(pollLock) {
+            val handle = engineHandle
+            if (handle == 0L) return
             val raw = NativeTalkBridge.nativePollEventsJson(handle)
             val parsed = NativeTalkBridge.parseArrayEnvelope(raw)
             if (parsed !is NativeTalkBridge.JniResult.Ok) return
@@ -838,26 +857,93 @@ object TalkEngineManager {
         }
     }
 
-    fun ensureInitialized(context: Context): Result<IdentitySummary> {
+    fun ensureInitialized(
+        context: Context,
+        passphrase: String? = null,
+    ): Result<IdentitySummary> {
+        val targetId = ProfileStore.getActiveProfileId(context)
+        return when (val res = ensureProfileInitialized(context, targetId, passphrase)) {
+            is ProfileInitResult.Unlocked -> Result.success(res.summary)
+            is ProfileInitResult.PassphraseRequired -> Result.failure(
+                IllegalStateException("Passphrase required to unlock profile '${res.profileId}'")
+            )
+            is ProfileInitResult.Error -> Result.failure(IllegalStateException(res.message))
+        }
+    }
+
+    private fun isPassphraseError(error: String): Boolean {
+        val lower = error.lowercase(Locale.US)
+        return lower.contains("passphrase") || lower.contains("decrypt") || lower.contains("wrong")
+    }
+
+    private fun teardownActiveEngineLocked() {
+        val oldHandle = engineHandle
+        engineHandle = 0L
+        isListening = false
+        unreadCountsByPeer.clear()
+        pendingIncomingCaller = null
+        pendingIncomingFingerprint = null
+        pendingCallWaitingCaller = null
+        pendingCallWaitingFingerprint = null
+        activePeerName = null
+        activePeerFingerprint = null
+        activeCallDirection = null
+        activeCallStartedEpochSec = 0L
+        activeCallStartedElapsedMs = 0L
+        activeCallCodec = ""
+        activeCallRoute = ""
+        synchronized(uiQueueLock) {
+            pendingUiEvents.clear()
+        }
+        if (oldHandle != 0L) {
+            try {
+                NativeTalkBridge.nativeStopListen(oldHandle)
+            } catch (_: Exception) {
+            }
+            try {
+                NativeTalkBridge.nativeDestroyEngine(oldHandle)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun ensureProfileInitialized(
+        context: Context,
+        profileId: String = ProfileStore.getActiveProfileId(context),
+        passphrase: String? = null,
+    ): ProfileInitResult {
         val appCtx = context.applicationContext
         AppLang.init(appCtx)
         DebugLogStore.init(appCtx)
+        if (!ProfileStore.isValidProfileId(profileId)) {
+            return ProfileInitResult.Error("Invalid profile id")
+        }
         synchronized(lock) {
             // Mandatory: initialize ndk-context BEFORE creating TalkEngine / iroh endpoint.
             val ctxRes = NativeTalkBridge.parseObjectEnvelope(
                 NativeTalkBridge.nativeInitAndroidContext(appCtx)
             )
             if (ctxRes is NativeTalkBridge.JniResult.Err) {
-                return Result.failure(IllegalStateException("Context init failed: ${ctxRes.error}"))
+                return ProfileInitResult.Error("Context init failed: ${ctxRes.error}")
             }
 
-            val stateDir = File(appCtx.filesDir, "p2pecho-state").apply { mkdirs() }
+            if (engineHandle != 0L && activeProfileId != profileId) {
+                if (inCall) {
+                    return ProfileInitResult.Error("Cannot switch profile during an active call")
+                }
+                synchronized(pollLock) {
+                    teardownActiveEngineLocked()
+                }
+            }
+
+            val stateDir = ProfileStore.getStateDir(appCtx, profileId).apply { mkdirs() }
             if (engineHandle == 0L) {
                 val handle = NativeTalkBridge.nativeCreateEngine(stateDir.absolutePath)
                 if (handle == 0L) {
-                    return Result.failure(IllegalStateException("nativeCreateEngine returned null handle"))
+                    return ProfileInitResult.Error("nativeCreateEngine returned null handle")
                 }
                 engineHandle = handle
+                activeProfileId = profileId
             }
 
             if (audioEngine == null) {
@@ -869,28 +955,216 @@ object TalkEngineManager {
                 NativeTalkBridge.nativeWhoamiJson(engineHandle)
             )
             if (whoami is NativeTalkBridge.JniResult.Ok) {
-                return Result.success(IdentitySummary.fromJson(whoami.data))
+                isProfileLockedByPassphrase = false
+                return ProfileInitResult.Unlocked(IdentitySummary.fromJson(whoami.data), profileId)
             }
 
-            // Attempt unlock if identity.enc exists; otherwise initialize a new identity.
+            // CRITICAL: Never overwrite an existing identity.enc!
             val idFile = File(stateDir, "identity.enc")
             if (idFile.isFile) {
+                val needsPassphrase = ProfileStore.isIdentityPassphraseProtected(stateDir)
+                if (needsPassphrase && passphrase.isNullOrEmpty()) {
+                    isProfileLockedByPassphrase = true
+                    return ProfileInitResult.PassphraseRequired(profileId)
+                }
                 val unlocked = NativeTalkBridge.parseObjectEnvelope(
-                    NativeTalkBridge.nativeUnlockIdentity(engineHandle, null)
+                    NativeTalkBridge.nativeUnlockIdentity(engineHandle, passphrase?.ifEmpty { null })
                 )
-                if (unlocked is NativeTalkBridge.JniResult.Ok) {
-                    return Result.success(IdentitySummary.fromJson(unlocked.data))
+                return when (unlocked) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        isProfileLockedByPassphrase = false
+                        ProfileInitResult.Unlocked(IdentitySummary.fromJson(unlocked.data), profileId)
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        if (needsPassphrase || isPassphraseError(unlocked.error)) {
+                            isProfileLockedByPassphrase = true
+                            ProfileInitResult.PassphraseRequired(profileId)
+                        } else {
+                            ProfileInitResult.Error(unlocked.error)
+                        }
+                    }
                 }
             }
 
             val defaultName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android-Peer"
             val created = NativeTalkBridge.parseObjectEnvelope(
-                NativeTalkBridge.nativeInitIdentity(engineHandle, defaultName, null)
+                NativeTalkBridge.nativeInitIdentity(engineHandle, defaultName, passphrase?.ifEmpty { null })
             )
             return when (created) {
-                is NativeTalkBridge.JniResult.Ok -> Result.success(IdentitySummary.fromJson(created.data))
-                is NativeTalkBridge.JniResult.Err -> Result.failure(IllegalStateException(created.error))
+                is NativeTalkBridge.JniResult.Ok -> {
+                    isProfileLockedByPassphrase = false
+                    ProfileInitResult.Unlocked(IdentitySummary.fromJson(created.data), profileId)
+                }
+                is NativeTalkBridge.JniResult.Err -> ProfileInitResult.Error(created.error)
             }
+        }
+    }
+
+    fun switchProfile(
+        context: Context,
+        targetProfileId: String,
+        passphrase: String? = null,
+    ): ProfileInitResult {
+        val appCtx = context.applicationContext
+        AppLang.init(appCtx)
+        DebugLogStore.init(appCtx)
+        if (!ProfileStore.isValidProfileId(targetProfileId)) {
+            return ProfileInitResult.Error("Invalid profile id")
+        }
+        if (inCall) {
+            return ProfileInitResult.Error("Cannot switch profile during an active call")
+        }
+
+        val stateDir = ProfileStore.getStateDir(appCtx, targetProfileId).apply { mkdirs() }
+        val idFile = File(stateDir, "identity.enc")
+        val needsPassphrase = idFile.isFile && ProfileStore.isIdentityPassphraseProtected(stateDir)
+        if (needsPassphrase && passphrase.isNullOrEmpty()) {
+            return ProfileInitResult.PassphraseRequired(targetProfileId)
+        }
+
+        synchronized(lock) {
+            if (inCall) {
+                return ProfileInitResult.Error("Cannot switch profile during an active call")
+            }
+            if (engineHandle != 0L && activeProfileId == targetProfileId) {
+                val whoami = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeWhoamiJson(engineHandle)
+                )
+                if (whoami is NativeTalkBridge.JniResult.Ok) {
+                    isProfileLockedByPassphrase = false
+                    return ProfileInitResult.Unlocked(IdentitySummary.fromJson(whoami.data), targetProfileId)
+                }
+            }
+
+            val ctxRes = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeInitAndroidContext(appCtx)
+            )
+            if (ctxRes is NativeTalkBridge.JniResult.Err) {
+                return ProfileInitResult.Error("Context init failed: ${ctxRes.error}")
+            }
+
+            // Probe/unlock target handle FIRST so wrong passphrase never drops the active profile.
+            val tempHandle = NativeTalkBridge.nativeCreateEngine(stateDir.absolutePath)
+            if (tempHandle == 0L) {
+                return ProfileInitResult.Error("nativeCreateEngine returned null handle")
+            }
+
+            val summaryResult: ProfileInitResult = if (idFile.isFile) {
+                val unlocked = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeUnlockIdentity(tempHandle, passphrase?.ifEmpty { null })
+                )
+                when (unlocked) {
+                    is NativeTalkBridge.JniResult.Ok ->
+                        ProfileInitResult.Unlocked(IdentitySummary.fromJson(unlocked.data), targetProfileId)
+                    is NativeTalkBridge.JniResult.Err -> {
+                        if (needsPassphrase || isPassphraseError(unlocked.error)) {
+                            ProfileInitResult.PassphraseRequired(targetProfileId)
+                        } else {
+                            ProfileInitResult.Error(unlocked.error)
+                        }
+                    }
+                }
+            } else {
+                val defaultName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android-Peer"
+                val created = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeInitIdentity(tempHandle, defaultName, passphrase?.ifEmpty { null })
+                )
+                when (created) {
+                    is NativeTalkBridge.JniResult.Ok ->
+                        ProfileInitResult.Unlocked(IdentitySummary.fromJson(created.data), targetProfileId)
+                    is NativeTalkBridge.JniResult.Err ->
+                        ProfileInitResult.Error(created.error)
+                }
+            }
+
+            if (summaryResult !is ProfileInitResult.Unlocked) {
+                try {
+                    NativeTalkBridge.nativeDestroyEngine(tempHandle)
+                } catch (_: Exception) {
+                }
+                return summaryResult
+            }
+
+            synchronized(pollLock) {
+                teardownActiveEngineLocked()
+                engineHandle = tempHandle
+                activeProfileId = targetProfileId
+                isProfileLockedByPassphrase = false
+            }
+            if (audioEngine == null) {
+                audioEngine = VoiceAudioEngine(appCtx).also { attachAudioEngineListeners(it) }
+            }
+            ProfileStore.setActiveProfileId(appCtx, targetProfileId)
+            return summaryResult
+        }
+    }
+
+    fun createAndSwitchProfile(
+        context: Context,
+        label: String,
+        icon: String,
+        displayName: String,
+        passphrase: String?,
+    ): ProfileInitResult {
+        val appCtx = context.applicationContext
+        AppLang.init(appCtx)
+        DebugLogStore.init(appCtx)
+        if (inCall) {
+            return ProfileInitResult.Error("Cannot switch profile during an active call")
+        }
+        val cleanPw = passphrase?.takeIf { it.isNotEmpty() }
+        val meta = try {
+            ProfileStore.createProfileMeta(appCtx, label, icon)
+        } catch (e: Exception) {
+            return ProfileInitResult.Error(e.message ?: "Cannot create profile")
+        }
+        val stateDir = ProfileStore.getStateDir(appCtx, meta.id).apply { mkdirs() }
+
+        synchronized(lock) {
+            if (inCall) {
+                ProfileStore.deleteProfileData(appCtx, meta.id)
+                return ProfileInitResult.Error("Cannot switch profile during an active call")
+            }
+            val ctxRes = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeInitAndroidContext(appCtx)
+            )
+            if (ctxRes is NativeTalkBridge.JniResult.Err) {
+                ProfileStore.deleteProfileData(appCtx, meta.id)
+                return ProfileInitResult.Error("Context init failed: ${ctxRes.error}")
+            }
+
+            val newHandle = NativeTalkBridge.nativeCreateEngine(stateDir.absolutePath)
+            if (newHandle == 0L) {
+                ProfileStore.deleteProfileData(appCtx, meta.id)
+                return ProfileInitResult.Error("nativeCreateEngine returned null handle")
+            }
+            val resolvedName = displayName.trim().ifBlank {
+                label.trim().ifBlank { Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android-Peer" }
+            }
+            val created = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeInitIdentity(newHandle, resolvedName, cleanPw)
+            )
+            if (created !is NativeTalkBridge.JniResult.Ok) {
+                try {
+                    NativeTalkBridge.nativeDestroyEngine(newHandle)
+                } catch (_: Exception) {
+                }
+                ProfileStore.deleteProfileData(appCtx, meta.id)
+                val errMsg = (created as NativeTalkBridge.JniResult.Err).error
+                return ProfileInitResult.Error(errMsg)
+            }
+
+            synchronized(pollLock) {
+                teardownActiveEngineLocked()
+                engineHandle = newHandle
+                activeProfileId = meta.id
+                isProfileLockedByPassphrase = false
+            }
+            if (audioEngine == null) {
+                audioEngine = VoiceAudioEngine(appCtx).also { attachAudioEngineListeners(it) }
+            }
+            ProfileStore.setActiveProfileId(appCtx, meta.id)
+            return ProfileInitResult.Unlocked(IdentitySummary.fromJson(created.data), meta.id)
         }
     }
 

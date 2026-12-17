@@ -129,8 +129,7 @@ object CallLogStore {
 
     fun clearAll(context: Context) {
         synchronized(lock) {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ProfileStore.getActiveProfilePrefs(context)
                 .edit()
                 .remove(KEY_CALL_LOGS)
                 .apply()
@@ -150,8 +149,7 @@ object CallLogStore {
     }
 
     private fun loadInternal(context: Context): List<CallLogEntry> {
-        val raw = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = ProfileStore.getActiveProfilePrefs(context)
             .getString(KEY_CALL_LOGS, null)
             ?.trim()
             .orEmpty()
@@ -210,8 +208,7 @@ object CallLogStore {
                 }
             )
         }
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ProfileStore.getActiveProfilePrefs(context)
             .edit()
             .putString(KEY_CALL_LOGS, arr.toString())
             .apply()

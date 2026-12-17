@@ -185,8 +185,7 @@ object MissedCallStore {
 
     fun clearAll(context: Context) {
         synchronized(lock) {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ProfileStore.getActiveProfilePrefs(context)
                 .edit()
                 .remove(KEY_MISSED_CALLS)
                 .apply()
@@ -194,8 +193,7 @@ object MissedCallStore {
     }
 
     private fun loadInternal(context: Context): List<MissedCallEntry> {
-        val raw = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = ProfileStore.getActiveProfilePrefs(context)
             .getString(KEY_MISSED_CALLS, null)
             ?.trim()
             .orEmpty()
@@ -233,8 +231,7 @@ object MissedCallStore {
                 }
             )
         }
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ProfileStore.getActiveProfilePrefs(context)
             .edit()
             .putString(KEY_MISSED_CALLS, arr.toString())
             .apply()

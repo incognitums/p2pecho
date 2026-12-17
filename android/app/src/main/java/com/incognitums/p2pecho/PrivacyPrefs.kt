@@ -147,8 +147,7 @@ object PrivacyPrefs {
     fun getDisappearTtlSeconds(context: Context, peerFingerprint: String): Long {
         val key = peerFingerprint.trim().lowercase(Locale.US)
         if (key.isEmpty()) return 0L
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return ProfileStore.getActiveProfilePrefs(context)
             .getLong(KEY_DISAPPEAR_PREFIX + key, 0L)
             .coerceAtLeast(0L)
     }
@@ -156,8 +155,7 @@ object PrivacyPrefs {
     fun setDisappearTtlSeconds(context: Context, peerFingerprint: String, ttlSeconds: Long) {
         val key = peerFingerprint.trim().lowercase(Locale.US)
         if (key.isEmpty()) return
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = ProfileStore.getActiveProfilePrefs(context)
         val cleanTtl = ttlSeconds.coerceAtLeast(0L)
         if (cleanTtl == 0L) {
             prefs.edit().remove(KEY_DISAPPEAR_PREFIX + key).apply()

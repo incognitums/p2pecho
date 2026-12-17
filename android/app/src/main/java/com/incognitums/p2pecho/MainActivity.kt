@@ -278,6 +278,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bootStatusText: TextView
     private lateinit var quickLockBadge: TextView
     private lateinit var langSwitchBadge: TextView
+    private lateinit var profileSwitchPill: TextView
     private lateinit var languageSettingBtn: Button
     private lateinit var appLockSettingBtn: Button
     private lateinit var screenSecuritySettingBtn: Button
@@ -970,10 +971,14 @@ class MainActivity : AppCompatActivity() {
     private fun initializeEngineAsync() {
         listenStatusBadge.text = AppLang.tr("กำลังเตรียมระบบ...", "Starting...")
         listenStatusBadge.setTextColor(COL_ACCENT)
+        if (::profileSwitchPill.isInitialized) {
+            updateProfileSwitchPillUi()
+        }
+        val targetProfileId = ProfileStore.getActiveProfileId(applicationContext)
         worker.execute {
-            val res = TalkEngineManager.ensureInitialized(applicationContext)
-            res.fold(
-                onSuccess = { id ->
+            when (val res = TalkEngineManager.ensureProfileInitialized(applicationContext, targetProfileId, null)) {
+                is TalkEngineManager.ProfileInitResult.Unlocked -> {
+                    val id = res.summary
                     val handle = TalkEngineManager.engineHandle
                     var listenError: String? = null
                     if (handle != 0L && !TalkEngineManager.isListening) {
@@ -996,6 +1001,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         currentIdentity = id
                         bindIdentityUi(id)
+                        updateProfileSwitchPillUi()
                         updateListenBadgeUi()
                         updateNetworkAndDebugUi()
                         refreshContactsAsync()
@@ -1016,16 +1022,26 @@ class MainActivity : AppCompatActivity() {
                             maybePromptBatteryOptimizationOnce()
                         }
                     }
-                },
-                onFailure = { err ->
+                }
+                is TalkEngineManager.ProfileInitResult.PassphraseRequired -> {
                     runOnUiThread {
+                        updateProfileSwitchPillUi()
+                        listenStatusBadge.text = AppLang.tr("🔐 ล็อกอยู่", "🔐 Locked")
+                        listenStatusBadge.setTextColor(COL_AMBER)
+                        listenStatusBadge.background = pillDrawable(COL_SURFACE_ALT, COL_AMBER)
+                        showUnlockProfileDialog(res.profileId, isColdStart = true)
+                    }
+                }
+                is TalkEngineManager.ProfileInitResult.Error -> {
+                    runOnUiThread {
+                        updateProfileSwitchPillUi()
                         listenStatusBadge.text = AppLang.tr("○ ระบบขัดข้อง", "○ Engine Error")
                         listenStatusBadge.setTextColor(COL_DANGER)
                         listenStatusBadge.background = pillDrawable(COL_SURFACE_ALT, COL_DANGER)
-                        toast(AppLang.tr("เริ่มต้นระบบไม่สำเร็จ: ${err.message}", "Init failed: ${err.message}"))
+                        toast(AppLang.tr("เริ่มต้นระบบไม่สำเร็จ: ${res.message}", "Init failed: ${res.message}"))
                     }
                 }
-            )
+            }
         }
     }
 
@@ -1343,6 +1359,24 @@ class MainActivity : AppCompatActivity() {
         headerRow.addView(langSwitchBadge)
         headerRow.addView(listenStatusBadge)
         mainHomeLayout.addView(headerRow)
+
+        profileSwitchPill = TextView(this).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+            background = pillDrawable(COL_SURFACE_ALT, COL_BORDER)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+            setOnClickListener { showProfileManagerDialog() }
+        }
+        updateProfileSwitchPillUi()
+        mainHomeLayout.addView(profileSwitchPill)
 
         // 2-Tab Navigation Bar: รายชื่อ | QR ของฉัน
         val tabBar = LinearLayout(this).apply {
@@ -3079,6 +3113,7 @@ class MainActivity : AppCompatActivity() {
                                 MissedCallStore.clearAll(applicationContext)
                                 CallLogStore.clearAll(applicationContext)
                                 PeerPrefs.clearAll(applicationContext)
+                                updateProfileSwitchPillUi()
                                 refreshMissedCallsBanner()
                                 if (shouldRestartListen) {
                                     if (listenRestartErr == null) {
@@ -4460,6 +4495,7 @@ class MainActivity : AppCompatActivity() {
                             MissedCallStore.clearAll(applicationContext)
                             CallLogStore.clearAll(applicationContext)
                             PeerPrefs.clearAll(applicationContext)
+                            updateProfileSwitchPillUi()
                             refreshMissedCallsBanner()
                             if (::directChatOverlay.isInitialized) {
                                 directChatOverlay.visibility = View.GONE
@@ -7823,7 +7859,7 @@ class MainActivity : AppCompatActivity() {
     // L4: Received Files Storage Usage & Safe Cleanup
     // -------------------------------------------------------------------------
     private fun getReceivedFilesDir(): File =
-        File(File(filesDir, "p2pecho-state"), "received_files")
+        File(ProfileStore.getActiveStateDir(applicationContext), "received_files")
 
     private fun computeReceivedFilesStats(): Pair<Int, Long> {
         val dir = getReceivedFilesDir()
@@ -7893,7 +7929,7 @@ class MainActivity : AppCompatActivity() {
             clearReceivedFilesBtn.isEnabled = false
         }
         mediaExecutor.execute {
-            val stateRoot = File(filesDir, "p2pecho-state").canonicalFile
+            val stateRoot = ProfileStore.getActiveStateDir(applicationContext).canonicalFile
             val receivedDir = File(stateRoot, "received_files").canonicalFile
             var deletedFiles = 0
             if (receivedDir.parentFile == stateRoot && receivedDir.exists() && receivedDir.isDirectory) {
@@ -8315,18 +8351,33 @@ class MainActivity : AppCompatActivity() {
     // -------------------------------------------------------------------------
     private fun getNicknameOverride(fingerprint: String): String? {
         if (fingerprint.isBlank()) return null
-        val prefs = getSharedPreferences(PREFS_NICKNAMES, Context.MODE_PRIVATE)
-        return prefs.getString(fingerprint.lowercase(Locale.US), null)?.takeIf { it.isNotBlank() }
+        val key = fingerprint.lowercase(Locale.US)
+        val scoped = ProfileStore.getActiveProfilePrefs(applicationContext)
+        scoped.getString("contact_nick_$key", null)?.takeIf { it.isNotBlank() }?.let { return it }
+        if (ProfileStore.getActiveProfileId(applicationContext) == ProfileStore.DEFAULT_PROFILE_ID) {
+            val legacy = getSharedPreferences(PREFS_NICKNAMES, Context.MODE_PRIVATE)
+            return legacy.getString(key, null)?.takeIf { it.isNotBlank() }
+        }
+        return null
     }
 
     private fun saveNicknameOverride(fingerprint: String, nickname: String) {
         if (fingerprint.isBlank()) return
-        val prefs = getSharedPreferences(PREFS_NICKNAMES, Context.MODE_PRIVATE)
         val key = fingerprint.lowercase(Locale.US)
+        val scoped = ProfileStore.getActiveProfilePrefs(applicationContext)
         if (nickname.isBlank()) {
-            prefs.edit().remove(key).apply()
+            scoped.edit().remove("contact_nick_$key").apply()
+            if (ProfileStore.getActiveProfileId(applicationContext) == ProfileStore.DEFAULT_PROFILE_ID) {
+                getSharedPreferences(PREFS_NICKNAMES, Context.MODE_PRIVATE).edit().remove(key).apply()
+            }
         } else {
-            prefs.edit().putString(key, nickname.trim()).apply()
+            scoped.edit().putString("contact_nick_$key", nickname.trim()).apply()
+            if (ProfileStore.getActiveProfileId(applicationContext) == ProfileStore.DEFAULT_PROFILE_ID) {
+                getSharedPreferences(PREFS_NICKNAMES, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(key, nickname.trim())
+                    .apply()
+            }
         }
     }
 
@@ -9406,6 +9457,552 @@ class MainActivity : AppCompatActivity() {
             "$displayName · $timeStr"
         }
         missedCallsBanner.visibility = View.VISIBLE
+    }
+
+    // -------------------------------------------------------------------------
+    // AA1: Private Profiles ("Virtual Crypto SIM") UI & Lifecycle
+    // -------------------------------------------------------------------------
+    private fun updateProfileSwitchPillUi() {
+        if (!::profileSwitchPill.isInitialized) return
+        val active = ProfileStore.getActiveProfile(applicationContext)
+        val label = ProfileStore.displayLabel(active)
+        val isLocked = ProfileStore.isIdentityPassphraseProtected(
+            ProfileStore.getStateDir(applicationContext, active.id)
+        )
+        val lockBadge = if (isLocked) " 🔐" else ""
+        profileSwitchPill.text = AppLang.tr(
+            "${active.icon} $label$lockBadge · สลับโปรไฟล์ ▾",
+            "${active.icon} $label$lockBadge · Switch ▾",
+        )
+    }
+
+    private fun showProfileManagerDialog() {
+        val profiles = ProfileStore.listProfiles(applicationContext)
+        val activeId = ProfileStore.getActiveProfileId(applicationContext)
+
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+
+        val hint = TextView(this).apply {
+            text = AppLang.tr(
+                "แต่ละโปรไฟล์มีคีย์ตัวตน รายชื่อเพื่อน แชท และไฟล์แยกขาดจากกัน (สูงสุด ${ProfileStore.MAX_PROFILES} โปรไฟล์)",
+                "Each profile has isolated identity keys, contacts, chats, and files (up to ${ProfileStore.MAX_PROFILES} profiles).",
+            )
+            textSize = 12f
+            setTextColor(COL_MUTED)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
+        container.addView(hint)
+
+        var dialogRef: AlertDialog? = null
+        for (meta in profiles) {
+            val isActive = meta.id == activeId
+            val isProtected = ProfileStore.isIdentityPassphraseProtected(
+                ProfileStore.getStateDir(applicationContext, meta.id)
+            )
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = cardDrawable(
+                    if (isActive) COL_SURFACE_ALT else COL_SURFACE,
+                    if (isActive) COL_ACCENT else COL_BORDER,
+                    12,
+                )
+                setPadding(dp(12), dp(10), dp(8), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+                setOnClickListener {
+                    if (isActive) {
+                        dialogRef?.dismiss()
+                        return@setOnClickListener
+                    }
+                    if (TalkEngineManager.inCall) {
+                        toast(
+                            AppLang.tr(
+                                "ไม่สามารถสลับโปรไฟล์ขณะกำลังโทรได้",
+                                "Cannot switch profile during an active call",
+                            )
+                        )
+                        return@setOnClickListener
+                    }
+                    dialogRef?.dismiss()
+                    if (isProtected) {
+                        showUnlockProfileDialog(meta.id, isColdStart = false)
+                    } else {
+                        performProfileSwitch(meta.id, null)
+                    }
+                }
+            }
+
+            val nameCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val lockTxt = if (isProtected) " 🔐" else ""
+            val titleTv = TextView(this).apply {
+                text = "${meta.icon} ${ProfileStore.displayLabel(meta)}$lockTxt"
+                textSize = 14f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(COL_TEXT)
+            }
+            nameCol.addView(titleTv)
+            if (isActive) {
+                val activeTv = TextView(this).apply {
+                    text = AppLang.tr("🟢 ใช้งานอยู่", "🟢 Active")
+                    textSize = 11f
+                    setTextColor(COL_ACCENT)
+                }
+                nameCol.addView(activeTv)
+            }
+            row.addView(nameCol)
+
+            val editBtn = TextView(this).apply {
+                text = "✏️"
+                textSize = 15f
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setOnClickListener {
+                    dialogRef?.dismiss()
+                    showRenameProfileDialog(meta)
+                }
+            }
+            row.addView(editBtn)
+
+            if (meta.id != ProfileStore.DEFAULT_PROFILE_ID) {
+                val delBtn = TextView(this).apply {
+                    text = "🗑️"
+                    textSize = 15f
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    setOnClickListener {
+                        dialogRef?.dismiss()
+                        confirmDeleteProfile(meta)
+                    }
+                }
+                row.addView(delBtn)
+            }
+
+            container.addView(row)
+        }
+
+        if (profiles.size < ProfileStore.MAX_PROFILES) {
+            val createBtn = Button(this).apply {
+                text = AppLang.tr(
+                    "+ สร้างโปรไฟล์ใหม่ (Virtual SIM)",
+                    "+ New Private Profile",
+                )
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = pillDrawable(COL_ACCENT, COL_ACCENT)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(4) }
+                setOnClickListener {
+                    dialogRef?.dismiss()
+                    showCreateProfileDialog()
+                }
+            }
+            container.addView(createBtn)
+        }
+
+        scroll.addView(container)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("จัดการโปรไฟล์ส่วนตัว", "Private Profiles"))
+            .setView(scroll)
+            .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
+            .create()
+        dialogRef = dialog
+        dialog.show()
+    }
+
+    private fun showCreateProfileDialog() {
+        if (TalkEngineManager.inCall) {
+            toast(
+                AppLang.tr(
+                    "ไม่สามารถสร้างโปรไฟล์ขณะกำลังโทรได้",
+                    "Cannot create profile during an active call",
+                )
+            )
+            return
+        }
+        val icons = listOf("🪪", "💼", "🏠", "🛡️", "🕶️", "✈️")
+        var selectedIcon = icons[1]
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+
+        val labelInput = EditText(this).apply {
+            hint = AppLang.tr("ชื่อโปรไฟล์ (เช่น งาน, ครอบครัว)", "Profile label (e.g. Work, Family)")
+            isSingleLine = true
+        }
+        val displayNameInput = EditText(this).apply {
+            hint = AppLang.tr("ชื่อที่เพื่อนเห็น (เว้นว่างได้)", "Display name for peers (optional)")
+            isSingleLine = true
+        }
+
+        val iconLabel = TextView(this).apply {
+            text = AppLang.tr("เลือกไอคอน:", "Icon:")
+            textSize = 12f
+            setTextColor(COL_MUTED)
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val iconRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val iconButtons = mutableListOf<TextView>()
+        for (ic in icons) {
+            val tv = TextView(this).apply {
+                text = ic
+                textSize = 20f
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = pillDrawable(
+                    if (ic == selectedIcon) COL_SURFACE_ALT else Color.TRANSPARENT,
+                    if (ic == selectedIcon) COL_ACCENT else Color.TRANSPARENT,
+                )
+                setOnClickListener {
+                    selectedIcon = ic
+                    for ((idx, b) in iconButtons.withIndex()) {
+                        val active = icons[idx] == selectedIcon
+                        b.background = pillDrawable(
+                            if (active) COL_SURFACE_ALT else Color.TRANSPARENT,
+                            if (active) COL_ACCENT else Color.TRANSPARENT,
+                        )
+                    }
+                }
+            }
+            iconButtons.add(tv)
+            iconRow.addView(tv)
+        }
+
+        val pwCheckbox = CheckBox(this).apply {
+            text = AppLang.tr(
+                "🔐 ล็อกโปรไฟล์นี้ด้วยรหัสผ่านแยก (ไม่บังคับ)",
+                "🔐 Lock this profile with its own passphrase (optional)",
+            )
+            textSize = 13f
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val pwInput = EditText(this).apply {
+            hint = AppLang.tr("รหัสผ่าน (อย่างน้อย 6 ตัวอักษร)", "Passphrase (min 6 chars)")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+            visibility = View.GONE
+        }
+        val pwConfirmInput = EditText(this).apply {
+            hint = AppLang.tr("ยืนยันรหัสผ่าน", "Confirm passphrase")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+            visibility = View.GONE
+        }
+        pwCheckbox.setOnCheckedChangeListener { _, checked ->
+            val v = if (checked) View.VISIBLE else View.GONE
+            pwInput.visibility = v
+            pwConfirmInput.visibility = v
+        }
+
+        root.addView(labelInput)
+        root.addView(displayNameInput)
+        root.addView(iconLabel)
+        root.addView(iconRow)
+        root.addView(pwCheckbox)
+        root.addView(pwInput)
+        root.addView(pwConfirmInput)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("สร้างโปรไฟล์ใหม่", "New Private Profile"))
+            .setView(root)
+            .setPositiveButton(AppLang.tr("สร้าง", "Create"), null)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val label = labelInput.text.toString().trim()
+                if (label.isEmpty()) {
+                    toast(AppLang.tr("กรุณากรอกชื่อโปรไฟล์", "Please enter a profile label"))
+                    return@setOnClickListener
+                }
+                val displayName = displayNameInput.text.toString().trim().ifBlank { label }
+                val pw: String? = if (pwCheckbox.isChecked) {
+                    val p1 = pwInput.text.toString()
+                    val p2 = pwConfirmInput.text.toString()
+                    if (p1.length < 6) {
+                        toast(AppLang.tr("รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร", "Passphrase must be at least 6 characters"))
+                        return@setOnClickListener
+                    }
+                    if (p1 != p2) {
+                        toast(AppLang.tr("รหัสผ่านทั้งสองช่องไม่ตรงกัน", "Passphrases do not match"))
+                        return@setOnClickListener
+                    }
+                    p1
+                } else {
+                    null
+                }
+                dialog.dismiss()
+                listenStatusBadge.text = AppLang.tr("กำลังสร้างโปรไฟล์...", "Creating...")
+                worker.execute {
+                    when (
+                        val res = TalkEngineManager.createAndSwitchProfile(
+                            applicationContext,
+                            label,
+                            selectedIcon,
+                            displayName,
+                            pw,
+                        )
+                    ) {
+                        is TalkEngineManager.ProfileInitResult.Unlocked -> onProfileActivated(res.summary)
+                        is TalkEngineManager.ProfileInitResult.Error -> runOnUiThread {
+                            updateListenBadgeUi()
+                            updateProfileSwitchPillUi()
+                            toast(AppLang.tr("สร้างโปรไฟล์ไม่สำเร็จ: ${res.message}", "Failed to create profile: ${res.message}"))
+                        }
+                        is TalkEngineManager.ProfileInitResult.PassphraseRequired -> runOnUiThread {
+                            updateListenBadgeUi()
+                            updateProfileSwitchPillUi()
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showRenameProfileDialog(meta: ProfileMeta) {
+        val icons = listOf("🪪", "💼", "🏠", "🛡️", "🕶️", "✈️")
+        var selectedIcon = if (meta.icon in icons) meta.icon else icons[0]
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+        val labelInput = EditText(this).apply {
+            setText(meta.label)
+            hint = AppLang.tr("ชื่อโปรไฟล์", "Profile label")
+            isSingleLine = true
+        }
+        val iconRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val iconButtons = mutableListOf<TextView>()
+        for (ic in icons) {
+            val tv = TextView(this).apply {
+                text = ic
+                textSize = 20f
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = pillDrawable(
+                    if (ic == selectedIcon) COL_SURFACE_ALT else Color.TRANSPARENT,
+                    if (ic == selectedIcon) COL_ACCENT else Color.TRANSPARENT,
+                )
+                setOnClickListener {
+                    selectedIcon = ic
+                    for ((idx, b) in iconButtons.withIndex()) {
+                        val active = icons[idx] == selectedIcon
+                        b.background = pillDrawable(
+                            if (active) COL_SURFACE_ALT else Color.TRANSPARENT,
+                            if (active) COL_ACCENT else Color.TRANSPARENT,
+                        )
+                    }
+                }
+            }
+            iconButtons.add(tv)
+            iconRow.addView(tv)
+        }
+        root.addView(labelInput)
+        root.addView(iconRow)
+
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("แก้ไขโปรไฟล์", "Edit Profile"))
+            .setView(root)
+            .setPositiveButton(AppLang.tr("บันทึก", "Save")) { _, _ ->
+                ProfileStore.renameProfileMeta(
+                    applicationContext,
+                    meta.id,
+                    labelInput.text.toString(),
+                    selectedIcon,
+                )
+                updateProfileSwitchPillUi()
+                CallForegroundService.refreshStandbyNotification(applicationContext)
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun confirmDeleteProfile(meta: ProfileMeta) {
+        if (meta.id == ProfileStore.DEFAULT_PROFILE_ID) return
+        val label = ProfileStore.displayLabel(meta)
+        AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("ลบโปรไฟล์ \"$label\"?", "Delete profile \"$label\"?"))
+            .setMessage(
+                AppLang.tr(
+                    "คีย์ตัวตน รายชื่อเพื่อน ประวัติแชท และไฟล์ทั้งหมดในโปรไฟล์นี้จะถูกลบถาวร ไม่สามารถกู้คืนได้",
+                    "Identity keys, contacts, chat history, and files in this profile will be permanently deleted.",
+                )
+            )
+            .setPositiveButton(AppLang.tr("ลบถาวร", "Delete")) { _, _ ->
+                val wasActive = ProfileStore.getActiveProfileId(applicationContext) == meta.id
+                if (wasActive) {
+                    if (TalkEngineManager.inCall) {
+                        toast(
+                            AppLang.tr(
+                                "ไม่สามารถลบโปรไฟล์ที่กำลังใช้งานระหว่างโทรได้",
+                                "Cannot delete active profile during a call",
+                            )
+                        )
+                        return@setPositiveButton
+                    }
+                    worker.execute {
+                        val sw = TalkEngineManager.switchProfile(
+                            applicationContext,
+                            ProfileStore.DEFAULT_PROFILE_ID,
+                            null,
+                        )
+                        if (sw is TalkEngineManager.ProfileInitResult.Unlocked) {
+                            ProfileStore.deleteProfileData(applicationContext, meta.id)
+                            onProfileActivated(sw.summary)
+                        } else {
+                            runOnUiThread {
+                                toast(
+                                    AppLang.tr(
+                                        "สลับกลับซิมหลักไม่สำเร็จ",
+                                        "Failed to switch back to Default profile",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    ProfileStore.deleteProfileData(applicationContext, meta.id)
+                    updateProfileSwitchPillUi()
+                    toast(AppLang.tr("ลบโปรไฟล์แล้ว", "Profile deleted"))
+                }
+            }
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+            .show()
+    }
+
+    private fun showUnlockProfileDialog(profileId: String, isColdStart: Boolean) {
+        val meta = ProfileStore.listProfiles(applicationContext).firstOrNull { it.id == profileId }
+        val label = if (meta != null) ProfileStore.displayLabel(meta) else profileId
+        val pwInput = EditText(this).apply {
+            hint = AppLang.tr("รหัสผ่านโปรไฟล์", "Profile passphrase")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+            addView(pwInput)
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("🔐 ปลดล็อกโปรไฟล์ · $label", "🔐 Unlock Profile · $label"))
+            .setMessage(
+                AppLang.tr(
+                    "กรุณากรอกรหัสผ่านเพื่อเข้าถึงโปรไฟล์นี้",
+                    "Enter the passphrase to unlock this profile.",
+                )
+            )
+            .setView(wrap)
+            .setCancelable(!isColdStart)
+            .setPositiveButton(AppLang.tr("🔓 ปลดล็อก", "🔓 Unlock"), null)
+
+        if (profileId != ProfileStore.DEFAULT_PROFILE_ID) {
+            builder.setNeutralButton(AppLang.tr("🪪 กลับซิมหลัก", "🪪 Switch to Default")) { _, _ ->
+                performProfileSwitch(ProfileStore.DEFAULT_PROFILE_ID, null)
+            }
+        }
+        if (!isColdStart) {
+            builder.setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+        }
+
+        val dialog = builder.create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val pw = pwInput.text.toString()
+                if (pw.isEmpty()) {
+                    toast(AppLang.tr("กรุณากรอกรหัสผ่าน", "Please enter passphrase"))
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                if (isColdStart) {
+                    worker.execute {
+                        when (val res = TalkEngineManager.ensureProfileInitialized(applicationContext, profileId, pw)) {
+                            is TalkEngineManager.ProfileInitResult.Unlocked -> onProfileActivated(res.summary)
+                            is TalkEngineManager.ProfileInitResult.PassphraseRequired -> runOnUiThread {
+                                toast(AppLang.tr("รหัสผ่านไม่ถูกต้อง", "Incorrect passphrase"))
+                                showUnlockProfileDialog(profileId, isColdStart = true)
+                            }
+                            is TalkEngineManager.ProfileInitResult.Error -> runOnUiThread {
+                                toast(AppLang.tr("ปลดล็อกไม่สำเร็จ: ${res.message}", "Unlock failed: ${res.message}"))
+                                showUnlockProfileDialog(profileId, isColdStart = true)
+                            }
+                        }
+                    }
+                } else {
+                    performProfileSwitch(profileId, pw)
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun performProfileSwitch(targetProfileId: String, passphrase: String?) {
+        listenStatusBadge.text = AppLang.tr("กำลังสลับโปรไฟล์...", "Switching...")
+        worker.execute {
+            when (val res = TalkEngineManager.switchProfile(applicationContext, targetProfileId, passphrase)) {
+                is TalkEngineManager.ProfileInitResult.Unlocked -> onProfileActivated(res.summary)
+                is TalkEngineManager.ProfileInitResult.PassphraseRequired -> runOnUiThread {
+                    updateListenBadgeUi()
+                    updateProfileSwitchPillUi()
+                    toast(AppLang.tr("รหัสผ่านไม่ถูกต้อง", "Incorrect passphrase"))
+                    showUnlockProfileDialog(targetProfileId, isColdStart = false)
+                }
+                is TalkEngineManager.ProfileInitResult.Error -> runOnUiThread {
+                    updateListenBadgeUi()
+                    updateProfileSwitchPillUi()
+                    toast(AppLang.tr("สลับโปรไฟล์ไม่สำเร็จ: ${res.message}", "Switch failed: ${res.message}"))
+                }
+            }
+        }
+    }
+
+    private fun onProfileActivated(id: IdentitySummary) {
+        val handle = TalkEngineManager.engineHandle
+        if (handle != 0L && !TalkEngineManager.isListening) {
+            val listenRes = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeStartListen(handle)
+            )
+            if (listenRes is NativeTalkBridge.JniResult.Ok) {
+                TalkEngineManager.isListening = true
+                CallForegroundService.startStandby(applicationContext)
+            }
+        }
+        runOnUiThread {
+            cachedContacts = emptyList()
+            directChatRecords.clear()
+            imagePreviewCache.evictAll()
+            closeDirectChatOverlay()
+            currentIdentity = id
+            bindIdentityUi(id)
+            updateProfileSwitchPillUi()
+            updateListenBadgeUi()
+            updateNetworkAndDebugUi()
+            refreshContactsAsync()
+            refreshMissedCallsBanner()
+            refreshReceivedStorageStatsAsync()
+            refreshCustomRelayLabelAsync()
+            CallForegroundService.refreshStandbyNotification(applicationContext)
+        }
     }
 
     private fun dp(value: Int): Int =

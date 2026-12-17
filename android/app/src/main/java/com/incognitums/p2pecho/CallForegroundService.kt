@@ -124,7 +124,7 @@ class CallForegroundService : Service() {
         }
 
         fun hasExistingIdentity(context: Context): Boolean =
-            File(context.applicationContext.filesDir, "p2pecho-state/identity.enc").isFile
+            ProfileStore.hasExistingIdentity(context)
 
         fun getCurrentBootCount(context: Context): Int =
             try {
@@ -297,6 +297,12 @@ class CallForegroundService : Service() {
                     "Skipped auto-start (hasIdentity=$hasId, autoStart=$autoStart, standbyDesired=$standbyDesired)",
                 )
                 recordBootStatus(appCtx, reason)
+                return false
+            }
+            if (ProfileStore.isActiveProfilePassphraseProtected(appCtx)) {
+                recordBootStatus(appCtx, "Active profile requires passphrase — open app to unlock")
+                DebugLogStore.log("BOOT", "Active profile requires passphrase — skipped auto-start")
+                showBootFallbackNotification(appCtx)
                 return false
             }
             val intent = Intent(appCtx, CallForegroundService::class.java).apply {
@@ -1086,6 +1092,15 @@ class CallForegroundService : Service() {
         val scheduler = pollScheduler ?: return
         scheduler.execute {
             if (!hasExistingIdentity(applicationContext)) return@execute
+            if (ProfileStore.isActiveProfilePassphraseProtected(applicationContext) &&
+                TalkEngineManager.engineHandle == 0L
+            ) {
+                recordBootStatus(applicationContext, "Active profile requires passphrase — open app to unlock")
+                DebugLogStore.log("BOOT", "Active profile requires passphrase — stopping standby service")
+                showBootFallbackNotification(applicationContext)
+                stopSelf()
+                return@execute
+            }
             val initRes = TalkEngineManager.ensureInitialized(applicationContext)
             if (initRes.isFailure) {
                 val msg = initRes.exceptionOrNull()?.message ?: "unknown init error"
@@ -1267,11 +1282,18 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val activeMeta = ProfileStore.getActiveProfile(this)
+        val appTitle = if (activeMeta.id != ProfileStore.DEFAULT_PROFILE_ID) {
+            "p2pecho [${ProfileStore.displayLabel(activeMeta)}]"
+        } else {
+            "p2pecho"
+        }
+
         return NotificationCompat.Builder(this, STANDBY_CHANNEL_ID)
             .setContentTitle(
                 AppLang.tr(
-                    "p2pecho · พร้อมรับสายและแชท (PQ-Hybrid)",
-                    "p2pecho · Ready for calls & chat (PQ-Hybrid)",
+                    "$appTitle · พร้อมรับสายและแชท (PQ-Hybrid)",
+                    "$appTitle · Ready for calls & chat (PQ-Hybrid)",
                 )
             )
             .setContentText(

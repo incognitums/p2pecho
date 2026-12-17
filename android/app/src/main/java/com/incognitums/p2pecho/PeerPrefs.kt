@@ -17,16 +17,14 @@ object PeerPrefs {
     fun isPeerMuted(context: Context, peerFingerprint: String): Boolean {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return false
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return ProfileStore.getActiveProfilePrefs(context)
             .getBoolean(KEY_MUTED_PREFIX + key, false)
     }
 
     fun setPeerMuted(context: Context, peerFingerprint: String, muted: Boolean) {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = ProfileStore.getActiveProfilePrefs(context)
         if (muted) {
             prefs.edit().putBoolean(KEY_MUTED_PREFIX + key, true).apply()
         } else {
@@ -37,16 +35,14 @@ object PeerPrefs {
     fun isPeerBlocked(context: Context, peerFingerprint: String): Boolean {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return false
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return ProfileStore.getActiveProfilePrefs(context)
             .getBoolean(KEY_BLOCKED_PREFIX + key, false)
     }
 
     fun setPeerBlocked(context: Context, peerFingerprint: String, blocked: Boolean) {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = ProfileStore.getActiveProfilePrefs(context)
         if (blocked) {
             prefs.edit().putBoolean(KEY_BLOCKED_PREFIX + key, true).apply()
         } else {
@@ -57,8 +53,7 @@ object PeerPrefs {
     fun clearForPeer(context: Context, peerFingerprint: String) {
         val key = normalizeFp(peerFingerprint)
         if (key.isEmpty()) return
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ProfileStore.getActiveProfilePrefs(context)
             .edit()
             .remove(KEY_MUTED_PREFIX + key)
             .remove(KEY_BLOCKED_PREFIX + key)
@@ -66,8 +61,7 @@ object PeerPrefs {
     }
 
     fun clearAll(context: Context) {
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = ProfileStore.getActiveProfilePrefs(context)
         val editor = prefs.edit()
         for (k in prefs.all.keys) {
             if (k.startsWith(KEY_MUTED_PREFIX) || k.startsWith(KEY_BLOCKED_PREFIX)) {
