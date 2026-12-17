@@ -93,9 +93,26 @@ jobs:
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
           cargo build --target aarch64-linux-android --profile release-android --features android-jni
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/release-android/libp2pecho.so android/app/src/main/jniLibs/arm64-v8a/libp2pecho.so
+          READOBJ_OUT="$("$TOOLCHAIN/llvm-readobj" --file-headers --program-headers --dynamic-table android/app/src/main/jniLibs/arm64-v8a/libp2pecho.so)"
+          export READOBJ_OUT
+          python3 - << 'EOF'
+          import os, pathlib, re
+          so_bytes = pathlib.Path("android/app/src/main/jniLibs/arm64-v8a/libp2pecho.so").read_bytes()
+          ro = os.environ["READOBJ_OUT"]
+          assert "Type: SharedObject" in ro, "Missing PIE SharedObject type"
+          assert "PT_GNU_RELRO" in ro, "Missing PT_GNU_RELRO"
+          assert "BIND_NOW" in ro, "Missing BIND_NOW (Full RELRO)"
+          m = re.search(r"Type: PT_GNU_STACK.*?\}", ro, re.S)
+          assert m and "PF_R" in m.group(0) and "PF_W" in m.group(0) and "PF_X" not in m.group(0), f"Bad PT_GNU_STACK: {m.group(0) if m else None}"
+          for pat in [b"/home/runner", b"C:\\Users\\", b"BEGIN PRIVATE KEY", b"ANDROID_KEYSTORE"]:
+              cnt = so_bytes.count(pat)
+              assert cnt == 0, f"Forbidden binary string leak {pat!r}: {cnt}"
+          print("ELF hardening & binary string audit PASSED")
+          EOF
 
       - name: Build Debug APK
         working-directory: android

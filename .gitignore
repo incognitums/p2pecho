@@ -13,6 +13,8 @@ Cargo.lock
 node_modules/
 
 # Local runtime state, keys, and backups (NEVER commit)
+.p2pecho/
+*.p2pecho-backup
 .p2ptalk/
 *.p2ptalk-backup
 *.key

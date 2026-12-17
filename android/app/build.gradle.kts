@@ -23,6 +23,12 @@ android {
         }
     }
 
+    dependenciesInfo {
+        // Strip Google Play's proprietary encrypted dependency metadata block from APKs/AABs
+        includeInApk = false
+        includeInBundle = false
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true

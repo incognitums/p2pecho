@@ -1,0 +1,162 @@
+name: Security & Supply-Chain Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-security:
+    name: Rust Clippy, Fuzz Tests & Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy correctness & suspicious lints
+        run: cargo clippy --all-targets -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Run adversarial parser & crypto fuzz tests
+        run: cargo test --test security_fuzz_test
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit Cargo dependencies for RustSec advisories
+        run: |
+          cargo generate-lockfile
+          cargo audit
+
+  secret-scan:
+    name: Secret & Tracked Sensitive Artifact Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run TruffleHog verified secret scan
+        uses: trufflesecurity/trufflehog@main
+        with:
+          extra_args: --only-verified
+
+      - name: Check tracked files for forbidden secrets or keystores
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad_ext = (".jks", ".keystore", ".p12", ".pem", ".key", ".p2pecho-backup", ".p2ptalk-backup")
+          bad_names = {"keystore.properties", "local.properties", "identity.enc"}
+          priv_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+          errors = []
+          for f in files:
+              low = f.lower()
+              name = pathlib.Path(f).name.lower()
+              if low.endswith(bad_ext) or name in bad_names:
+                  errors.append(f"Forbidden sensitive file tracked: {f}")
+                  continue
+              p = pathlib.Path(f)
+              if p.is_file() and priv_re.search(p.read_bytes()):
+                  errors.append(f"Private key PEM block found in tracked file: {f}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Scanned {len(files)} git-tracked files: 0 forbidden secrets/keystores")
+          EOF
+
+  iac-container-scan:
+    name: Docker & Relay IaC Config Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy config scan on deploy/iroh-relay
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'config'
+          scan-ref: 'deploy/iroh-relay'
+          severity: 'HIGH,CRITICAL'
+          exit-code: '1'
+
+  android-static-security:
+    name: Android Manifest, Gradle & Updater Static Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Android & Kotlin security invariants
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re, sys
+
+          manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+          gradle = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          updater = pathlib.Path("android/app/src/main/java/com/incognitums/p2pecho/AppUpdater.kt").read_text(encoding="utf-8")
+
+          checks = [
+              ("Manifest allowBackup=false", 'android:allowBackup="false"' in manifest),
+              ("Manifest usesCleartextTraffic=false", 'android:usesCleartextTraffic="false"' in manifest),
+              ("Manifest not debuggable", 'android:debuggable="true"' not in manifest),
+              ("Gradle dependenciesInfo includeInApk=false", "includeInApk = false" in gradle),
+              ("Gradle dependenciesInfo includeInBundle=false", "includeInBundle = false" in gradle),
+              ("Gradle release does not fall back to debug signing", 'signingConfigs.getByName("debug")' not in gradle),
+              ("AppUpdater opt-in auto-check default false", "getBoolean(KEY_AUTO_CHECK_ENABLED, false)" in updater),
+              ("AppUpdater instanceFollowRedirects=false", "instanceFollowRedirects = false" in updater),
+              ("AppUpdater URL(trimmed) parser parity", "URL(trimmed)" in updater),
+              ("AppUpdater SHA-256 verification", "SHA-256" in updater),
+              ("AppUpdater pinned official cert", "4e403797f416466de8f893170f9fc0cf030ca8e093b888b8880ab3a93b65a0ae" in updater),
+              ("AppUpdater GET_SIGNING_CERTIFICATES", "GET_SIGNING_CERTIFICATES" in updater),
+          ]
+
+          # Verify exported components strictly restricted to .MainActivity and .BootReceiver
+          comp_re = re.compile(r"<(?:activity|service|receiver|provider)\b[^>]*>", re.S)
+          exported_comps = []
+          for blk in comp_re.findall(manifest):
+              if 'android:exported="true"' in blk:
+                  m = re.search(r'android:name="([^"]+)"', blk)
+                  exported_comps.append(m.group(1) if m else "<unknown>")
+          checks.append(
+              (f"Manifest exported components == [.MainActivity, .BootReceiver] (got {exported_comps})",
+               set(exported_comps) == {".MainActivity", ".BootReceiver"})
+          )
+
+          # Check all Kotlin files for banned Android anti-patterns
+          banned_kt = ("WebView", "MODE_WORLD_READABLE", "MODE_WORLD_WRITEABLE", "TrustAll", "HostnameVerifier")
+          kt_dir = pathlib.Path("android/app/src/main/java/com/incognitums/p2pecho")
+          kt_hits = []
+          for kt in sorted(kt_dir.glob("*.kt")):
+              txt = kt.read_text(encoding="utf-8")
+              for pat in banned_kt:
+                  if pat in txt:
+                      kt_hits.append(f"{kt.name}: {pat}")
+          checks.append((f"Kotlin zero banned anti-patterns (hits={kt_hits})", len(kt_hits) == 0))
+
+          failed = False
+          for label, ok in checks:
+              print(f"[{'PASS' if ok else 'FAIL'}] {label}")
+              if not ok:
+                  failed = True
+          if failed:
+              sys.exit(1)
+          EOF
