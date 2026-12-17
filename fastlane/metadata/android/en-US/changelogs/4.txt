@@ -1,0 +1,5 @@
+- Isolated Private Profiles (Virtual Crypto SIM) & optional Dual-Standby watch (SIM 1 / SIM 2, off by default)
+- At-rest encryption for contacts.json and per-line chats/*.jsonl
+- Proximity sensor, AudioFocus, AGC, completed call log & auto EXIF stripping
+- Direct chat reply, delete, search, mute, block & quick lock
+- New 3-tab Settings UI (Contacts | My QR | Settings)

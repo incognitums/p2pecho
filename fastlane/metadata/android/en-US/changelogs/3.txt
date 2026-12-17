@@ -1,0 +1,5 @@
+- Custom self-hosted iroh-relay URL configuration (per-device relay_config.json)
+- Missed call notifications with Call Back / Message quick actions
+- In-app missed call banner, unread contact badges, and chat timeline history
+- Opt-in manual GitHub release update check (never checks automatically)
+- Obtainium auto-update manifest (docs/obtainium-p2pecho.json)

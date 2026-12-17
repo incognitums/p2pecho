@@ -1,0 +1,6 @@
+config.toml
+.env
+*.pem
+*.key
+*.crt
+certs/

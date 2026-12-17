@@ -36,7 +36,7 @@
   - **Boot & Package-Update Auto-Start (`BootReceiver`):** Resumes standby listening after reboot/app update (Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network recovery, and `BOOT_COUNT` missed-boot detection).
   - **In-App Background & Auto-Launch Guide:** Detects unconfigured OEM power controls (Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, Samsung) and shows an actionable setup checklist.
   - **Bilingual EN / TH UI (`AppLang`):** Supports `Auto` (system locale), `English (EN)`, and `ไทย (TH)` with a 1-tap `🌐` switcher across all screens, dialogs, and notifications.
-  - **Live Network/Relay Badge, Custom Relay & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`), self-hosted custom `iroh-relay` URL configuration (`relay_config.json`), opt-in manual GitHub release check, and privacy-safe 500-line diagnostics log.
+  - **Live Network/Relay Badge, Custom Relay & Opt-In Debug Log:** 3-state indicator (`🟢 Ready`, `🟡 Relaying...`, `🔴 Offline`), self-hosted custom `iroh-relay` URL configuration (`Settings → Advanced & Diagnostics`, see [`deploy/iroh-relay/README.md`](deploy/iroh-relay/README.md)), opt-in manual GitHub release check, and privacy-safe 500-line diagnostics log.
 - **Encrypted Backup & Atomic Restore (`.p2pecho-backup`):** Export and restore identity keys, contacts, and optional chat history protected with `scrypt` + `AES-256-GCM` via Android SAF.
 - **On-Device Privacy Hardening:** Biometric/PIN App Lock with `FLAG_SECURE` screen protection, per-contact disappearing messages, clear chat history, and joint Safety Number verification.
 - **Missed Call Notifications & In-App History:** Missed-call notifications (`📞 Call Back`, `💬 Message`), plus in-app missed-call banner, unread contact badges, and persisted chat timeline entries (while suppressing alerts on local declines).
@@ -68,11 +68,13 @@
    See [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md) for full verification details.
 3. Grant **Microphone** and **Notifications**, then tap the in-app **Background & Auto-Launch** banner (`Setup`) to allow unrestricted battery and **Auto-launch / Background activity** (especially on Realme/OPPO ColorOS, Xiaomi MIUI/HyperOS, Vivo, and Samsung).
 4. Tap **`🌐 TH` / `🌐 EN`** in the top bar anytime to switch between **Auto**, **English**, and **Thai**.
-5. **Pair & Call:** Device A opens **My QR** → Device B opens **Contacts → `+ Add Friend`** → scan QR or paste `ECHO1.` code, then call (`📞`), chat (`💬`), or send files directly 1:1.
+5. **Navigate & Pair:** Use the 3-tab layout (**Contacts** | **My QR** | **Settings**). Device A opens **My QR** → Device B opens **Contacts → `+ Add Friend`** → scan QR or paste `ECHO1.` code, then call (`📞`), chat (`💬`), or send files directly 1:1.
 
-### Obtainium Auto-Update & In-App Check
-- For automated Android release tracking on your device, import [`docs/obtainium-p2pecho.json`](docs/obtainium-p2pecho.json) into [Obtainium](https://github.com/ImranR98/Obtainium) or point Obtainium at `https://github.com/incognitums/p2pecho` (filtering release assets matching `p2pecho-android-.*-arm64-v8a-release\.apk`).
-- You can also trigger a manual release check anytime inside **My QR → Advanced Settings → Check for Updates (GitHub)**. The app never queries GitHub automatically on startup or in the background; always verify `SHA256SUMS.txt` and the `apksigner` SHA-256 certificate fingerprint before installing.
+### Distribution, Obtainium Auto-Update & Self-Hosted Relay
+- **Full Distribution Guide:** See [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) for signed APKs, verification, Obtainium, and IzzyOnDroid / F-Droid readiness.
+- **Obtainium Auto-Update:** Import [`docs/obtainium-p2pecho.json`](docs/obtainium-p2pecho.json) into [Obtainium](https://github.com/ImranR98/Obtainium) or point Obtainium at `https://github.com/incognitums/p2pecho` (filtering release assets matching `p2pecho-android-.*-arm64-v8a-release\.apk`).
+- **Manual In-App Update Check:** Open **Settings → App & Updates → Check for Updates (GitHub)**. The app never queries GitHub automatically on startup or in the background; always verify `SHA256SUMS.txt` and the `apksigner` SHA-256 certificate fingerprint before installing.
+- **Self-Hosted `iroh-relay`:** Deploy your own private relay using Docker Compose ([`deploy/iroh-relay/README.md`](deploy/iroh-relay/README.md)), then set the URL under **Settings → Advanced & Diagnostics → Custom iroh-relay URL** (configured per profile).
 
 ---
 

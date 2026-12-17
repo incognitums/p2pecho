@@ -1,0 +1,12 @@
+# LOCAL / LAN HTTP TEST ONLY.
+# WARNING: Do NOT expose port 3340 directly to the public Internet without HTTPS/TLS!
+# For production deployments, use docker-compose.yml with config.toml (Let's Encrypt TLS).
+
+services:
+  iroh-relay-dev:
+    image: ${IROH_RELAY_IMAGE:-n0computer/iroh-relay:v1.7.0}
+    restart: unless-stopped
+    ports:
+      - "3340:3340"
+    command:
+      - "--dev"

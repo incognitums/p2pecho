@@ -1,0 +1,25 @@
+# Self-hosted iroh-relay configuration example (iroh 1.x / v1.7.0)
+# Copy this file to `config.toml` and replace placeholder hostname/contact values.
+# Never commit `config.toml` or certificate files to version control.
+
+enable_relay = true
+http_bind_addr = "[::]:80"
+
+enable_metrics = true
+metrics_bind_addr = "[::]:9090"
+
+# Access policy:
+# - "everyone" allows any peer configured with this relay URL to connect.
+# - To restrict usage to your organization or private group, switch to:
+#     access = "allowlist"
+#   and configure the allowed endpoint list per your iroh-relay version's docs.
+access = "everyone"
+
+[tls]
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+hostname = "relay.example.org"
+contact = "admin@example.org"
+cert_mode = "LetsEncrypt"
+cert_dir = "/var/lib/iroh-relay/certs"
+prod_tls = true

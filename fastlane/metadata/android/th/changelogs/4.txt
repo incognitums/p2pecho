@@ -1,0 +1,5 @@
+- โปรไฟล์ส่วนตัวแยกส่วน (Virtual Crypto SIM) และโหมด Dual-Standby แบบเลือกเปิดเอง (SIM 1 / SIM 2, ปิดเป็นค่าเริ่มต้น)
+- เข้ารหัสข้อมูลบนเครื่อง (contacts.json และ chats/*.jsonl รายบรรทัด)
+- Proximity sensor, AudioFocus, AGC, ประวัติสายที่รับจบแล้ว และลบ EXIF รูปภาพอัตโนมัติ
+- ตอบกลับ ลบ ค้นหา ปิดเสียง บล็อก และล็อกแอปด่วน
+- ปรับหน้าหลักเป็น 3 แท็บ (Contacts | My QR | Settings)

@@ -146,14 +146,15 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 ## 6. Android Client & JNI Architecture (`com.incognitums.p2pecho`)
 
 - **Native Bridge (`NativeTalkBridge.kt` & `src/android_jni.rs`):**
-  - Packages `libp2pecho.so` (`arm64-v8a`) and exposes **33 `external fun` JNI methods** (the 27 baseline methods plus backup export/import, chat history clear/prune, and custom relay URL get/set).
+  - Packages `libp2pecho.so` (`arm64-v8a`) and exposes **36 `external fun` JNI methods** (27 baseline methods + backup export/import + clear/prune chat + custom relay get/set + `nativeSendDirectTextReply` + `nativeDeleteChatMessage` + `nativeRenameContact`).
 - **Dual-Mode Background Service (`CallForegroundService.kt`):**
-  - `foregroundServiceType="dataSync|microphone"`, `stopWithTask="false"`, `START_STICKY`.
-  - Runs in low-priority `dataSync` standby mode while listening (no mic active), upgrades to `microphone` mode during active calls, and downgrades back to standby on hangup.
+  - `foregroundServiceType="remoteMessaging|dataSync|microphone"`, `stopWithTask="false"`, `START_STICKY`.
+  - Runs in low-priority `remoteMessaging` / `dataSync` standby mode while listening (no mic active), upgrades to `microphone` mode during active calls, and downgrades back to standby on hangup.
   - Polls `TalkEngineManager.pollAndDispatchEvents()` every `200 ms`, monitors `ConnectivityManager.NetworkCallback` (triggering `nativeNetworkChange` + delayed outbox flush), and posts high-priority lock-screen incoming call notifications (`ACTION_SHOW_INCOMING` vs `ACTION_ACCEPT_INCOMING` separated to prevent stale auto-accept).
   - **Boot & Package-Update Auto-Start (`BootReceiver.kt`, `ORDER-P` / `ORDER-S`):** Listens for `BOOT_COMPLETED`, `QUICKBOOT_POWERON`, and `MY_PACKAGE_REPLACED`; uses `FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING` on API 34+ (`dataSync` on API 29–33); guards cold-start standby via `hasExistingIdentity()`, `isAutoStartEnabled()`, and `isStandbyDesired()`; recovers network listeners after cold boot; detects missed boots via `Settings.Global.BOOT_COUNT`; and displays an in-app OEM Auto-Launch setup banner & checklist (`Realme/OPPO`, `Xiaomi`, `Vivo`, `Samsung`).
   - **Bilingual EN/TH UI (`AppLang.kt`, `ORDER-T1` / `ORDER-T2`):** Supports `Auto` (system locale), `th`, and `en` in `p2pecho_prefs` with a 1-tap `🌐` switcher across all activities, dialogs, and foreground service notifications.
 - **UI & Media Features (`MainActivity.kt`, `ImageViewerActivity.kt`, `ScanQrActivity.kt`):**
+  - **3-Tab Navigation (`Contacts` | `My QR` | `Settings`) & `ProfileStore`:** Consolidates settings under **Settings** (including `App & Updates` and `Advanced & Diagnostics`) with **Isolated Private Profiles (Virtual Crypto SIM)** and optional **Dual-Standby Watch** (SIM 1 / SIM 2 independent, session-only, off by default).
   - **Unified 1:1 Direct Chat (`directChatOverlay`):** Single chat UI used both from contact cards and during active calls (with a live active-call return banner; legacy in-call `chatOverlayPane` was removed in `ORDER-O`). Includes LINE-style collapsible composer, emoji grid, inline image thumbnails (`LruCache` 8 MiB), inline audio/MP3 player, `.m4a` AAC voice notes, `FileProvider` sharing, and offline outbox retry.
   - **Full-Screen Image Viewer & Annotator (`ImageViewerActivity.kt`):** Pinch-zoom, draw/text annotation, save, and send-back directly in chat.
   - **Call Waiting (`ORDER-N`):** Detects concurrent incoming calls while in an active call (`CallWaiting` / `CallWaitingEnded` events), plays call-waiting tone, and displays Reject / Switch Call banner without dropping the active call.
@@ -183,6 +184,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] **OEM Auto-Launch Guidance & Cold-Boot Hardening (`ORDER-S`):** Android 14/15 `remoteMessaging` FGS, `QUICKBOOT_POWERON`, cold-boot network listener recovery, `BOOT_COUNT` missed-boot banner, and device-specific OEM setup guide.
 - [x] **Bilingual EN/TH UI (`ORDER-T1` / `ORDER-T2`):** `AppLang` manager (`Auto` / `TH` / `EN`), top header & Advanced switcher, and full translation of all 8 Android Kotlin files.
 - [x] **Phase 2B / `v0.3.0` Privacy & Daily-Driver Pack (`ORDER-U` / `ORDER-V` / `ORDER-W` + In-App Missed Calls):** Encrypted `.p2pecho-backup` export/import, Biometric/PIN app lock & `FLAG_SECURE`, disappearing message pruning & joint safety number check, custom `iroh-relay` URL (`relay_config.json`), missed-call notifications with quick actions plus in-app banner/badges/chat timeline history, opt-in manual GitHub update check, and Obtainium manifest (`docs/obtainium-p2pecho.json`).
+- [x] **Post-`v0.3.0` Hardening & Distribution Prep on `main`:** Proximity/AudioFocus/AGC + completed call log + auto EXIF strip, at-rest storage encryption (`contacts.json` `P2PECHO_CT1\x01` + per-line `ENC1.` `chats/*.jsonl`), reply/delete/search/mute/block/quick lock, isolated Private Profiles (Virtual Crypto SIM) + optional Dual-Standby watch (SIM 1 / SIM 2), 3-tab Settings UI, self-hosted `iroh-relay` Docker kit (`deploy/iroh-relay/`), and Fastlane metadata (`fastlane/metadata/android/{en-US,th}/`).
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client and encrypted multi-party rooms.
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 
@@ -200,6 +202,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 
 **Explicit Non-Claims (MUST NOT be claimed in docs or marketing):**
 - **No anonymity:** No onion routing; peer IP or `iroh` relay sees connection metadata.
+- **Dual-Standby Watch linkability:** When optional Dual-Standby (`1 Active + 1 Standby`, session-only, OFF by default) is enabled, both profiles share the same device IP address and network while online, so a network observer or relay may correlate their online presence. Users requiring maximum unlinkability should switch profiles one at a time or use VPN/Tor and/or a self-hosted `iroh-relay`.
 - **No cryptographic deniability:** Messages/handshakes are signed with `Ed25519 + ML-DSA-65`.
 - **Voice length/timing metadata:** Packet sizes and timing of 20 ms voice frames are visible on the wire (unless padded).
 
@@ -208,6 +211,8 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 ## 9. Local Storage & Key Hygiene
 
 - Identity keys (`Ed25519` + `ML-DSA-65` secret keys) and paired contacts (`ECHO1.` `psk` + `peerFingerprint`) are stored locally in `p2pecho-state` (with `0600` permissions on Unix and app-private storage on Android).
+- **At-Rest Storage Encryption:** A dedicated storage key is derived via `HKDF-SHA256` from the 128-byte identity material to encrypt `contacts.json` (binary envelope prefix `P2PECHO_CT1\x01`) and per-line `chats/<peer_fp>.jsonl` entries (prefix `ENC1.`, `AES-256-GCM` bound to peer-scoped AAD).
+- **Isolated Private Profiles (Virtual Crypto SIM):** The `default` profile lives in `filesDir/p2pecho-state`; additional profiles live in isolated `filesDir/p2pecho-profiles/<id>` directories with scoped `SharedPreferences`, per-profile custom `iroh-relay` configuration, and optional per-profile `identity.enc` passphrase protection.
 - Ephemeral handshake secrets use `zeroize::Zeroizing` and are never written to disk or logs.
 - All text is UTF-8; Thai text and emoji are covered in baseline `direct_chat_test` and `iroh_e2e_test`.
 

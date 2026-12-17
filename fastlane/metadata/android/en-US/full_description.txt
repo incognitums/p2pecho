@@ -1,0 +1,18 @@
+p2pecho is a serverless, Post-Quantum Hybrid end-to-end encrypted 1:1 private voice call, direct chat, and file transfer app built Rust-first over iroh QUIC.
+
+Key Features:
+- Zero Accounts, Zero Central Servers: No phone numbers, no email sign-up, and no cloud servers storing your messages. Pair peers out-of-band using a QR code or ECHO1. pairing string.
+- Post-Quantum Hybrid E2EE: Every call and session uses X25519 + ML-KEM-768 (FIPS 203) + 256-bit PSK for key exchange, Ed25519 + ML-DSA-65 (FIPS 204) for identity signatures, and AES-256-GCM with deterministic nonces, 128-packet anti-replay window, and automatic 3-minute mid-call rekeying.
+- Efficient Opus 20 ms VoIP Voice: Pure-Rust rusty-opus codec (16 kHz mono, 24 kbps, in-band FEC + PLC) runs over QUIC unreliable datagrams with automatic stream fallback. Includes Call Waiting, Bluetooth/USB/Wired/Earpiece/Speaker audio & mic routing, proximity handling, and completed call log.
+- Direct Chat & Streaming Files: Send encrypted text, emoji, camera photos (with automatic EXIF stripping), gallery images, documents, and AAC voice notes. Supports reply, delete, search, mute, block, inline previews, image annotation, offline outbox, and SHA-256 verified chunked transfers.
+- At-Rest Encryption & Backups: Local contacts (contacts.json) and chat history (chats/*.jsonl) are encrypted at rest with a key derived via HKDF-SHA256. Export/restore encrypted .p2pecho-backup archives (scrypt + AES-256-GCM).
+- Private Profiles (Virtual Crypto SIM): Create isolated profiles with separate identities, contacts, chat stores, and optional Dual-Standby watch (SIM 1 / SIM 2 independent, session-only, off by default).
+- Custom Self-Hosted Relay: Point any profile to your own self-hosted iroh-relay server (Docker kit included in the repository).
+- Bilingual EN / TH UI, App Lock (Biometric/PIN + FLAG_SECURE), and quick lock.
+
+Honest Non-Claims:
+- Out-of-band pairing is required: share your ECHO1. QR code or pairing string with friends before calling or messaging.
+- Network and relay metadata (IP addresses, EndpointId, packet sizes/timing) remain visible to peers or the relay unless you use a trusted network/VPN or self-hosted relay. Enabling Dual-Standby shares the same IP/network across both active/standby profiles.
+- p2pecho has not yet undergone a formal third-party cryptographic audit.
+
+Licensed under GPL-3.0-or-later.

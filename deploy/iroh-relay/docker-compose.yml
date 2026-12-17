@@ -1,0 +1,25 @@
+services:
+  iroh-relay:
+    image: ${IROH_RELAY_IMAGE:-n0computer/iroh-relay:v1.7.0}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "7842:7842/udp"
+      # Bind metrics strictly to localhost so Prometheus data is never exposed to the public Internet
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./config.toml:/etc/iroh-relay/config.toml:ro
+      - iroh-relay-certs:/var/lib/iroh-relay/certs
+    command:
+      - "--config-path"
+      - "/etc/iroh-relay/config.toml"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "NET_BIND_SERVICE"
+
+volumes:
+  iroh-relay-certs: {}
