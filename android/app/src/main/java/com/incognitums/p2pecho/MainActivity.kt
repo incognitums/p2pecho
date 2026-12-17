@@ -88,6 +88,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -168,6 +169,7 @@ class MainActivity : AppCompatActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val controlExecutor = Executors.newSingleThreadExecutor()
     private val mediaExecutor = Executors.newFixedThreadPool(2)
+    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // L1: In-memory LRU thumbnail cache (8 MiB, max 480px dimension)
@@ -285,6 +287,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clearReceivedFilesBtn: Button
     private lateinit var customRelayBtn: Button
     private lateinit var checkUpdateBtn: Button
+    private lateinit var updateAvailableBanner: LinearLayout
+    private lateinit var updateAvailableBannerTitle: TextView
+    private lateinit var updateAvailableBannerDesc: TextView
+    private lateinit var autoUpdateSwitch: Switch
+    private lateinit var autoUpdateSwitchDesc: TextView
+    private lateinit var appVersionInfoText: TextView
+    private var isUpdatingAutoUpdateSwitch: Boolean = false
+    private val isUpdateCheckInFlight = AtomicBoolean(false)
+    private var pendingVerifiedInstallApkPath: String? = null
     private lateinit var renameInput: EditText
     private lateinit var bootStatusText: TextView
     private lateinit var quickLockBadge: TextView
@@ -377,6 +388,34 @@ class MainActivity : AppCompatActivity() {
                 AppLang.tr(
                     "จำเป็นต้องอนุญาตไมโครโฟนเพื่อใช้สายสนทนา",
                     "Microphone permission is required for voice calls",
+                )
+            )
+        }
+    }
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        val apkPath = pendingVerifiedInstallApkPath
+        if (apkPath.isNullOrBlank()) return@registerForActivityResult
+        val (updatesDir, apkFile) = try {
+            File(cacheDir, "updates").canonicalFile to File(apkPath).canonicalFile
+        } catch (_: Exception) {
+            pendingVerifiedInstallApkPath = null
+            return@registerForActivityResult
+        }
+        if (!apkFile.exists() || apkFile.parentFile != updatesDir) {
+            pendingVerifiedInstallApkPath = null
+            return@registerForActivityResult
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+            pendingVerifiedInstallApkPath = null
+            launchVerifiedApkInstaller(apkFile)
+        } else {
+            toast(
+                AppLang.tr(
+                    "กรุณาเปิดสิทธิ์ \"ติดตั้งแอปที่ไม่รู้จัก\" สำหรับ p2pecho เพื่อดำเนินการติดตั้ง",
+                    "Please allow \"Install unknown apps\" for p2pecho to continue installation",
                 )
             )
         }
@@ -795,6 +834,7 @@ class MainActivity : AppCompatActivity() {
         applyLockScreenWakeupFlags()
         createMessageNotificationChannel()
         buildDarkNavyUi()
+        updateExecutor.execute { AppUpdater.cleanupStaleUpdates(applicationContext) }
         setupBackNavigation()
         requestRequiredPermissions()
         captureChatIntentExtras(intent)
@@ -916,6 +956,9 @@ class MainActivity : AppCompatActivity() {
         syncDirectChatCallStateUi()
         updateQuickLockBadgeVisibility()
         syncAppLockOverlayVisibility(autoPromptBiometric = true)
+        refreshUpdateAvailableBanner()
+        refreshAutoUpdateSettingsUi()
+        maybeRunOptInAutoUpdateCheck()
         refreshMissedCallsBanner()
         renderContactListFromCache()
         tryConsumePendingNavigationIntents()
@@ -966,6 +1009,7 @@ class MainActivity : AppCompatActivity() {
         worker.shutdown()
         controlExecutor.shutdown()
         mediaExecutor.shutdown()
+        updateExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -1595,6 +1639,7 @@ class MainActivity : AppCompatActivity() {
             updateNetworkAndDebugUi()
             updateDualStandbyUi()
             updateSettingsProfileScopeLabels()
+            refreshAutoUpdateSettingsUi()
         }
     }
 
@@ -1607,6 +1652,93 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, dp(24))
         }
+
+        // Update Available Banner (shown when opt-in/manual check found a newer non-skipped release)
+        updateAvailableBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(COL_SURFACE_ALT, COL_EMERALD, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+            visibility = View.GONE
+        }
+        updateAvailableBannerTitle = TextView(this).apply {
+            text = AppLang.tr(
+                "🆕 มีเวอร์ชันใหม่พร้อมอัปเดต",
+                "🆕 Update available",
+            )
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_EMERALD)
+        }
+        updateAvailableBannerDesc = TextView(this).apply {
+            text = AppLang.tr(
+                "รองรับการตรวจ SHA-256 และใบรับรอง Release ก่อนติดตั้งอัตโนมัติ",
+                "Verifies SHA-256 checksum and Release signing certificate before installing",
+            )
+            textSize = 12f
+            setTextColor(COL_TEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) }
+        }
+        val updateBannerBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+        val updateBannerSkipBtn = makeActionButton(
+            AppLang.tr("ข้ามเวอร์ชันนี้", "Skip"),
+            COL_SURFACE,
+            COL_SUBTEXT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(8) }
+            setOnClickListener {
+                val cached = AppUpdater.getCachedRelease(applicationContext)
+                if (cached != null) {
+                    AppUpdater.skipVersion(applicationContext, cached.tagName)
+                }
+                updateAvailableBanner.visibility = View.GONE
+            }
+        }
+        val updateBannerDetailsBtn = makeActionButton(
+            AppLang.tr("ดูรายละเอียด / อัปเดต", "Details / Update"),
+            COL_EMERALD,
+            COL_BG,
+        ).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                val cached = AppUpdater.getCachedRelease(applicationContext)
+                if (cached != null) {
+                    val (localVersion, _) = AppUpdater.getInstalledVersionInfo(applicationContext)
+                    val isUpToDate = !AppUpdater.isRemoteVersionNewer(cached.tagName, localVersion)
+                    showUpdateDetailsDialog(cached, isUpToDate = isUpToDate)
+                }
+            }
+        }
+        updateBannerBtnRow.addView(updateBannerSkipBtn)
+        updateBannerBtnRow.addView(updateBannerDetailsBtn)
+        updateAvailableBanner.addView(updateAvailableBannerTitle)
+        updateAvailableBanner.addView(updateAvailableBannerDesc)
+        updateAvailableBanner.addView(updateBannerBtnRow)
+        col.addView(updateAvailableBanner)
 
         // Background / Auto-Launch Warning Banner (shown when battery/notif/OEM autostart needs setup)
         backgroundSetupBanner = LinearLayout(this).apply {
@@ -3241,6 +3373,55 @@ class MainActivity : AppCompatActivity() {
         }
         appUpdatesCard.addView(languageSettingBtn)
 
+        // Opt-in daily GitHub Release auto-check switch (default OFF for privacy)
+        val autoUpdateRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(COL_SURFACE_ALT, COL_BORDER, 10)
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+        val autoUpdateCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(10) }
+        }
+        val autoUpdateTitleTv = TextView(this).apply {
+            text = AppLang.tr(
+                "🔔 ตรวจอัปเดตอัตโนมัติ (วันละ 1 ครั้ง)",
+                "🔔 Auto-check for updates (Daily)",
+            )
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+        }
+        autoUpdateSwitchDesc = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(COL_SUBTEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) }
+        }
+        autoUpdateCol.addView(autoUpdateTitleTv)
+        autoUpdateCol.addView(autoUpdateSwitchDesc)
+        autoUpdateSwitch = Switch(this).apply {
+            setOnCheckedChangeListener { _, isChecked ->
+                if (isUpdatingAutoUpdateSwitch) return@setOnCheckedChangeListener
+                AppUpdater.setAutoCheckEnabled(applicationContext, isChecked)
+                refreshAutoUpdateSettingsUi()
+                if (isChecked) {
+                    maybeRunOptInAutoUpdateCheck()
+                }
+            }
+        }
+        autoUpdateRow.addView(autoUpdateCol)
+        autoUpdateRow.addView(autoUpdateSwitch)
+        appUpdatesCard.addView(autoUpdateRow)
+
         // Opt-in GitHub Release update check (only runs when user explicitly taps this button)
         checkUpdateBtn = makeActionButton(
             AppLang.tr("🔄 ตรวจเวอร์ชันล่าสุด (GitHub)", "🔄 Check for Updates (GitHub)"),
@@ -3253,9 +3434,21 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) }
-            setOnClickListener { checkForLatestReleaseOnGitHub() }
+            setOnClickListener { checkForLatestReleaseOnGitHub(manual = true) }
         }
         appUpdatesCard.addView(checkUpdateBtn)
+
+        appVersionInfoText = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(COL_SUBTEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        appUpdatesCard.addView(appVersionInfoText)
+        refreshAutoUpdateSettingsUi()
         col.addView(appUpdatesCard)
 
         // Card 5: ขั้นสูงและการตรวจสอบ (Collapsible, default collapsed)
@@ -9017,6 +9210,8 @@ class MainActivity : AppCompatActivity() {
             }
         } else if (!shouldLock) {
             tryConsumePendingNavigationIntents()
+            refreshUpdateAvailableBanner()
+            maybeRunOptInAutoUpdateCheck()
         }
     }
 
@@ -9653,150 +9848,419 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun parseSemverParts(rawVersion: String?): List<Int> {
-        if (rawVersion.isNullOrBlank()) return emptyList()
-        val cleaned = rawVersion.trim()
-            .removePrefix("v")
-            .removePrefix("V")
-            .substringBefore('-')
-            .substringBefore('+')
-        if (cleaned.isBlank()) return emptyList()
-        return cleaned.split('.').mapNotNull { part ->
-            val digits = part.takeWhile { it.isDigit() }
-            digits.toIntOrNull()
+    private fun refreshUpdateAvailableBanner() {
+        if (!::updateAvailableBanner.isInitialized) return
+        if (::appLockOverlay.isInitialized && appLockOverlay.visibility == View.VISIBLE) {
+            updateAvailableBanner.visibility = View.GONE
+            return
         }
-    }
-
-    private fun isRemoteVersionNewer(remoteTag: String?, localVersion: String?): Boolean {
-        val rParts = parseSemverParts(remoteTag)
-        val lParts = parseSemverParts(localVersion)
-        if (rParts.isEmpty() || lParts.isEmpty()) return false
-        val maxLen = maxOf(rParts.size, lParts.size)
-        for (i in 0 until maxLen) {
-            val rVal = rParts.getOrElse(i) { 0 }
-            val lVal = lParts.getOrElse(i) { 0 }
-            if (rVal > lVal) return true
-            if (rVal < lVal) return false
+        val (localVersion, _) = AppUpdater.getInstalledVersionInfo(applicationContext)
+        val pending = AppUpdater.getPendingUpdateIfAvailable(applicationContext, localVersion)
+        if (pending == null) {
+            updateAvailableBanner.visibility = View.GONE
+            return
         }
-        return false
-    }
-
-    private fun checkForLatestReleaseOnGitHub() {
-        val localVersion = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(
-                    packageName,
-                    PackageManager.PackageInfoFlags.of(0L),
-                ).versionName.orEmpty()
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
-            }
-        } catch (_: Exception) {
-            ""
-        }
-
-        toast(
-            AppLang.tr(
-                "กำลังตรวจสอบ Release ล่าสุดจาก GitHub...",
-                "Checking latest release on GitHub...",
-            )
+        updateAvailableBannerTitle.text = AppLang.tr(
+            "🆕 มีเวอร์ชันใหม่ ${pending.tagName} พร้อมอัปเดต",
+            "🆕 Update available: ${pending.tagName}",
         )
-        worker.execute {
-            val apiUrlStr = "https://api.github.com/repos/incognitums/p2pecho/releases/latest"
-            val result = try {
-                val url = java.net.URL(apiUrlStr)
-                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "p2pecho-android")
+        updateAvailableBannerDesc.text = AppLang.tr(
+            "รองรับการตรวจ SHA-256 และใบรับรอง Release ก่อนติดตั้งอัตโนมัติ",
+            "Verifies SHA-256 checksum and Release signing certificate before installing",
+        )
+        updateAvailableBanner.visibility = View.VISIBLE
+    }
+
+    private fun refreshAutoUpdateSettingsUi() {
+        if (!::autoUpdateSwitch.isInitialized || !::autoUpdateSwitchDesc.isInitialized) return
+        val enabled = AppUpdater.isAutoCheckEnabled(applicationContext)
+        isUpdatingAutoUpdateSwitch = true
+        autoUpdateSwitch.isChecked = enabled
+        isUpdatingAutoUpdateSwitch = false
+
+        val lastMs = AppUpdater.getLastCheckMs(applicationContext)
+        val lastText = if (lastMs > 0L) {
+            val formatted = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(lastMs))
+            AppLang.tr("ตรวจล่าสุด: $formatted", "Last checked: $formatted")
+        } else {
+            AppLang.tr("ยังไม่เคยตรวจสอบ", "Never checked")
+        }
+        autoUpdateSwitchDesc.text = AppLang.tr(
+            "ปิดไว้เป็นค่าเริ่มต้น · เมื่อเปิด แอปจะเชื่อมต่อ GitHub วันละ 1 ครั้งตอนเปิดแอปเท่านั้น (GitHub จะเห็น IP และเวลาที่เช็ก; ไม่เช็กขณะอยู่ในสาย)\n$lastText",
+            "OFF by default · When enabled, checks GitHub once daily on app launch only (GitHub sees your IP and check time; never checks during a call)\n$lastText",
+        )
+
+        if (::appVersionInfoText.isInitialized) {
+            val (verName, verCode) = AppUpdater.getInstalledVersionInfo(applicationContext)
+            val verLabel = verName.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
+            val sigLabel = if (AppUpdater.isOfficialReleaseBuild(applicationContext)) {
+                AppLang.tr("ลายเซ็น Release อย่างเป็นทางการ", "Official Release signature")
+            } else {
+                AppLang.tr("บิลด์ Debug / Custom Signing", "Debug / Custom Signing build")
+            }
+            appVersionInfoText.text = AppLang.tr(
+                "เวอร์ชันที่ติดตั้ง: v$verLabel (build $verCode) · $sigLabel",
+                "Installed version: v$verLabel (build $verCode) · $sigLabel",
+            )
+        }
+    }
+
+    private fun maybeRunOptInAutoUpdateCheck() {
+        if (!AppUpdater.isAutoCheckEnabled(applicationContext)) return
+        if (isCallInProgressOrRinging()) return
+        if (PrivacyPrefs.shouldRequireUnlock(applicationContext)) return
+        if (!AppUpdater.isCheckDue(applicationContext)) return
+        if (!isUpdateCheckInFlight.compareAndSet(false, true)) return
+
+        updateExecutor.execute {
+            try {
+                AppUpdater.fetchLatestRelease(applicationContext)
+            } finally {
+                isUpdateCheckInFlight.set(false)
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        refreshUpdateAvailableBanner()
+                        refreshAutoUpdateSettingsUi()
+                    }
                 }
-                try {
-                    val code = conn.responseCode
-                    val bodyStream = if (code in 200..299) conn.inputStream else conn.errorStream
-                    val bodyText = bodyStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                    if (code !in 200..299) {
-                        Result.failure(
-                            IllegalStateException(
+            }
+        }
+    }
+
+    private fun checkForLatestReleaseOnGitHub(manual: Boolean = true) {
+        if (!isUpdateCheckInFlight.compareAndSet(false, true)) {
+            if (manual) {
+                toast(
+                    AppLang.tr(
+                        "กำลังตรวจสอบเวอร์ชันล่าสุดอยู่ กรุณารอสักครู่...",
+                        "Update check is already in progress...",
+                    )
+                )
+            }
+            return
+        }
+        val (localVersion, _) = AppUpdater.getInstalledVersionInfo(applicationContext)
+        if (manual) {
+            toast(
+                AppLang.tr(
+                    "กำลังตรวจสอบ Release ล่าสุดจาก GitHub...",
+                    "Checking latest release on GitHub...",
+                )
+            )
+        }
+        updateExecutor.execute {
+            val result = try {
+                AppUpdater.fetchLatestRelease(applicationContext)
+            } finally {
+                isUpdateCheckInFlight.set(false)
+            }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                result.fold(
+                    onSuccess = { info ->
+                        if (manual) {
+                            AppUpdater.clearSkippedVersion(applicationContext)
+                        }
+                        refreshUpdateAvailableBanner()
+                        refreshAutoUpdateSettingsUi()
+                        if (manual) {
+                            val hasUpdate = AppUpdater.isRemoteVersionNewer(info.tagName, localVersion)
+                            showUpdateDetailsDialog(info, isUpToDate = !hasUpdate)
+                        }
+                    },
+                    onFailure = { err ->
+                        if (manual) {
+                            toast(
                                 AppLang.tr(
-                                    "GitHub API ตอบกลับ HTTP $code",
-                                    "GitHub API returned HTTP $code",
+                                    "ตรวจเวอร์ชันไม่สำเร็จ: ${err.message}",
+                                    "Update check failed: ${err.message}",
                                 )
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    private fun showUpdateDetailsDialog(info: AppUpdater.ReleaseInfo, isUpToDate: Boolean) {
+        val (localVersion, _) = AppUpdater.getInstalledVersionInfo(applicationContext)
+        val localLabel = localVersion.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
+        val remoteLabel = info.tagName.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
+        val title = if (!isUpToDate) {
+            AppLang.tr(
+                "🆕 พบเวอร์ชันใหม่: $remoteLabel",
+                "🆕 Update Available: $remoteLabel",
+            )
+        } else {
+            AppLang.tr(
+                "✅ คุณใช้เวอร์ชันล่าสุดแล้ว ($localLabel)",
+                "✅ You are up to date ($localLabel)",
+            )
+        }
+
+        val sizeLine = if (info.apkSizeBytes > 0L) {
+            val mb = info.apkSizeBytes.toDouble() / (1024.0 * 1024.0)
+            AppLang.tr(
+                "ขนาด APK: %.1f MiB".format(Locale.US, mb),
+                "APK size: %.1f MiB".format(Locale.US, mb),
+            )
+        } else {
+            AppLang.tr("ขนาด APK: ไม่ระบุ", "APK size: unknown")
+        }
+
+        val notesText = info.releaseNotes.ifBlank {
+            AppLang.tr("ไม่มีบันทึกรุ่น (Release Notes)", "No release notes provided.")
+        }
+
+        val bodyText = AppLang.tr(
+            "เวอร์ชันปัจจุบัน: $localLabel\nเวอร์ชันล่าสุดบน GitHub: $remoteLabel\n$sizeLine\n\nการป้องกันความปลอดภัย: แอปจะตรวจสอบทั้ง SHA256SUMS.txt และใบรับรอง Release อย่างเป็นทางการ (4e403797...) อัตโนมัติก่อนเปิดติดตั้ง\n\nบันทึกการเปลี่ยนแปลง:\n$notesText",
+            "Installed version: $localLabel\nLatest GitHub release: $remoteLabel\n$sizeLine\n\nSecurity guarantee: The app automatically verifies SHA256SUMS.txt and the official Release signing certificate (4e403797...) before launching the installer.\n\nRelease notes:\n$notesText",
+        )
+
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = bodyText
+            textSize = 13f
+            setTextColor(COL_TEXT)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        scroll.addView(tv)
+
+        val openGitHub: () -> Unit = {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)))
+            } catch (e: Exception) {
+                toast(
+                    AppLang.tr(
+                        "เปิดเบราว์เซอร์ไม่สำเร็จ: ${e.message}",
+                        "Unable to open browser: ${e.message}",
+                    )
+                )
+            }
+        }
+
+        val canInAppDownload = !isUpToDate &&
+            !info.apkDownloadUrl.isNullOrBlank() &&
+            !info.sha256SumsUrl.isNullOrBlank()
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(scroll)
+
+        if (canInAppDownload) {
+            builder
+                .setPositiveButton(AppLang.tr("⬇️ ดาวน์โหลดและติดตั้ง", "⬇️ Download & Install")) { _, _ ->
+                    if (isCallInProgressOrRinging()) {
+                        toast(
+                            AppLang.tr(
+                                "กรุณาวางสายสนทนาก่อนเริ่มอัปเดตแอป",
+                                "Please end the active call before updating the app",
                             )
                         )
                     } else {
-                        val json = JSONObject(bodyText)
-                        val tagName = json.optString("tag_name", "").trim()
-                        val htmlUrl = json.optString(
-                            "html_url",
-                            "https://github.com/incognitums/p2pecho/releases/latest",
-                        ).trim()
-                        Result.success(Pair(tagName, htmlUrl))
+                        startVerifiedApkDownloadAndInstall(info)
                     }
-                } finally {
-                    conn.disconnect()
                 }
+                .setNeutralButton(AppLang.tr("เปิดหน้า GitHub", "Open GitHub")) { _, _ ->
+                    openGitHub()
+                }
+                .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
+        } else {
+            builder
+                .setPositiveButton(AppLang.tr("เปิดหน้า Release", "Open Release Page")) { _, _ ->
+                    openGitHub()
+                }
+                .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
+        }
+
+        val dialog = builder.create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+    }
+
+    private fun startVerifiedApkDownloadAndInstall(info: AppUpdater.ReleaseInfo) {
+        val cancelFlag = AtomicBoolean(false)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+        val statusTv = TextView(this).apply {
+            text = AppLang.tr("กำลังเตรียมดาวน์โหลด...", "Preparing download...")
+            textSize = 13f
+            setTextColor(COL_TEXT)
+        }
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+        }
+        container.addView(statusTv)
+        container.addView(progressBar)
+
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle(AppLang.tr("กำลังอัปเดต ${info.tagName}", "Updating to ${info.tagName}"))
+            .setView(container)
+            .setCancelable(false)
+            .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel")) { _, _ ->
+                cancelFlag.set(true)
+            }
+            .create()
+        progressDialog.show()
+        progressDialog.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+
+        val openReleaseUrl: () -> Unit = {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)))
             } catch (e: Exception) {
-                Result.failure(e)
+                toast(
+                    AppLang.tr(
+                        "เปิดเบราว์เซอร์ไม่สำเร็จ: ${e.message}",
+                        "Unable to open browser: ${e.message}",
+                    )
+                )
+            }
+        }
+
+        updateExecutor.execute {
+            val result = AppUpdater.downloadAndVerifyRelease(
+                context = applicationContext,
+                release = info,
+                cancelFlag = cancelFlag,
+            ) { stage ->
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    when (stage) {
+                        is AppUpdater.DownloadStage.DownloadingSha -> {
+                            progressBar.isIndeterminate = true
+                            statusTv.text = AppLang.tr(
+                                "กำลังดาวน์โหลด SHA256SUMS.txt...",
+                                "Downloading SHA256SUMS.txt...",
+                            )
+                        }
+                        is AppUpdater.DownloadStage.DownloadingApk -> {
+                            val dlMb = stage.downloadedBytes.toDouble() / (1024.0 * 1024.0)
+                            if (stage.totalBytes > 0L) {
+                                val pct = ((stage.downloadedBytes * 100L) / stage.totalBytes).toInt().coerceIn(0, 100)
+                                val totMb = stage.totalBytes.toDouble() / (1024.0 * 1024.0)
+                                progressBar.isIndeterminate = false
+                                progressBar.progress = pct
+                                statusTv.text = AppLang.tr(
+                                    "กำลังดาวน์โหลด APK... %d%% (%.1f / %.1f MiB)".format(Locale.US, pct, dlMb, totMb),
+                                    "Downloading APK... %d%% (%.1f / %.1f MiB)".format(Locale.US, pct, dlMb, totMb),
+                                )
+                            } else {
+                                progressBar.isIndeterminate = true
+                                statusTv.text = AppLang.tr(
+                                    "กำลังดาวน์โหลด APK... %.1f MiB".format(Locale.US, dlMb),
+                                    "Downloading APK... %.1f MiB".format(Locale.US, dlMb),
+                                )
+                            }
+                        }
+                        is AppUpdater.DownloadStage.Verifying -> {
+                            progressBar.isIndeterminate = true
+                            statusTv.text = AppLang.tr(
+                                "กำลังตรวจสอบ SHA-256 และลายเซ็น Release...",
+                                "Verifying SHA-256 and Release certificate...",
+                            )
+                        }
+                    }
+                }
             }
 
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
-                result.fold(
-                    onSuccess = { (tagName, htmlUrl) ->
-                        val hasUpdate = isRemoteVersionNewer(tagName, localVersion)
-                        val localLabel = localVersion.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
-                        val remoteLabel = tagName.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
-                        val title = if (hasUpdate) {
-                            AppLang.tr(
-                                "🆕 พบเวอร์ชันใหม่: $remoteLabel",
-                                "🆕 Update Available: $remoteLabel",
-                            )
-                        } else {
-                            AppLang.tr(
-                                "✅ คุณใช้เวอร์ชันล่าสุดแล้ว ($localLabel)",
-                                "✅ You are up to date ($localLabel)",
-                            )
-                        }
-                        val message = AppLang.tr(
-                            "เวอร์ชันปัจจุบัน: $localLabel\nเวอร์ชันล่าสุดบน GitHub: $remoteLabel\n\nคำแนะนำความปลอดภัย: ก่อนติดตั้ง APK ให้ตรวจ SHA256SUMS.txt และตรวจสอบ apksigner SHA-256 certificate fingerprint ให้ตรงกับกุญแจปล่อยอย่างเป็นทางการเสมอ",
-                            "Installed version: $localLabel\nLatest GitHub release: $remoteLabel\n\nSecurity note: Always verify SHA256SUMS.txt and check the apksigner SHA-256 certificate fingerprint against the official release key before installing an APK.",
+                try {
+                    progressDialog.dismiss()
+                } catch (_: Exception) {
+                }
+                when (result) {
+                    is AppUpdater.VerifyInstallResult.ReadyToInstall -> {
+                        launchVerifiedApkInstaller(result.apkFile)
+                    }
+                    is AppUpdater.VerifyInstallResult.DebugBuildSignatureMismatch -> {
+                        val msg = AppLang.tr(
+                            "ดาวน์โหลดและตรวจสอบผ่านครบถ้วนแล้ว!\n• SHA-256: ${result.sha256Hex.take(16)}...\n• ลายเซ็น Release: 4e403797... (ตรงกัน)\n\nอย่างไรก็ตาม เครื่องนี้ติดตั้ง Debug / Custom-signed build อยู่ Android จึงไม่อนุญาตให้อัปเดตทับโดยตรง\n\nขั้นตอนแนะนำ:\n1. สำรองข้อมูล (.p2pecho-backup)\n2. ถอนการติดตั้งแอปเดิม\n3. ดาวน์โหลดและติดตั้ง ${result.remoteTag} จากหน้า GitHub Release",
+                            "Download and verification succeeded!\n• SHA-256: ${result.sha256Hex.take(16)}...\n• Release cert: 4e403797... (verified)\n\nHowever, this device currently has a Debug / Custom-signed build installed, so Android blocks in-place upgrade.\n\nRecommended steps:\n1. Export your backup (.p2pecho-backup)\n2. Uninstall the current app\n3. Install ${result.remoteTag} from the GitHub Release page",
                         )
-                        val builder = AlertDialog.Builder(this)
-                            .setTitle(title)
-                            .setMessage(message)
-                            .setPositiveButton(
-                                AppLang.tr("เปิดหน้า Release", "Open Release Page"),
-                            ) { _, _ ->
-                                try {
-                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(htmlUrl)))
-                                } catch (e: Exception) {
-                                    toast(
-                                        AppLang.tr(
-                                            "เปิดเบราว์เซอร์ไม่สำเร็จ: ${e.message}",
-                                            "Unable to open browser: ${e.message}",
-                                        )
-                                    )
-                                }
+                        val dlg = AlertDialog.Builder(this)
+                            .setTitle(AppLang.tr("ไม่สามารถอัปเดตทับ Debug build ได้", "Cannot Upgrade Debug Build In-Place"))
+                            .setMessage(msg)
+                            .setPositiveButton(AppLang.tr("เปิดหน้า GitHub Release", "Open GitHub Release")) { _, _ ->
+                                openReleaseUrl()
                             }
                             .setNegativeButton(AppLang.tr("ปิด", "Close"), null)
-                        val dialog = builder.create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
-                    },
-                    onFailure = { err ->
+                            .create()
+                        dlg.show()
+                        dlg.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+                    }
+                    is AppUpdater.VerifyInstallResult.Cancelled -> {
+                        toast(AppLang.tr("ยกเลิกการอัปเดตแล้ว", "Update cancelled"))
+                    }
+                    is AppUpdater.VerifyInstallResult.Failed -> {
+                        val dlg = AlertDialog.Builder(this)
+                            .setTitle(AppLang.tr("อัปเดตไม่สำเร็จ", "Update Failed"))
+                            .setMessage(result.reason)
+                            .setNeutralButton(AppLang.tr("เปิดหน้า GitHub", "Open GitHub")) { _, _ ->
+                                openReleaseUrl()
+                            }
+                            .setPositiveButton(AppLang.tr("ปิด", "Close"), null)
+                            .create()
+                        dlg.show()
+                        dlg.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchVerifiedApkInstaller(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingVerifiedInstallApkPath = apkFile.absolutePath
+            val dlg = AlertDialog.Builder(this)
+                .setTitle(AppLang.tr("ต้องอนุญาตติดตั้งแอปจากแหล่งนี้", "Allow Unknown App Installs"))
+                .setMessage(
+                    AppLang.tr(
+                        "ไฟล์ APK ผ่านการตรวจสอบ SHA-256 และลายเซ็น Release แล้ว กรุณาเปิดสิทธิ์ \"ติดตั้งแอปที่ไม่รู้จัก\" สำหรับ p2pecho ในหน้าการตั้งค่า แล้วระบบจะดำเนินการติดตั้งต่อทันที",
+                        "The APK passed SHA-256 and Release certificate verification. Please enable \"Install unknown apps\" for p2pecho in Settings to continue.",
+                    )
+                )
+                .setPositiveButton(AppLang.tr("เปิดการตั้งค่า", "Open Settings")) { _, _ ->
+                    try {
+                        val settingsIntent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName"),
+                        )
+                        unknownSourcesLauncher.launch(settingsIntent)
+                    } catch (e: Exception) {
                         toast(
                             AppLang.tr(
-                                "ตรวจเวอร์ชันไม่สำเร็จ: ${err.message}",
-                                "Update check failed: ${err.message}",
+                                "เปิดหน้าการตั้งค่าไม่สำเร็จ: ${e.message}",
+                                "Unable to open Settings: ${e.message}",
                             )
                         )
-                    },
+                    }
+                }
+                .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel")) { _, _ ->
+                    pendingVerifiedInstallApkPath = null
+                }
+                .create()
+            dlg.show()
+            dlg.window?.setBackgroundDrawable(cardDrawable(COL_SURFACE, COL_BORDER, 16))
+            return
+        }
+        try {
+            startActivity(AppUpdater.buildInstallIntent(this, apkFile))
+        } catch (e: Exception) {
+            toast(
+                AppLang.tr(
+                    "เปิดโปรแกรมติดตั้งไม่สำเร็จ: ${e.message}",
+                    "Failed to launch installer: ${e.message}",
                 )
-            }
+            )
         }
     }
 
