@@ -1,0 +1,2 @@
+- Maintenance & end-to-end verification release for the v0.5.0+ 3-layer verified in-app APK updater (HTTPS GitHub allowlist, SHA256SUMS.txt, anti-downgrade, and official signing cert pinning)
+- Synced version metadata (versionCode 6) and verification docs
