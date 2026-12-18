@@ -2,5 +2,4 @@
 <paths>
     <files-path name="received_files" path="p2pecho-state/received_files/" />
     <cache-path name="shared_attachments" path="." />
-    <cache-path name="apk_updates" path="updates/" />
 </paths>

@@ -31,6 +31,10 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -219,9 +223,30 @@ class ScanQrActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         AppLang.init(applicationContext)
         PrivacyPrefs.applyScreenSecurity(this)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(COL_BG)
+        }
+        val basePadL = root.paddingLeft
+        val basePadT = root.paddingTop
+        val basePadR = root.paddingRight
+        val basePadB = root.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(
+                basePadL + insets.left,
+                basePadT + insets.top,
+                basePadR + insets.right,
+                basePadB + insets.bottom,
+            )
+            windowInsets
         }
 
         previewView = PreviewView(this).apply {
@@ -325,6 +350,7 @@ class ScanQrActivity : AppCompatActivity() {
         root.addView(bottomBar)
 
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED

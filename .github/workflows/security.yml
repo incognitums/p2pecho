@@ -111,13 +111,28 @@ jobs:
           import pathlib, re, sys
 
           manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+          play_manifest = pathlib.Path("android/app/src/play/AndroidManifest.xml").read_text(encoding="utf-8")
+          play_updater = pathlib.Path("android/app/src/play/java/com/incognitums/p2pecho/AppUpdater.kt").read_text(encoding="utf-8")
+          play_flavor = pathlib.Path("android/app/src/play/java/com/incognitums/p2pecho/FlavorPlatform.kt").read_text(encoding="utf-8")
           gradle = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
-          updater = pathlib.Path("android/app/src/main/java/com/incognitums/p2pecho/AppUpdater.kt").read_text(encoding="utf-8")
+          updater = pathlib.Path("android/app/src/foss/java/com/incognitums/p2pecho/AppUpdater.kt").read_text(encoding="utf-8")
 
           checks = [
               ("Manifest allowBackup=false", 'android:allowBackup="false"' in manifest),
               ("Manifest usesCleartextTraffic=false", 'android:usesCleartextTraffic="false"' in manifest),
               ("Manifest not debuggable", 'android:debuggable="true"' not in manifest),
+              ("Base manifest excludes REQUEST_INSTALL_PACKAGES", "REQUEST_INSTALL_PACKAGES" not in manifest),
+              ("Base manifest excludes REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" not in manifest),
+              ("Base manifest excludes FOREGROUND_SERVICE_DATA_SYNC", "FOREGROUND_SERVICE_DATA_SYNC" not in manifest),
+              ("Play manifest removes REQUEST_INSTALL_PACKAGES", "REQUEST_INSTALL_PACKAGES" in play_manifest and 'tools:node="remove"' in play_manifest),
+              ("Play manifest removes REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" in play_manifest),
+              ("Play manifest removes FOREGROUND_SERVICE_DATA_SYNC", "FOREGROUND_SERVICE_DATA_SYNC" in play_manifest),
+              ("Play AppUpdater has no GitHub URL", "api.github.com" not in play_updater and "github.com/" not in play_updater),
+              ("Play AppUpdater has no HttpURLConnection", "HttpURLConnection" not in play_updater),
+              ("Play AppUpdater has no package-archive MIME", "vnd.android.package-archive" not in play_updater),
+              ("Play FlavorPlatform has no direct battery intent", "ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" not in play_flavor),
+              ("Gradle targetSdk = 36", "targetSdk = 36" in gradle),
+              ("Gradle useLegacyPackaging = false", "useLegacyPackaging = false" in gradle),
               ("Gradle dependenciesInfo includeInApk=false", "includeInApk = false" in gradle),
               ("Gradle dependenciesInfo includeInBundle=false", "includeInBundle = false" in gradle),
               ("Gradle release does not fall back to debug signing", 'signingConfigs.getByName("debug")' not in gradle),
@@ -141,15 +156,15 @@ jobs:
                set(exported_comps) == {".MainActivity", ".BootReceiver"})
           )
 
-          # Check all Kotlin files for banned Android anti-patterns
+          # Check all Kotlin files across main/foss/play for banned Android anti-patterns
           banned_kt = ("WebView", "MODE_WORLD_READABLE", "MODE_WORLD_WRITEABLE", "TrustAll", "HostnameVerifier")
-          kt_dir = pathlib.Path("android/app/src/main/java/com/incognitums/p2pecho")
+          kt_root = pathlib.Path("android/app/src")
           kt_hits = []
-          for kt in sorted(kt_dir.glob("*.kt")):
+          for kt in sorted(kt_root.rglob("*.kt")):
               txt = kt.read_text(encoding="utf-8")
               for pat in banned_kt:
                   if pat in txt:
-                      kt_hits.append(f"{kt.name}: {pat}")
+                      kt_hits.append(f"{kt}: {pat}")
           checks.append((f"Kotlin zero banned anti-patterns (hits={kt_hits})", len(kt_hits) == 0))
 
           failed = False

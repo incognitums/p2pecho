@@ -78,6 +78,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -834,7 +838,9 @@ class MainActivity : AppCompatActivity() {
         applyLockScreenWakeupFlags()
         createMessageNotificationChannel()
         buildDarkNavyUi()
-        updateExecutor.execute { AppUpdater.cleanupStaleUpdates(applicationContext) }
+        if (!FlavorPlatform.IS_PLAY_FLAVOR) {
+            updateExecutor.execute { AppUpdater.cleanupStaleUpdates(applicationContext) }
+        }
         setupBackNavigation()
         requestRequiredPermissions()
         captureChatIntentExtras(intent)
@@ -1372,8 +1378,31 @@ class MainActivity : AppCompatActivity() {
     // Root UI & 2-Tab Navigation + Full-Screen Call Overlay
     // -------------------------------------------------------------------------
     private fun buildDarkNavyUi() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         val rootFrame = FrameLayout(this).apply {
             setBackgroundColor(COL_BG)
+        }
+        val basePadL = rootFrame.paddingLeft
+        val basePadT = rootFrame.paddingTop
+        val basePadR = rootFrame.paddingRight
+        val basePadB = rootFrame.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(
+                basePadL + insets.left,
+                basePadT + insets.top,
+                basePadR + insets.right,
+                basePadB + insets.bottom,
+            )
+            windowInsets
         }
 
         val mainHomeLayout = LinearLayout(this).apply {
@@ -1621,6 +1650,7 @@ class MainActivity : AppCompatActivity() {
         rootFrame.addView(callOverlay)
 
         setContentView(rootFrame)
+        ViewCompat.requestApplyInsets(rootFrame)
         selectTab(0)
     }
 
@@ -3420,11 +3450,18 @@ class MainActivity : AppCompatActivity() {
         }
         autoUpdateRow.addView(autoUpdateCol)
         autoUpdateRow.addView(autoUpdateSwitch)
+        if (FlavorPlatform.IS_PLAY_FLAVOR) {
+            autoUpdateRow.visibility = View.GONE
+        }
         appUpdatesCard.addView(autoUpdateRow)
 
-        // Opt-in GitHub Release update check (only runs when user explicitly taps this button)
+        // Opt-in GitHub Release update check (FOSS) or Google Play Store link (Play)
         checkUpdateBtn = makeActionButton(
-            AppLang.tr("🔄 ตรวจเวอร์ชันล่าสุด (GitHub)", "🔄 Check for Updates (GitHub)"),
+            if (FlavorPlatform.IS_PLAY_FLAVOR) {
+                AppLang.tr("🛒 ตรวจอัปเดตบน Google Play", "🛒 Check Updates on Google Play")
+            } else {
+                AppLang.tr("🔄 ตรวจเวอร์ชันล่าสุด (GitHub)", "🔄 Check for Updates (GitHub)")
+            },
             COL_SURFACE_ALT,
             COL_EMERALD,
         ).apply {
@@ -3434,7 +3471,20 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) }
-            setOnClickListener { checkForLatestReleaseOnGitHub(manual = true) }
+            setOnClickListener {
+                if (FlavorPlatform.IS_PLAY_FLAVOR) {
+                    if (!FlavorPlatform.openStoreListing(this@MainActivity)) {
+                        toast(
+                            AppLang.tr(
+                                "ไม่สามารถเปิด Google Play Store ได้",
+                                "Unable to open Google Play Store",
+                            )
+                        )
+                    }
+                } else {
+                    checkForLatestReleaseOnGitHub(manual = true)
+                }
+            }
         }
         appUpdatesCard.addView(checkUpdateBtn)
 
@@ -5507,14 +5557,8 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        try {
-            val directPrompt = Intent(
-                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                Uri.parse("package:$packageName"),
-            )
-            startActivity(directPrompt)
+        if (FlavorPlatform.tryDirectBatteryOptimizationPrompt(this)) {
             return
-        } catch (_: Exception) {
         }
         try {
             val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
@@ -9850,6 +9894,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshUpdateAvailableBanner() {
         if (!::updateAvailableBanner.isInitialized) return
+        if (FlavorPlatform.IS_PLAY_FLAVOR) {
+            updateAvailableBanner.visibility = View.GONE
+            return
+        }
         if (::appLockOverlay.isInitialized && appLockOverlay.visibility == View.VISIBLE) {
             updateAvailableBanner.visibility = View.GONE
             return
@@ -9893,7 +9941,9 @@ class MainActivity : AppCompatActivity() {
         if (::appVersionInfoText.isInitialized) {
             val (verName, verCode) = AppUpdater.getInstalledVersionInfo(applicationContext)
             val verLabel = verName.ifBlank { AppLang.tr("ไม่ทราบ", "unknown") }
-            val sigLabel = if (AppUpdater.isOfficialReleaseBuild(applicationContext)) {
+            val sigLabel = if (FlavorPlatform.IS_PLAY_FLAVOR) {
+                FlavorPlatform.distributionLabel()
+            } else if (AppUpdater.isOfficialReleaseBuild(applicationContext)) {
                 AppLang.tr("ลายเซ็น Release อย่างเป็นทางการ", "Official Release signature")
             } else {
                 AppLang.tr("บิลด์ Debug / Custom Signing", "Debug / Custom Signing build")
@@ -9906,6 +9956,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun maybeRunOptInAutoUpdateCheck() {
+        if (FlavorPlatform.IS_PLAY_FLAVOR) return
         if (!AppUpdater.isAutoCheckEnabled(applicationContext)) return
         if (isCallInProgressOrRinging()) return
         if (PrivacyPrefs.shouldRequireUnlock(applicationContext)) return

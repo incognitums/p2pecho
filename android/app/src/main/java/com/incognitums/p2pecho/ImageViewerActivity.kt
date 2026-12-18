@@ -38,6 +38,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -194,6 +198,27 @@ class ImageViewerActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
+        }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        val basePadL = root.paddingLeft
+        val basePadT = root.paddingTop
+        val basePadR = root.paddingRight
+        val basePadB = root.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(
+                basePadL + insets.left,
+                basePadT + insets.top,
+                basePadR + insets.right,
+                basePadB + insets.bottom,
+            )
+            windowInsets
         }
 
         // Top Bar: [← ปิด] [ชื่อไฟล์] [✏️ ขีดเขียน]
@@ -444,6 +469,7 @@ class ImageViewerActivity : AppCompatActivity() {
         root.addView(bottomHost)
 
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
         setAnnotateMode(false)
     }
 
