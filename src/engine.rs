@@ -100,6 +100,64 @@ pub enum EngineEvent {
     Error {
         message: String,
     },
+    #[serde(rename_all = "camelCase")]
+    Diagnostic {
+        tag: String,
+        message: String,
+    },
+}
+
+/// Maximum number of concurrent unauthenticated incoming QUIC/PQ handshakes.
+pub const MAX_CONCURRENT_INCOMING_HANDSHAKES: usize = 32;
+/// Maximum total number of queued [`EngineEvent`] items before oldest low-priority eviction.
+pub const MAX_ENGINE_EVENTS: usize = 256;
+/// Queue depth ceiling above which new [`EngineEvent::Diagnostic`] events are dropped.
+pub const MAX_DIAGNOSTIC_QUEUE_DEPTH: usize = 64;
+/// Minimum interval between emitted unauthenticated accept/handshake diagnostic messages.
+pub const ACCEPT_NOISE_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct AcceptNoiseRateLimiter {
+    interval: std::time::Duration,
+    state: Mutex<(Option<std::time::Instant>, u64)>,
+}
+
+impl AcceptNoiseRateLimiter {
+    fn new() -> Self {
+        Self::with_interval(ACCEPT_NOISE_LOG_INTERVAL)
+    }
+
+    fn with_interval(interval: std::time::Duration) -> Self {
+        Self {
+            interval,
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    fn record(&self, message: &str) -> Option<String> {
+        let now = std::time::Instant::now();
+        let mut guard = self.state.lock().ok()?;
+        let (last_emit, suppressed) = &mut *guard;
+        match *last_emit {
+            None => {
+                *last_emit = Some(now);
+                Some(message.to_string())
+            }
+            Some(prev) if now.duration_since(prev) >= self.interval => {
+                *last_emit = Some(now);
+                let count = *suppressed;
+                *suppressed = 0;
+                if count > 0 {
+                    Some(format!("{} (suppressed {} similar errors)", message, count))
+                } else {
+                    Some(message.to_string())
+                }
+            }
+            Some(_) => {
+                *suppressed += 1;
+                None
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -442,17 +500,50 @@ impl TalkEngine {
         let event_pump_task = Arc::clone(&self.event_pump_task);
         let call_config = self.call_config.clone();
 
+        let handshake_permits = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_INCOMING_HANDSHAKES,
+        ));
+        let accept_limiter = Arc::new(AcceptNoiseRateLimiter::new());
+        let handshake_limiter = Arc::new(AcceptNoiseRateLimiter::new());
+
         let handle = self.rt.spawn(async move {
             loop {
-                let conn = match ep.accept().await {
-                    Ok(c) => c,
+                let incoming = match ep.accept_incoming().await {
+                    Ok(inc) => inc,
                     Err(e) => {
                         let msg = e.to_string();
                         if msg.contains("endpoint closed") {
                             break;
                         }
-                        push_event(&events, EngineEvent::Error { message: msg });
+                        if let Some(diag) = accept_limiter.record(&msg) {
+                            push_event(
+                                &events,
+                                EngineEvent::Diagnostic {
+                                    tag: "ACCEPT".to_string(),
+                                    message: diag,
+                                },
+                            );
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+
+                let permit = match handshake_permits.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        drop(incoming);
+                        if let Some(diag) = accept_limiter
+                            .record("dropped incoming handshake (concurrency cap reached)")
+                        {
+                            push_event(
+                                &events,
+                                EngineEvent::Diagnostic {
+                                    tag: "ACCEPT".to_string(),
+                                    message: diag,
+                                },
+                            );
+                        }
                         continue;
                     }
                 };
@@ -467,8 +558,29 @@ impl TalkEngine {
                 let dial_cancel_c = Arc::clone(&dial_cancel);
                 let event_pump_task_c = Arc::clone(&event_pump_task);
                 let call_config_c = call_config.clone();
+                let accept_limiter_c = Arc::clone(&accept_limiter);
+                let handshake_limiter_c = Arc::clone(&handshake_limiter);
 
                 tokio::spawn(async move {
+                    let conn = match incoming.finish().await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if !msg.contains("endpoint closed") {
+                                if let Some(diag) = accept_limiter_c.record(&msg) {
+                                    push_event(
+                                        &events_c,
+                                        EngineEvent::Diagnostic {
+                                            tag: "ACCEPT".to_string(),
+                                            message: diag,
+                                        },
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                    };
+
                     let incoming_kind =
                         match CallSession::prepare_incoming_from_conn(conn, &id_c, &contacts_c)
                             .await
@@ -477,11 +589,23 @@ impl TalkEngine {
                             Err(e) => {
                                 let msg = e.to_string();
                                 if !msg.contains("endpoint closed") {
-                                    push_event(&events_c, EngineEvent::Error { message: msg });
+                                    if let Some(diag) = handshake_limiter_c.record(&msg) {
+                                        push_event(
+                                            &events_c,
+                                            EngineEvent::Diagnostic {
+                                                tag: "HANDSHAKE".to_string(),
+                                                message: diag,
+                                            },
+                                        );
+                                    }
                                 }
                                 return;
                             }
                         };
+
+                    // Release unauthenticated handshake permit before waiting on user decision
+                    // or handling an authenticated direct message / file transfer.
+                    drop(permit);
 
                     let prepared = match incoming_kind {
                         IncomingSessionKind::Direct(direct) => {
@@ -1384,6 +1508,21 @@ fn save_relay_config(state_dir: &Path, normalized_url: Option<&str>) -> Result<(
 
 fn push_event(events: &Arc<Mutex<VecDeque<EngineEvent>>>, ev: EngineEvent) {
     if let Ok(mut q) = events.lock() {
+        if matches!(ev, EngineEvent::Diagnostic { .. }) && q.len() >= MAX_DIAGNOSTIC_QUEUE_DEPTH {
+            return;
+        }
+        if q.len() >= MAX_ENGINE_EVENTS {
+            if let Some(idx) = q
+                .iter()
+                .position(|e| matches!(e, EngineEvent::Diagnostic { .. }))
+            {
+                q.remove(idx);
+            } else if let Some(idx) = q.iter().position(|e| matches!(e, EngineEvent::Error { .. })) {
+                q.remove(idx);
+            } else {
+                q.pop_front();
+            }
+        }
         q.push_back(ev);
     }
 }
@@ -1911,5 +2050,84 @@ async fn handle_incoming_direct_session(
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_accept_noise_rate_limiter_suppresses_and_counts() {
+        let limiter = AcceptNoiseRateLimiter::with_interval(std::time::Duration::from_millis(60));
+        let first = limiter.record("authentication failed");
+        assert_eq!(first.as_deref(), Some("authentication failed"));
+
+        assert_eq!(limiter.record("authentication failed"), None);
+        assert_eq!(limiter.record("authentication failed"), None);
+        assert_eq!(limiter.record("authentication failed"), None);
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let after = limiter.record("authentication failed");
+        assert_eq!(
+            after.as_deref(),
+            Some("authentication failed (suppressed 3 similar errors)")
+        );
+    }
+
+    #[test]
+    fn test_bounded_event_queue_preserves_important_events() {
+        let events: Arc<Mutex<VecDeque<EngineEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        push_event(
+            &events,
+            EngineEvent::IncomingCall {
+                caller_name: "Alice".to_string(),
+                fingerprint: "abcd".to_string(),
+            },
+        );
+        for i in 0..(MAX_DIAGNOSTIC_QUEUE_DEPTH + 40) {
+            push_event(
+                &events,
+                EngineEvent::Diagnostic {
+                    tag: "ACCEPT".to_string(),
+                    message: format!("noise {}", i),
+                },
+            );
+        }
+        let q = events.lock().unwrap();
+        assert!(q.len() <= MAX_ENGINE_EVENTS);
+        assert_eq!(q.len(), MAX_DIAGNOSTIC_QUEUE_DEPTH);
+        assert!(matches!(q.front(), Some(EngineEvent::IncomingCall { .. })));
+        drop(q);
+
+        // Fill queue to MAX_ENGINE_EVENTS with Errors and verify Diagnostic/Error are evicted first
+        for i in 0..(MAX_ENGINE_EVENTS - MAX_DIAGNOSTIC_QUEUE_DEPTH) {
+            push_event(
+                &events,
+                EngineEvent::Error {
+                    message: format!("err {}", i),
+                },
+            );
+        }
+        push_event(
+            &events,
+            EngineEvent::DirectMessage {
+                id: "m1".to_string(),
+                peer_fingerprint: "abcd".to_string(),
+                peer_name: "Alice".to_string(),
+                text: "hi".to_string(),
+                ts: 1,
+                reply_to_id: None,
+                reply_to_preview: None,
+            },
+        );
+        let q = events.lock().unwrap();
+        assert_eq!(q.len(), MAX_ENGINE_EVENTS);
+        assert!(q
+            .iter()
+            .any(|e| matches!(e, EngineEvent::IncomingCall { .. })));
+        assert!(q
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DirectMessage { .. })));
     }
 }

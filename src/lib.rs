@@ -54,8 +54,8 @@ pub use storage::{
     StoredIdentity,
 };
 pub use transport::{
-    QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
-    P2PECHO_ALPN,
+    QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TalkIncoming,
+    TransportError, DEFAULT_QUIC_ACCEPT_TIMEOUT, P2PECHO_ALPN,
 };
 pub use wire::{
     read_frame, write_frame, DirectAckPayload, DirectTextPayload, FileEndPayload,

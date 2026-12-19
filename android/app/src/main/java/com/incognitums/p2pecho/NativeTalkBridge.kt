@@ -651,6 +651,7 @@ object TalkEngineManager {
                                 }
                             }
                             logEngineEventMetadata(ev)
+                            if (evType == "Diagnostic") continue
                             if (foregroundUnlocked && activeListener != null) {
                                 mainHandler.post {
                                     val currentListener = onUiEventListener
@@ -804,6 +805,9 @@ object TalkEngineManager {
                     CallForegroundService.handleStandbyDirectMessage(appCtx, sProfileId, peerFp, displayPeer, preview)
                 }
             }
+            "Diagnostic" -> if (DebugLogStore.enabled) {
+                DebugLogStore.log("STBY-${ev.optString("tag", "DBG")}", ev.optString("message", ""))
+            }
         }
     }
 
@@ -824,6 +828,7 @@ object TalkEngineManager {
                 "DirectFileReceived size=${ev.optLong("fileSize", 0L)}B",
             )
             "Error" -> DebugLogStore.log("ERR", ev.optString("message", "unknown error"))
+            "Diagnostic" -> DebugLogStore.log(ev.optString("tag", "DBG"), ev.optString("message", ""))
         }
     }
 
@@ -1013,6 +1018,12 @@ object TalkEngineManager {
                     startCallMedia(appCtx, peerName)
                 }
                 enqueueUiEvent(ev)
+            }
+            "Diagnostic" -> Unit
+            "Error" -> {
+                if (inCall) {
+                    enqueueUiEvent(ev)
+                }
             }
             else -> {
                 enqueueUiEvent(ev)

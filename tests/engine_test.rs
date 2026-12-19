@@ -581,3 +581,118 @@ fn test_custom_relay_url_validation_and_persistence() {
     drop(reopened);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_diagnostic_event_json_serialization() {
+    let ev = EngineEvent::Diagnostic {
+        tag: "ACCEPT".to_string(),
+        message: "authentication failed".to_string(),
+    };
+    let val: Value = serde_json::to_value(&ev).expect("serialize Diagnostic");
+    assert_eq!(val["type"], "Diagnostic");
+    assert_eq!(val["tag"], "ACCEPT");
+    assert_eq!(val["message"], "authentication failed");
+}
+
+#[test]
+fn test_malformed_udp_initial_packets_do_not_emit_error_or_block_peer() {
+    let base = temp_engine_dir("udp_noise");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("alice engine");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob engine");
+
+    let alice_id: Value =
+        serde_json::from_str(&alice.init_identity("อลิซ", None).expect("alice init")).unwrap();
+    let bob_id: Value =
+        serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
+
+    alice
+        .pair_add(bob_id["echo1"].as_str().unwrap(), Some("บ็อบ"))
+        .expect("alice pair bob");
+    bob.pair_add(alice_id["echo1"].as_str().unwrap(), Some("อลิซ"))
+        .expect("bob pair alice");
+
+    bob.start_listen().expect("bob start listen");
+
+    let net_status: Value =
+        serde_json::from_str(&bob.network_status_json()).expect("bob network_status_json");
+    let bound_addrs = net_status["boundAddrs"]
+        .as_array()
+        .expect("boundAddrs array");
+    let target_v4 = bound_addrs
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+        .find(|a| a.is_ipv4())
+        .expect("Bob must bind an IPv4 UDP socket");
+    let send_addr = if target_v4.ip().is_unspecified() {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, target_v4.port()))
+    } else {
+        target_v4
+    };
+
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind attacker udp socket");
+    for i in 0u8..10 {
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0xc0; // Long Header, Initial, 1-byte PN length
+        pkt[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]); // QUIC v1
+        pkt[5] = 8; // DCID len
+        for b in &mut pkt[6..14] {
+            *b = 0xaa ^ i;
+        }
+        pkt[14] = 8; // SCID len
+        for b in &mut pkt[15..23] {
+            *b = 0x55 ^ i;
+        }
+        pkt[23] = 0; // Token len = 0
+        // 2-byte QUIC varint length for remaining payload (1200 - 26 = 1174 = 0x4496)
+        let remaining = (1200 - 26) as u16;
+        let len_encoded = 0x4000u16 | remaining;
+        pkt[24..26].copy_from_slice(&len_encoded.to_be_bytes());
+        for (idx, b) in pkt[26..].iter_mut().enumerate() {
+            *b = ((idx as u8).wrapping_mul(31)).wrapping_add(i);
+        }
+        udp.send_to(&pkt, send_addr)
+            .expect("send malformed QUIC Initial packet");
+    }
+
+    std::thread::sleep(Duration::from_millis(500));
+    let raw_events = bob.poll_events_json();
+    let events: Vec<EngineEvent> =
+        serde_json::from_str(&raw_events).expect("parse Bob EngineEvents");
+    let error_count = events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::Error { .. }))
+        .count();
+    let diag_count = events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::Diagnostic { .. }))
+        .count();
+    assert_eq!(error_count, 0, "malformed QUIC Initial packets must not emit EngineEvent::Error");
+    assert!(
+        diag_count <= 1,
+        "diagnostic events must be rate-limited (got {})",
+        diag_count
+    );
+
+    alice
+        .send_direct_text("บ็อบ", "ping after udp noise")
+        .expect("Alice send_direct_text must succeed after malformed UDP packets");
+
+    let dm = poll_until_event(&bob, Duration::from_secs(20), |ev| {
+        matches!(ev, EngineEvent::DirectMessage { .. })
+    });
+    match dm {
+        EngineEvent::DirectMessage { text, .. } => {
+            assert_eq!(text, "ping after udp noise");
+        }
+        other => panic!("expected DirectMessage, got {:?}", other),
+    }
+
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}

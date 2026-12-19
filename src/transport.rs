@@ -10,7 +10,7 @@ use crate::pq_crypto::{
 };
 use crate::wire::{read_frame, write_frame, FrameType, WireError};
 use bytes::Bytes;
-use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, Incoming, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use std::fmt;
 use std::io;
@@ -22,6 +22,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Application-Layer Protocol Negotiation identifier for `p2pecho` QUIC sessions.
 pub const P2PECHO_ALPN: &[u8] = b"p2pecho/1";
+
+/// Maximum time allowed for an unauthenticated incoming QUIC handshake to complete.
+pub const DEFAULT_QUIC_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Transport-level errors over `iroh` QUIC.
 #[derive(Debug)]
@@ -159,6 +162,23 @@ pub fn normalize_custom_relay_url(raw: &str) -> Result<RelayUrl, TransportError>
         .map_err(|e| TransportError::Bind(format!("invalid custom relay URL '{}': {}", cleaned, e)))
 }
 
+/// Pending incoming QUIC handshake decoupled from the accept loop so slow or malformed
+/// peers cannot block subsequent valid connections.
+pub struct TalkIncoming {
+    incoming: Incoming,
+}
+
+impl TalkIncoming {
+    /// Completes the incoming QUIC handshake bounded by [`DEFAULT_QUIC_ACCEPT_TIMEOUT`].
+    pub async fn finish(self) -> Result<TalkConnection, TransportError> {
+        let conn = tokio::time::timeout(DEFAULT_QUIC_ACCEPT_TIMEOUT, self.incoming)
+            .await
+            .map_err(|_| TransportError::Accept("incoming QUIC handshake timed out".to_string()))?
+            .map_err(|e| TransportError::Accept(e.to_string()))?;
+        Ok(TalkConnection { conn })
+    }
+}
+
 impl TalkEndpoint {
     /// Binds a new `iroh::Endpoint` with a fresh random `SecretKey` and `P2PECHO_ALPN`.
     pub async fn bind() -> Result<Self, TransportError> {
@@ -229,17 +249,20 @@ impl TalkEndpoint {
         Ok(TalkConnection { conn })
     }
 
-    /// Accepts one incoming `p2pecho/1` QUIC connection.
-    pub async fn accept(&self) -> Result<TalkConnection, TransportError> {
+    /// Accepts the next incoming QUIC handshake handle without waiting for the handshake
+    /// itself to complete. Call [`TalkIncoming::finish`] in a bounded worker task.
+    pub async fn accept_incoming(&self) -> Result<TalkIncoming, TransportError> {
         let incoming = self
             .endpoint
             .accept()
             .await
             .ok_or_else(|| TransportError::Accept("endpoint closed".to_string()))?;
-        let conn = incoming
-            .await
-            .map_err(|e| TransportError::Accept(e.to_string()))?;
-        Ok(TalkConnection { conn })
+        Ok(TalkIncoming { incoming })
+    }
+
+    /// Accepts one incoming `p2pecho/1` QUIC connection.
+    pub async fn accept(&self) -> Result<TalkConnection, TransportError> {
+        self.accept_incoming().await?.finish().await
     }
 
     /// Gracefully closes the underlying `iroh::Endpoint`.
