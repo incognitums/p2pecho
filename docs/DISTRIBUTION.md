@@ -14,7 +14,7 @@ Always verify file integrity and the signing certificate before installing:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-apksigner verify --print-certs p2pecho-android-0.5.1-arm64-v8a-release.apk
+apksigner verify --print-certs p2pecho-android-0.5.2-arm64-v8a-release.apk
 ```
 
 Expected official release certificate fingerprint (`v0.2.0+`):
@@ -46,7 +46,7 @@ To receive update notifications directly from GitHub Releases on Android:
 The repository now includes the baseline metadata and licensing required for third-party open-source Android repositories:
 
 - **Free & Open-Source License:** `GPL-3.0-or-later` (`LICENSE`).
-- **Fastlane Android Metadata:** `fastlane/metadata/android/en-US/` and `fastlane/metadata/android/th/` (titles, short/full descriptions, changelogs for `versionCode` `3`, `4`, `5`, and `6`, and `512x512` `icon.png` copied from `docs/logo.png`).
+- **Fastlane Android Metadata:** `fastlane/metadata/android/en-US/` and `fastlane/metadata/android/th/` (titles, short/full descriptions, changelogs for `versionCode` `3`–`7`, and `512x512` `icon.png` copied from `docs/logo.png`).
 - **Zero Proprietary Trackers / Play Services:** No Google Play Services, Firebase, crash-reporting SDKs, or cloud push providers.
 - **Source-Buildable Workflow:** Both Rust (`aarch64-linux-android` `release-android`) and Android Gradle builds are documented and run via GitHub Actions (`.github/workflows/ci-release.yml`).
 

@@ -1,6 +1,6 @@
 # p2pecho — Specification (v1.0-beta)
 
-**Status:** `v0.5.1` Released (`Phase 2` Complete on `main` — Opt-In Daily Update Check, 3-Layer Verified In-App Updater, Private Profiles, Dual-Standby & Distribution Pack)  
+**Status:** `v0.5.2` Released (`Phase 2` Complete on `main` — Dual-Flavor FOSS/Play Distribution, Android 16 `targetSdk 36`, 16 KB ELF Alignment, Non-Blocking Accept Loop & Verified In-App Updater)  
 **Repository:** `https://github.com/incognitums/p2pecho`  
 **Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
 **License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
@@ -177,7 +177,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] Dual-mode Foreground Service background standby + lock-screen wakeup + `NetworkCallback` recovery + live relay health badge.
 - [x] Public GPL-3.0-or-later repository & `v0.1.0-beta` GitHub Release.
 
-### Phase 2 — Hardening, Codec Optimization & Distribution Pack — **DONE (`v0.5.1`)**
+### Phase 2 — Hardening, Codec Optimization & Distribution Pack — **DONE (`v0.5.2`)**
 - [x] **Release Keystore Signing & GitHub Actions CI (`ORDER-Q`):** Env/properties release signing (unsigned fallback, zero debug-key fallback), R8 ProGuard rules, `scripts/gen-release-keystore.ps1`, `docs/RELEASE_SIGNING.md`, and `.github/workflows/ci-release.yml` (`SHA256SUMS.txt` + tagged releases).
 - [x] **Opus 20 ms Voice Codec (`ORDER-R`):** Pure-Rust `rusty-opus 1.2.1` (`24 kbps`, in-band FEC + native PLC) integrated into `CallSession`/`TalkEngine` with backward-compatible `RING`/`ACCEPT` negotiation for `v0.1.0-beta` peers.
 - [x] **Boot / Package-Update Auto-Start (`ORDER-P`):** `BootReceiver` (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`), cold-start identity/preference guards in `CallForegroundService`, and Advanced UI toggle.
@@ -187,6 +187,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] **`v0.4.0` Release — Hardening, Profiles, Dual-Standby & Distribution Pack (`ORDER-X`–`ORDER-AB`):** Proximity/AudioFocus/AGC + completed call log + auto EXIF strip, at-rest storage encryption (`contacts.json` `P2PECHO_CT1\x01` + per-line `ENC1.` `chats/*.jsonl`), reply/delete/search/mute/block/quick lock, isolated Private Profiles (Virtual Crypto SIM) + optional Dual-Standby watch (SIM 1 / SIM 2 independent), 3-tab Settings UI, self-hosted `iroh-relay` Docker kit (`deploy/iroh-relay/`), and Fastlane metadata (`fastlane/metadata/android/{en-US,th}/`).
 - [x] **`v0.5.0` Release — Opt-In Daily Update Check & 3-Layer Verified In-App APK Updater (`ORDER-AC`):** `AppUpdater` (`update_auto_check_v1` default `false`, 24h interval, skip-version & release-notes home banner), dedicated background `updateExecutor`, strict HTTPS GitHub host allowlist across redirects (`instanceFollowRedirects = false`), `SHA256SUMS.txt` verification, anti-downgrade guard, and official release certificate pinning (`4e403797...`) before launching Android's package installer via `FileProvider` (`REQUEST_INSTALL_PACKAGES`).
 - [x] **`v0.5.1` Release — Maintenance & Verified In-App Updater Release (`versionCode = 6`):** Version metadata bump and end-to-end upgrade target for verifying live `v0.5.0` → `v0.5.1` in-app GitHub Release download, `SHA256SUMS.txt` checksum validation, and signing certificate pinning.
+- [x] **`v0.5.2` Release — Security Hardening, Google Play Readiness & Accept-Loop Resilience (`versionCode = 7`, `ORDER-AF` / `ORDER-AG`):** Adversarial fuzz suite & Security Audit CI, dual-flavor `foss`/`play` packaging (`targetSdk 36`, `16 KB` ELF alignment, Edge-to-Edge UI), non-blocking `TalkIncoming` accept loop (`15s` timeout, `32`-handshake cap, `30s` diagnostic rate-limit), and `NativeTalkBridge.kt` idle error queue hygiene (`61/61` Rust tests).
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client and encrypted multi-party rooms.
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 

@@ -1,0 +1,4 @@
+- Fix spurious accept-loop alerts from malformed/unauthenticated UDP packets (non-blocking QUIC accept, 15s timeout, 32-handshake cap, 30s rate limit)
+- Dual distribution flavors: foss APK (in-app updater) & play AAB
+- Android 16 (targetSdk 36), 16 KB ELF page alignment & Edge-to-Edge UI
+- Security Audit CI, adversarial fuzz suite (61/61 Rust tests passing)

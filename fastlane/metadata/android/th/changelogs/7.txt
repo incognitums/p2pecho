@@ -1,0 +1,4 @@
+- แก้แจ้งเตือนหลอกในหน้าแอปจากแพ็กเก็ต UDP/QUIC ที่ไม่ยืนยันตัวตน (แยก accept loop, timeout 15s, จำกัด 32 handshakes, rate-limit 30s)
+- แยกแพ็กเกจ foss APK (มีอัปเดตในแอป) และ play AAB สำหรับ Google Play
+- รองรับ Android 16 (targetSdk 36), 16 KB ELF page alignment และ Edge-to-Edge UI
+- เพิ่ม Security Audit CI และ fuzz tests (Rust tests ผ่าน 61/61)
