@@ -1,0 +1,3 @@
+- New phone-centric P2P echo app icon across launcher adaptive icon, in-app header, README, and full-bleed 512x512 Play Store asset
+- Seamless #131823 adaptive icon background with full safe-zone echo wave framing
+- Includes all v0.5.2 accept-loop hardening, Android 16 (targetSdk 36), and 16 KB ELF alignment improvements

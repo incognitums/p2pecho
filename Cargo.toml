@@ -1,6 +1,6 @@
 [package]
 name = "p2pecho"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "Serverless Post-Quantum Hybrid 1:1 private voice call and chat core over iroh QUIC (X25519 + ML-KEM-768 + PSK, Ed25519 + ML-DSA-65, AES-256-GCM)"
 license = "GPL-3.0-or-later"
