@@ -165,6 +165,7 @@ class VoiceAudioEngine(context: Context) {
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val running = AtomicBoolean(false)
+    private val earlyMediaRunning = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val speakerOn = AtomicBoolean(false)
     private val audioFocusInterrupted = AtomicBoolean(false)
@@ -172,6 +173,7 @@ class VoiceAudioEngine(context: Context) {
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
+    private var earlyMediaThread: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var deviceCallback: AudioDeviceCallback? = null
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -277,6 +279,7 @@ class VoiceAudioEngine(context: Context) {
 
     fun start(engineHandle: Long) {
         if (engineHandle == 0L) return
+        stopEarlyMediaPlayback()
         if (!running.compareAndSet(false, true)) return
 
         selectedDeviceId = null
@@ -348,6 +351,7 @@ class VoiceAudioEngine(context: Context) {
     }
 
     fun stop() {
+        stopEarlyMediaPlayback()
         if (!running.compareAndSet(true, false)) {
             releaseProximityWakeLock()
             return
@@ -406,6 +410,71 @@ class VoiceAudioEngine(context: Context) {
         }
     }
 
+    /**
+     * Starts receive-only early-media caller-tune playback (`16 kHz` mono PCM16 LE) without
+     * opening `AudioRecord` (microphone stays closed until call is answered).
+     */
+    fun startEarlyMediaPlayback(engineHandle: Long) {
+        if (engineHandle == 0L || running.get()) return
+        if (!earlyMediaRunning.compareAndSet(false, true)) return
+
+        audioFocusInterrupted.set(false)
+        previousAudioMode = audioManager.mode
+
+        try {
+            val focusAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(focusAttrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        } catch (_: Exception) {
+        }
+
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            applyCurrentRoute()
+        } catch (_: Exception) {
+        }
+
+        earlyMediaThread = Thread({ runEarlyMediaPlaybackLoop(engineHandle) }, "p2pecho-early-media").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** Stops receive-only early-media caller-tune playback cleanly. */
+    fun stopEarlyMediaPlayback() {
+        if (!earlyMediaRunning.compareAndSet(true, false)) return
+        earlyMediaThread?.interrupt()
+        try {
+            earlyMediaThread?.join(300)
+        } catch (_: InterruptedException) {
+        }
+        earlyMediaThread = null
+
+        if (!running.get()) {
+            try {
+                val req = audioFocusRequest
+                if (req != null) {
+                    audioManager.abandonAudioFocusRequest(req)
+                }
+            } catch (_: Exception) {
+            }
+            audioFocusRequest = null
+            try {
+                audioManager.mode = previousAudioMode
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun setMuted(isMuted: Boolean) {
         muted.set(isMuted)
     }
@@ -413,7 +482,7 @@ class VoiceAudioEngine(context: Context) {
     fun setSpeakerphone(enabled: Boolean) {
         speakerOn.set(enabled)
         selectedDeviceId = null
-        if (running.get()) {
+        if (running.get() || earlyMediaRunning.get()) {
             applyCurrentRoute()
             updateProximityWakeLock()
         }
@@ -727,6 +796,72 @@ class VoiceAudioEngine(context: Context) {
             offset += read
         }
         return offset == dest.size
+    }
+
+    private fun runEarlyMediaPlaybackLoop(engineHandle: Long) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val minBuf = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE_HZ,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(FRAME_BYTES * 2)
+        val bufferSize = maxOf(minBuf, FRAME_BYTES * 4)
+
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(SAMPLE_RATE_HZ)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+
+        var track: AudioTrack? = null
+        val silenceFrame = ByteArray(FRAME_BYTES)
+        try {
+            track = AudioTrack(
+                attributes,
+                format,
+                bufferSize,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE,
+            )
+            if (track.state != AudioTrack.STATE_INITIALIZED) return
+            track.play()
+            var nextTickMs = SystemClock.elapsedRealtime()
+            while (earlyMediaRunning.get() && !Thread.currentThread().isInterrupted) {
+                val popped = NativeTalkBridge.nativePopEarlyMediaFrame(engineHandle)
+                val pcmOut = if (!audioFocusInterrupted.get() && popped != null && popped.size == FRAME_BYTES) {
+                    popped
+                } else {
+                    silenceFrame
+                }
+                track.write(pcmOut, 0, pcmOut.size, AudioTrack.WRITE_BLOCKING)
+                nextTickMs += FRAME_INTERVAL_MS
+                val nowMs = SystemClock.elapsedRealtime()
+                val sleepMs = nextTickMs - nowMs
+                if (sleepMs > 0) {
+                    SystemClock.sleep(sleepMs)
+                } else if (sleepMs < -100L) {
+                    nextTickMs = nowMs
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                track?.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun runPlaybackLoop(engineHandle: Long) {

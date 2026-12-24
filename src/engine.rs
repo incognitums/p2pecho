@@ -2,6 +2,7 @@
 
 use crate::call::{
     CallConfig, CallEvent, CallSession, IncomingSessionKind, PreparedDirectSession,
+    MAX_EARLY_MEDIA_PCM_BYTES,
 };
 use crate::chat_store::{self, sanitize_filename, ChatRecord};
 use crate::pairing::PairingBundle;
@@ -45,6 +46,11 @@ pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     CallWaitingEnded {
         reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    DialRinging {
+        peer_name: String,
+        remote_early_media: bool,
     },
     #[serde(rename_all = "camelCase")]
     Connected {
@@ -200,6 +206,7 @@ enum IncomingDecision {
 
 struct PendingIncomingSlot {
     decision_tx: oneshot::Sender<IncomingDecision>,
+    early_media_tx: Option<oneshot::Sender<Vec<u8>>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -224,6 +231,7 @@ pub struct TalkEngine {
     listen_task: Mutex<Option<JoinHandle<()>>>,
     event_pump_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     events: Arc<Mutex<VecDeque<EngineEvent>>>,
+    early_media_frames: Arc<Mutex<VecDeque<Vec<u8>>>>,
     call_config: CallConfig,
 }
 
@@ -254,6 +262,7 @@ impl TalkEngine {
             listen_task: Mutex::new(None),
             event_pump_task: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(VecDeque::new())),
+            early_media_frames: Arc::new(Mutex::new(VecDeque::new())),
             call_config: CallConfig::default(),
         })
     }
@@ -607,7 +616,7 @@ impl TalkEngine {
                     // or handling an authenticated direct message / file transfer.
                     drop(permit);
 
-                    let prepared = match incoming_kind {
+                    let mut prepared = match incoming_kind {
                         IncomingSessionKind::Direct(direct) => {
                             handle_incoming_direct_session(
                                 state_dir_c,
@@ -631,11 +640,20 @@ impl TalkEngine {
                             .lock()
                             .map(|g| g.is_some())
                             .unwrap_or(false);
-                    let (decision_tx, decision_rx) = oneshot::channel::<IncomingDecision>();
+                    let (decision_tx, mut decision_rx) = oneshot::channel::<IncomingDecision>();
+                    let (early_media_tx, early_media_rx) = oneshot::channel::<Vec<u8>>();
+                    let mut early_media_rx_opt = Some(early_media_rx);
 
                     {
                         if let Ok(mut slot) = pending_incoming_c.lock() {
-                            *slot = Some(PendingIncomingSlot { decision_tx });
+                            *slot = Some(PendingIncomingSlot {
+                                decision_tx,
+                                early_media_tx: if is_call_waiting {
+                                    None
+                                } else {
+                                    Some(early_media_tx)
+                                },
+                            });
                         }
                     }
 
@@ -662,10 +680,25 @@ impl TalkEngine {
                         CallerClosed,
                     }
 
-                    let outcome = tokio::select! {
-                        dec = decision_rx => RingOutcome::Decision(dec),
-                        _ = prepared.wait_closed() => RingOutcome::CallerClosed,
+                    let outcome = loop {
+                        tokio::select! {
+                            dec = &mut decision_rx => break RingOutcome::Decision(dec),
+                            _ = prepared.wait_closed() => break RingOutcome::CallerClosed,
+                            pcm_res = async {
+                                match early_media_rx_opt.as_mut() {
+                                    Some(rx) => rx.await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if early_media_rx_opt.is_some() => {
+                                early_media_rx_opt = None;
+                                if let Ok(pcm) = pcm_res {
+                                    let _ = prepared.start_early_media_pcm(pcm).await;
+                                }
+                            }
+                        }
                     };
+
+                    prepared.stop_early_media().await;
 
                     match outcome {
                         RingOutcome::CallerClosed => {
@@ -750,6 +783,10 @@ impl TalkEngine {
         let contact = self.lookup_contact(contact_name)?;
         let cfg = self.call_config.clone();
 
+        if let Ok(mut q) = self.early_media_frames.lock() {
+            q.clear();
+        }
+
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         if let Ok(mut guard) = self.dial_cancel.lock() {
             if let Some(prev) = guard.take() {
@@ -758,12 +795,39 @@ impl TalkEngine {
             *guard = Some(cancel_tx);
         }
 
+        let events_for_ring = Arc::clone(&self.events);
+        let peer_name_for_ring = contact
+            .alias
+            .clone()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| contact.name.clone());
+        let early_frames = Arc::clone(&self.early_media_frames);
+
         let dial_result = self.rt.block_on(async {
             tokio::select! {
-                res = CallSession::dial(&ep, &id, &contact, cfg) => res.map_err(|e| e.to_string()),
+                res = CallSession::dial_with_early_media(
+                    &ep,
+                    &id,
+                    &contact,
+                    cfg,
+                    move |remote_early_media| {
+                        push_event(
+                            &events_for_ring,
+                            EngineEvent::DialRinging {
+                                peer_name: peer_name_for_ring.clone(),
+                                remote_early_media,
+                            },
+                        );
+                    },
+                    Some(early_frames),
+                ) => res.map_err(|e| e.to_string()),
                 _ = cancel_rx => Err("call cancelled by caller".to_string()),
             }
         });
+
+        if let Ok(mut q) = self.early_media_frames.lock() {
+            q.clear();
+        }
 
         if let Ok(mut guard) = self.dial_cancel.lock() {
             *guard = None;
@@ -778,6 +842,52 @@ impl TalkEngine {
             session,
         ));
         Ok(())
+    }
+
+    /// Reads a local `16 kHz` mono PCM16 LE caller-tune file (up to `40s` / `1,280,000` bytes)
+    /// and starts streaming it over E2EE early-media to the currently ringing caller.
+    ///
+    /// Returns `Ok(false)` when no pending incoming call exists or early media was already started.
+    pub fn start_incoming_caller_tune_file(&self, path: &str) -> Result<bool, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("caller tune path must not be empty".to_string());
+        }
+        let target = Path::new(trimmed);
+        let meta = fs::symlink_metadata(target)
+            .map_err(|_| "caller tune file not accessible".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("caller tune path must be a regular file".to_string());
+        }
+        let file =
+            fs::File::open(target).map_err(|_| "failed to open caller tune file".to_string())?;
+        let mut buf = Vec::new();
+        file.take(MAX_EARLY_MEDIA_PCM_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| "failed to read caller tune file".to_string())?;
+        let aligned_len = (buf.len() / 640) * 640;
+        if aligned_len < 640 {
+            return Err("caller tune PCM file is shorter than one 20ms frame".to_string());
+        }
+        buf.truncate(aligned_len);
+
+        let tx_opt = {
+            let mut guard = self
+                .pending_incoming
+                .lock()
+                .map_err(|_| "pending_incoming lock poisoned".to_string())?;
+            guard.as_mut().and_then(|slot| slot.early_media_tx.take())
+        };
+        let Some(tx) = tx_opt else {
+            return Ok(false);
+        };
+        Ok(tx.send(buf).is_ok())
+    }
+
+    /// Pops the next decoded 20 ms (`640`-byte) PCM16 LE early-media caller-tune frame, if any.
+    pub fn pop_early_media_frame(&self) -> Option<Vec<u8>> {
+        let mut q = self.early_media_frames.lock().ok()?;
+        q.pop_front()
     }
 
     /// Accepts the currently ringing incoming call and waits for `Connected` activation.
@@ -1225,6 +1335,9 @@ impl TalkEngine {
     /// Sends encrypted `CallControl::Hangup` and closes the active call session,
     /// or cancels an in-progress outgoing dial immediately.
     pub fn hangup(&self) -> Result<(), String> {
+        if let Ok(mut q) = self.early_media_frames.lock() {
+            q.clear();
+        }
         if let Ok(mut cancel_guard) = self.dial_cancel.lock() {
             if let Some(cancel_tx) = cancel_guard.take() {
                 let _ = cancel_tx.send(());

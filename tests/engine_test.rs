@@ -696,3 +696,209 @@ fn test_malformed_udp_initial_packets_do_not_emit_error_or_block_peer() {
     drop(bob);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_dial_ringing_event_without_caller_tune() {
+    let base = temp_engine_dir("dial_ringing_no_tune");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+
+    let alice = std::sync::Arc::new(TalkEngine::new(alice_dir.clone()).expect("alice engine"));
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob engine");
+
+    let alice_id: Value =
+        serde_json::from_str(&alice.init_identity("อลิซ", None).expect("alice init")).unwrap();
+    let bob_id: Value =
+        serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
+
+    alice
+        .pair_add(bob_id["echo1"].as_str().unwrap(), Some("บ็อบ"))
+        .expect("alice pair bob");
+    bob.pair_add(alice_id["echo1"].as_str().unwrap(), Some("อลิซ"))
+        .expect("bob pair alice");
+
+    bob.start_listen().expect("bob start listen");
+
+    let alice_dial = std::sync::Arc::clone(&alice);
+    let dial_thread = std::thread::spawn(move || alice_dial.dial_contact("บ็อบ"));
+
+    let _ = poll_until_event(&bob, Duration::from_secs(30), |ev| {
+        matches!(ev, EngineEvent::IncomingCall { .. })
+    });
+
+    let ring_ev = poll_until_event(&alice, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::DialRinging { .. })
+    });
+    match ring_ev {
+        EngineEvent::DialRinging {
+            remote_early_media, ..
+        } => {
+            assert!(!remote_early_media, "expected remote_early_media == false");
+        }
+        other => panic!("expected DialRinging, got {:?}", other),
+    }
+
+    bob.accept_incoming().expect("bob accept");
+    dial_thread.join().expect("join dial").expect("dial ok");
+
+    let _ = poll_until_event(&alice, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+
+    alice.hangup().expect("alice hangup");
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_remote_caller_tune_e2e_then_live_voice() {
+    let base = temp_engine_dir("remote_caller_tune");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+    let tune_path = base.join("caller_tune.pcm");
+
+    // 20 frames * 640 bytes = 12,800 bytes of 440 Hz PCM16 LE
+    let mut tune_bytes = Vec::with_capacity(20 * 640);
+    for idx in 0..20usize {
+        tune_bytes.extend_from_slice(&sine_pcm16_le_frame(idx));
+    }
+    fs::write(&tune_path, &tune_bytes).expect("write temp caller tune PCM");
+
+    let alice = std::sync::Arc::new(TalkEngine::new(alice_dir.clone()).expect("alice engine"));
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob engine");
+
+    let alice_id: Value =
+        serde_json::from_str(&alice.init_identity("อลิซ", None).expect("alice init")).unwrap();
+    let bob_id: Value =
+        serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
+
+    alice
+        .pair_add(bob_id["echo1"].as_str().unwrap(), Some("บ็อบ"))
+        .expect("alice pair bob");
+    bob.pair_add(alice_id["echo1"].as_str().unwrap(), Some("อลิซ"))
+        .expect("bob pair alice");
+
+    bob.start_listen().expect("bob start listen");
+
+    let alice_dial = std::sync::Arc::clone(&alice);
+    let dial_thread = std::thread::spawn(move || alice_dial.dial_contact("บ็อบ"));
+
+    let _ = poll_until_event(&bob, Duration::from_secs(30), |ev| {
+        matches!(ev, EngineEvent::IncomingCall { .. })
+    });
+
+    let started = bob
+        .start_incoming_caller_tune_file(tune_path.to_str().unwrap())
+        .expect("start_incoming_caller_tune_file ok");
+    assert!(started, "caller tune must start for ORDER-AH caller");
+
+    let mut saw_early_media = false;
+    let ring_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < ring_deadline && !saw_early_media {
+        let raw = alice.poll_events_json();
+        let events: Vec<EngineEvent> = serde_json::from_str(&raw).expect("valid JSON");
+        for ev in events {
+            if matches!(
+                ev,
+                EngineEvent::DialRinging {
+                    remote_early_media: true,
+                    ..
+                }
+            ) {
+                saw_early_media = true;
+                break;
+            }
+        }
+        if !saw_early_media {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    assert!(
+        saw_early_media,
+        "Alice must receive DialRinging {{ remote_early_media: true }}"
+    );
+
+    let mut non_silent_frame = None;
+    let frame_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < frame_deadline && non_silent_frame.is_none() {
+        if let Some(frame) = alice.pop_early_media_frame() {
+            assert_eq!(frame.len(), 640);
+            if pcm16_le_rms(&frame) > 100.0 {
+                non_silent_frame = Some(frame);
+                break;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        non_silent_frame.is_some(),
+        "Alice must receive at least one non-silent 640B early-media frame"
+    );
+
+    // Bob accepts -> transition cleanly into live voice with monotonic nonce/seq
+    bob.accept_incoming().expect("bob accept after caller tune");
+    dial_thread
+        .join()
+        .expect("join dial")
+        .expect("dial succeeds");
+
+    let _ = poll_until_event(&alice, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+    let _ = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+
+    for seq in 0usize..10 {
+        let f = sine_pcm16_le_frame(seq);
+        bob.send_voice_frame(&f)
+            .expect("bob send live voice after early media");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut alice_live = 0usize;
+    let live_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < live_deadline && alice_live < 5 {
+        if let Some(f) = alice.pop_voice_frame() {
+            assert_eq!(f.len(), 640);
+            alice_live += 1;
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        alice_live >= 5,
+        "Alice must receive live voice frames after early media (got {})",
+        alice_live
+    );
+
+    alice.hangup().expect("alice hangup");
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_caller_tune_file_validation() {
+    let base = temp_engine_dir("caller_tune_validation");
+    let engine = TalkEngine::new(base.clone()).expect("create engine");
+
+    assert!(engine.start_incoming_caller_tune_file("").is_err());
+    assert!(engine.start_incoming_caller_tune_file("   ").is_err());
+    assert!(engine
+        .start_incoming_caller_tune_file(base.join("missing.pcm").to_str().unwrap())
+        .is_err());
+
+    let short_path = base.join("short.pcm");
+    fs::write(&short_path, vec![0u8; 639]).expect("write short pcm");
+    assert!(engine
+        .start_incoming_caller_tune_file(short_path.to_str().unwrap())
+        .is_err());
+
+    drop(engine);
+    let _ = fs::remove_dir_all(&base);
+}

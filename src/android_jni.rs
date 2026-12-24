@@ -707,3 +707,42 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeRenam
         Ok(json_ok_raw(&raw))
     })
 }
+
+/// Starts streaming a local 16 kHz mono PCM16 LE caller-tune file to the ringing caller.
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeStartIncomingCallerTune(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    pcm_path: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let path = read_jstring_req(env, &pcm_path, "pcmPath")?;
+        let started = engine.start_incoming_caller_tune_file(&path)?;
+        Ok(json_ok(serde_json::json!({ "started": started })))
+    })
+}
+
+/// Pops the next decoded 20 ms (`640`-byte) early-media caller-tune frame, or returns `null`.
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePopEarlyMediaFrame(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jbyteArray {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let engine = match unsafe { engine_ref(handle) } {
+            Ok(e) => e,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Some(frame) = engine.pop_early_media_frame() else {
+            return ptr::null_mut();
+        };
+        match env.byte_array_from_slice(&frame) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}

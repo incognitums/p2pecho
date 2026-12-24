@@ -323,6 +323,7 @@ async fn test_codec_negotiation_fallback_v010_pcm16() {
         CallControl::Ring {
             caller_name: "Alice".to_string(),
             codecs: None,
+            early_media: None,
         }
     );
 
@@ -419,4 +420,128 @@ async fn test_codec_negotiation_fallback_v010_pcm16() {
     alice_session.hangup().await.expect("Alice hangup");
     bob_task.await.expect("Bob task finished");
     alice_ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_legacy_v053_ring_without_early_media_compat() {
+    use p2pecho::{
+        pq_crypto::HsRespMessage, read_frame, write_frame, FrameType, IncomingSessionKind,
+        PqHandshakeInitiator,
+    };
+
+    let alice_id = StoredIdentity::generate("อลิซ").expect("generate Alice identity");
+    let bob_id = StoredIdentity::generate("บ็อบ").expect("generate Bob identity");
+
+    let bob_ep = TalkEndpoint::bind_with_secret_key(bob_id.iroh_secret_key())
+        .await
+        .expect("bind Bob endpoint");
+    let alice_ep = TalkEndpoint::bind_with_secret_key(alice_id.iroh_secret_key())
+        .await
+        .expect("bind Alice endpoint");
+
+    let bob_addr = bob_ep.addr().await;
+    let bob_direct_hint = bob_addr.ip_addrs().next().map(|s| s.to_string());
+    let bob_bundle = bob_id.pairing_bundle(bob_direct_hint);
+    let bob_contact_for_alice = ContactRecord::from_pairing_bundle(&bob_bundle, None);
+
+    let alice_bundle = alice_id.pairing_bundle(None);
+    let mut alice_contact_for_bob = ContactRecord::from_pairing_bundle(&alice_bundle, None);
+    alice_contact_for_bob.psk = bob_contact_for_alice.psk.clone();
+
+    let bob_dir = std::env::temp_dir().join(format!(
+        "p2pecho_legacy_v053_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&bob_dir);
+    let bob_contacts = p2pecho::ContactStore::from_state_dir(&bob_dir);
+    bob_contacts
+        .add_or_update(alice_contact_for_bob)
+        .expect("store Alice contact for Bob");
+
+    let bob_id_clone = bob_id.clone();
+    let bob_ep_clone = bob_ep.clone();
+    let bob_task = tokio::spawn(async move {
+        let incoming = tokio::time::timeout(
+            Duration::from_secs(15),
+            CallSession::prepare_incoming_connection(&bob_ep_clone, &bob_id_clone, &bob_contacts),
+        )
+        .await
+        .expect("Bob prepare timeout")
+        .expect("Bob prepare incoming");
+
+        let mut prepared = match incoming {
+            IncomingSessionKind::Call(c) => c,
+            IncomingSessionKind::Direct(_) => panic!("expected incoming call"),
+        };
+        assert!(!prepared.caller_supports_early_media());
+
+        let pcm = vec![0u8; 640 * 20];
+        let started = prepared
+            .start_early_media_pcm(pcm)
+            .await
+            .expect("start_early_media_pcm must not error for legacy caller");
+        assert!(!started, "must return Ok(false) for legacy v0.5.3 RING");
+
+        let bob_session = prepared
+            .accept(CallConfig {
+                rekey_interval: None,
+                ..Default::default()
+            })
+            .await
+            .expect("Bob accept legacy caller");
+        let _ = tokio::time::timeout(Duration::from_secs(10), bob_session.recv_event()).await;
+    });
+
+    // Legacy v0.5.3 caller manually sends Ring with early_media: None
+    let conn = alice_ep
+        .connect(bob_contact_for_alice.endpoint_addr().expect("bob addr"))
+        .await
+        .expect("alice connect");
+    let mut ctrl = conn.open_control_stream().await.expect("open ctrl");
+    let hs = PqHandshakeInitiator::new(
+        alice_id.identity_keypair(),
+        bob_contact_for_alice.peer_fingerprint_bytes().expect("fp"),
+        bob_contact_for_alice.psk_bytes().expect("psk"),
+    )
+    .expect("hs init");
+    write_frame(&mut ctrl, FrameType::HsInit, &hs.init_message().encode())
+        .await
+        .expect("write hs init");
+    let resp_frame = read_frame(&mut ctrl).await.expect("read hs resp");
+    let resp_msg = HsRespMessage::decode(&resp_frame.payload).expect("decode hs resp");
+    let mut cipher = hs.finish(&resp_msg).expect("hs finish");
+
+    let ring_bytes = CallControl::Ring {
+        caller_name: "อลิซ".to_string(),
+        codecs: Some(vec!["opus".to_string(), "pcm16".to_string()]),
+        early_media: None,
+    }
+    .encode()
+    .expect("encode legacy ring");
+    let ring_ct = cipher
+        .encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ring_bytes)
+        .expect("encrypt legacy ring");
+    write_frame(&mut ctrl, FrameType::CallCtrl, &ring_ct)
+        .await
+        .expect("write legacy ring");
+
+    // Must immediately receive Accept, NOT Ringing
+    let next_frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut ctrl))
+        .await
+        .expect("wait accept timeout")
+        .expect("read next frame");
+    assert_eq!(next_frame.frame_type, FrameType::CallCtrl);
+    let next_pt = cipher
+        .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &next_frame.payload)
+        .expect("decrypt next frame");
+    match CallControl::decode(&next_pt).expect("decode next ctrl") {
+        CallControl::Accept { .. } => {}
+        other => panic!("expected Accept for legacy v0.5.3 caller, got {:?}", other),
+    }
+
+    let _ = ctrl.send.finish();
+    bob_task.await.expect("Bob task joined");
+    alice_ep.close().await;
+    bob_ep.close().await;
+    let _ = std::fs::remove_dir_all(&bob_dir);
 }

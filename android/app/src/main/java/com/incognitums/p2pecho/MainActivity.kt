@@ -660,6 +660,117 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var soundSettingsScope: String = SoundPrefs.GLOBAL_SCOPE
+    private var soundCardRefreshFn: (() -> Unit)? = null
+
+    private val pickRingtoneFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        val scope = soundSettingsScope
+        toast(AppLang.tr("กำลังนำเข้าเสียงเรียกเข้า...", "Importing ringtone..."))
+        worker.execute {
+            val res = AudioFileHelper.importRingtoneFile(applicationContext, uri, scope)
+            runOnUiThread {
+                res.onSuccess { imported ->
+                    if (scope != SoundPrefs.GLOBAL_SCOPE) {
+                        SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                    }
+                    SoundPrefs.setRingtoneConfig(
+                        applicationContext,
+                        scope,
+                        SoundPrefs.RINGTONE_CUSTOM_FILE,
+                        imported.path,
+                        imported.label,
+                    )
+                    soundCardRefreshFn?.invoke()
+                    toast(AppLang.tr("ตั้งเสียงเรียกเข้าแล้ว", "Ringtone updated"))
+                }.onFailure { err ->
+                    toast(
+                        AppLang.tr(
+                            "นำเข้าเสียงเรียกเข้าไม่สำเร็จ: ${err.message}",
+                            "Failed to import ringtone: ${err.message}",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private val pickSystemRingtoneLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        @Suppress("DEPRECATION")
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+        } else {
+            data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+        }
+        val scope = soundSettingsScope
+        if (scope != SoundPrefs.GLOBAL_SCOPE) {
+            SoundPrefs.setProfileOverride(applicationContext, scope, true)
+        }
+        if (uri == null) {
+            SoundPrefs.setRingtoneConfig(applicationContext, scope, SoundPrefs.RINGTONE_SILENT, "", "")
+        } else {
+            val title = try {
+                RingtoneManager.getRingtone(applicationContext, uri)?.getTitle(applicationContext).orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            SoundPrefs.setRingtoneConfig(
+                applicationContext,
+                scope,
+                SoundPrefs.RINGTONE_SYSTEM_PICKER,
+                uri.toString(),
+                title.ifBlank { AppLang.tr("เสียงระบบ", "System tone") },
+            )
+        }
+        soundCardRefreshFn?.invoke()
+    }
+
+    private val pickCallerTuneFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        val scope = soundSettingsScope
+        toast(AppLang.tr("กำลังแปลงเพลงรอสาย (≤40 วินาที)...", "Converting caller tune (≤40s)..."))
+        worker.execute {
+            val res = AudioFileHelper.transcodeCallerTuneToPcm16(applicationContext, uri, scope)
+            runOnUiThread {
+                res.onSuccess { imported ->
+                    if (scope != SoundPrefs.GLOBAL_SCOPE) {
+                        SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                    }
+                    SoundPrefs.setCallerTuneConfig(
+                        applicationContext,
+                        scope,
+                        true,
+                        imported.label,
+                        imported.path,
+                        imported.durationSec,
+                    )
+                    soundCardRefreshFn?.invoke()
+                    toast(
+                        AppLang.tr(
+                            "ตั้งเพลงรอสายแล้ว (${imported.durationSec} วินาที)",
+                            "Caller tune saved (${imported.durationSec}s)",
+                        )
+                    )
+                }.onFailure { err ->
+                    toast(
+                        AppLang.tr(
+                            "แปลงเพลงรอสายไม่สำเร็จ: ${err.message}",
+                            "Failed to convert caller tune: ${err.message}",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     private val importBackupDocLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -984,6 +1095,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(fallbackEventPoller)
         mainHandler.removeCallbacks(networkStatusPoller)
         stopAndReleaseAudioPlayer()
+        CallSoundController.stopPreview()
         cancelVoiceNoteRecording(silent = true)
         super.onPause()
     }
@@ -994,6 +1106,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(fallbackEventPoller)
         mainHandler.removeCallbacks(callTimerRunnable)
         stopAndReleaseAudioPlayer()
+        CallSoundController.stopPreview()
         cancelVoiceNoteRecording(silent = true)
         imagePreviewCache.evictAll()
         stopRingtoneAndRingback()
@@ -1006,6 +1119,7 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.onMissedCallRecordedCallback = null
         TalkEngineManager.onCallLogRecordedCallback = null
         TalkEngineManager.onAudioFocusInterruptedCallback = null
+        TalkEngineManager.onDialRingingCallback = null
         TalkEngineManager.setOnAudioRouteChangedListener(null)
         TalkEngineManager.onStandbyStateChangedCallback = null
         TalkEngineManager.onStandbyIncomingCallCallback = null
@@ -3178,6 +3292,352 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { toggleStripImageExifSetting() }
         }
         privacyCard.addView(stripImageExifSettingBtn)
+
+        // Card: เสียงเรียกเข้า & เสียงรอสาย (Global / Current Profile)
+        val (soundCard, _) = makeSettingsCard(
+            AppLang.tr("🔔 เสียงเรียกเข้า & เสียงรอสาย", "🔔 Ringtone & Caller Tune"),
+            AppLang.tr("ปรับได้ต่อโปรไฟล์", "Global / Profile"),
+            isProfileScoped = false,
+        )
+        val scopeBtn = makeActionButton("", COL_SURFACE_ALT, COL_ACCENT).apply {
+            textSize = 12.5f
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val ringtoneSummary = TextView(this).apply {
+            setTextColor(COL_SUBTEXT)
+            textSize = 12f
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val ringtoneRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val pickRtBtn = makeActionButton(
+            AppLang.tr("🎵 เลือกเสียงเรียกเข้า", "🎵 Ringtone"),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val previewRtBtn = makeActionButton(
+            AppLang.tr("▶ ทดลองฟัง", "▶ Preview"),
+            COL_SURFACE_ALT,
+            COL_TEXT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        ringtoneRow.addView(pickRtBtn)
+        ringtoneRow.addView(previewRtBtn)
+
+        val vibBtn = makeActionButton("", COL_SURFACE_ALT, COL_TEXT).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+
+        val ctSummary = TextView(this).apply {
+            setTextColor(COL_SUBTEXT)
+            textSize = 12f
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        val ctRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val pickCtBtn = makeActionButton(
+            AppLang.tr("🎶 เลือกเพลงรอสาย", "🎶 Caller Tune"),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val previewCtBtn = makeActionButton(
+            AppLang.tr("▶ ฟัง", "▶ Play"),
+            COL_SURFACE_ALT,
+            COL_TEXT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+        }
+        val clearCtBtn = makeActionButton(
+            AppLang.tr("ล้าง", "Clear"),
+            COL_SURFACE_ALT,
+            COL_DANGER,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        ctRow.addView(pickCtBtn)
+        ctRow.addView(previewCtBtn)
+        ctRow.addView(clearCtBtn)
+
+        val rbSummary = TextView(this).apply {
+            setTextColor(COL_SUBTEXT)
+            textSize = 12f
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        val rbRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val pickRbBtn = makeActionButton(
+            AppLang.tr("📞 เสียงรอสายเริ่มต้น", "📞 Default Ringback"),
+            COL_SURFACE_ALT,
+            COL_ACCENT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val previewRbBtn = makeActionButton(
+            AppLang.tr("▶ ทดลองฟัง", "▶ Preview"),
+            COL_SURFACE_ALT,
+            COL_TEXT,
+        ).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        rbRow.addView(pickRbBtn)
+        rbRow.addView(previewRbBtn)
+
+        val remoteCtToggleBtn = makeActionButton("", COL_SURFACE_ALT, COL_TEXT).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+
+        val refreshSoundUi = {
+            val scope = soundSettingsScope
+            val isGlobal = scope == SoundPrefs.GLOBAL_SCOPE
+            scopeBtn.text = if (isGlobal) {
+                AppLang.tr("ขอบเขต: ค่ากลางทั้งแอป (แตะเพื่อสลับ)", "Scope: Global (tap to switch)")
+            } else {
+                AppLang.tr("ขอบเขต: เฉพาะโปรไฟล์ปัจจุบัน (แตะเพื่อสลับ)", "Scope: Current Profile (tap to switch)")
+            }
+            val rtCfg = SoundPrefs.getRingtoneConfig(applicationContext, scope)
+            val rtLabel = when (rtCfg.mode) {
+                SoundPrefs.RINGTONE_SYSTEM -> AppLang.tr("เสียงเริ่มต้นของเครื่อง", "System Default")
+                SoundPrefs.RINGTONE_SYSTEM_PICKER -> rtCfg.label.ifBlank { AppLang.tr("เสียงจากระบบ", "System Tone") }
+                SoundPrefs.RINGTONE_BUILTIN_ECHO -> "Echo Chime"
+                SoundPrefs.RINGTONE_BUILTIN_CLASSIC -> "Classic Ring"
+                SoundPrefs.RINGTONE_BUILTIN_PULSE -> "Digital Pulse"
+                SoundPrefs.RINGTONE_CUSTOM_FILE -> rtCfg.label.ifBlank { AppLang.tr("ไฟล์เสียงกำหนดเอง", "Custom File") }
+                SoundPrefs.RINGTONE_SILENT -> AppLang.tr("เงียบ", "Silent")
+                else -> rtCfg.mode
+            }
+            ringtoneSummary.text = AppLang.tr("เสียงเรียกเข้า: $rtLabel", "Ringtone: $rtLabel")
+            vibBtn.text = if (rtCfg.vibrateEnabled) {
+                AppLang.tr("📳 สั่นเมื่อมีสายเข้า: เปิด", "📳 Vibrate on incoming: ON")
+            } else {
+                AppLang.tr("📳 สั่นเมื่อมีสายเข้า: ปิด", "📳 Vibrate on incoming: OFF")
+            }
+            val ctCfg = SoundPrefs.getCallerTuneConfig(applicationContext, scope)
+            ctSummary.text = if (ctCfg.enabled && ctCfg.pcmPath.isNotBlank()) {
+                AppLang.tr(
+                    "เพลงรอสายของคุณ: ${ctCfg.label} (${ctCfg.durationSec}s)",
+                    "My Caller Tune: ${ctCfg.label} (${ctCfg.durationSec}s)",
+                )
+            } else {
+                AppLang.tr("เพลงรอสายของคุณ: ปิด (ผู้โทรได้ยินเสียงปกติ)", "My Caller Tune: Off (default ringback)")
+            }
+            val rbMode = SoundPrefs.getRingbackMode(applicationContext, scope)
+            val rbLabel = when (rbMode) {
+                SoundPrefs.RINGBACK_ECHO_SOFT -> "Echo Soft"
+                SoundPrefs.RINGBACK_PULSE -> "Pulse"
+                SoundPrefs.RINGBACK_SILENT -> AppLang.tr("เงียบ", "Silent")
+                else -> "Classic"
+            }
+            rbSummary.text = AppLang.tr("เสียงรอสายตอนโทรออก: $rbLabel", "Default Ringback: $rbLabel")
+            val playRemote = SoundPrefs.isPlayRemoteCallerTuneEnabledForScope(applicationContext, scope)
+            remoteCtToggleBtn.text = if (playRemote) {
+                AppLang.tr("🎧 เล่นเพลงรอสายจากปลายทาง: เปิด", "🎧 Play remote caller tune: ON")
+            } else {
+                AppLang.tr("🎧 เล่นเพลงรอสายจากปลายทาง: ปิด", "🎧 Play remote caller tune: OFF")
+            }
+        }
+        soundCardRefreshFn = refreshSoundUi
+        refreshSoundUi()
+
+        scopeBtn.setOnClickListener {
+            soundSettingsScope = if (soundSettingsScope == SoundPrefs.GLOBAL_SCOPE) {
+                TalkEngineManager.activeProfileId
+            } else {
+                SoundPrefs.GLOBAL_SCOPE
+            }
+            refreshSoundUi()
+        }
+        pickRtBtn.setOnClickListener {
+            val labels = arrayOf(
+                AppLang.tr("เสียงเริ่มต้นของเครื่อง", "System Default"),
+                AppLang.tr("เลือกจากรายการระบบ...", "System Ringtone Picker..."),
+                "Built-in: Echo Chime",
+                "Built-in: Classic Ring",
+                "Built-in: Digital Pulse",
+                AppLang.tr("เลือกไฟล์เสียงจากเครื่อง...", "Pick Audio File..."),
+                AppLang.tr("เงียบ", "Silent"),
+            )
+            AlertDialog.Builder(this)
+                .setTitle(AppLang.tr("เลือกเสียงเรียกเข้า", "Choose Ringtone"))
+                .setItems(labels) { _, which ->
+                    val scope = soundSettingsScope
+                    when (which) {
+                        0 -> {
+                            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                            SoundPrefs.setRingtoneConfig(applicationContext, scope, SoundPrefs.RINGTONE_SYSTEM)
+                            refreshSoundUi()
+                        }
+                        1 -> {
+                            val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_RINGTONE)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+                            }
+                            pickSystemRingtoneLauncher.launch(intent)
+                        }
+                        2 -> {
+                            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                            SoundPrefs.setRingtoneConfig(applicationContext, scope, SoundPrefs.RINGTONE_BUILTIN_ECHO)
+                            refreshSoundUi()
+                        }
+                        3 -> {
+                            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                            SoundPrefs.setRingtoneConfig(applicationContext, scope, SoundPrefs.RINGTONE_BUILTIN_CLASSIC)
+                            refreshSoundUi()
+                        }
+                        4 -> {
+                            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                            SoundPrefs.setRingtoneConfig(applicationContext, scope, SoundPrefs.RINGTONE_BUILTIN_PULSE)
+                            refreshSoundUi()
+                        }
+                        5 -> pickRingtoneFileLauncher.launch(arrayOf("audio/*"))
+                        6 -> {
+                            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                            SoundPrefs.setRingtoneConfig(applicationContext, scope, SoundPrefs.RINGTONE_SILENT)
+                            refreshSoundUi()
+                        }
+                    }
+                }
+                .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+                .show()
+        }
+        previewRtBtn.setOnClickListener {
+            CallSoundController.previewRingtone(
+                applicationContext,
+                SoundPrefs.getRingtoneConfig(applicationContext, soundSettingsScope),
+            )
+        }
+        vibBtn.setOnClickListener {
+            val scope = soundSettingsScope
+            val cur = SoundPrefs.getRingtoneConfig(applicationContext, scope).vibrateEnabled
+            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+            SoundPrefs.setVibrateEnabled(applicationContext, scope, !cur)
+            refreshSoundUi()
+        }
+        pickCtBtn.setOnClickListener {
+            pickCallerTuneFileLauncher.launch(arrayOf("audio/*"))
+        }
+        previewCtBtn.setOnClickListener {
+            val cfg = SoundPrefs.getCallerTuneConfig(applicationContext, soundSettingsScope)
+            if (cfg.enabled && cfg.pcmPath.isNotBlank()) {
+                CallSoundController.previewCallerTunePcm(cfg.pcmPath)
+            } else {
+                toast(AppLang.tr("ยังไม่ได้ตั้งเพลงรอสาย", "No caller tune set"))
+            }
+        }
+        clearCtBtn.setOnClickListener {
+            SoundPrefs.clearCallerTune(applicationContext, soundSettingsScope)
+            refreshSoundUi()
+            toast(AppLang.tr("ล้างเพลงรอสายแล้ว", "Caller tune cleared"))
+        }
+        pickRbBtn.setOnClickListener {
+            val labels = arrayOf("Classic", "Echo Soft", "Pulse", AppLang.tr("เงียบ", "Silent"))
+            val modes = arrayOf(
+                SoundPrefs.RINGBACK_CLASSIC,
+                SoundPrefs.RINGBACK_ECHO_SOFT,
+                SoundPrefs.RINGBACK_PULSE,
+                SoundPrefs.RINGBACK_SILENT,
+            )
+            AlertDialog.Builder(this)
+                .setTitle(AppLang.tr("เลือกเสียงรอสายเริ่มต้น", "Default Ringback"))
+                .setItems(labels) { _, which ->
+                    val scope = soundSettingsScope
+                    if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+                    SoundPrefs.setRingbackMode(applicationContext, scope, modes[which])
+                    refreshSoundUi()
+                }
+                .setNegativeButton(AppLang.tr("ยกเลิก", "Cancel"), null)
+                .show()
+        }
+        previewRbBtn.setOnClickListener {
+            CallSoundController.previewRingback(
+                applicationContext,
+                SoundPrefs.getRingbackMode(applicationContext, soundSettingsScope),
+            )
+        }
+        remoteCtToggleBtn.setOnClickListener {
+            val scope = soundSettingsScope
+            val cur = SoundPrefs.isPlayRemoteCallerTuneEnabledForScope(applicationContext, scope)
+            if (scope != SoundPrefs.GLOBAL_SCOPE) SoundPrefs.setProfileOverride(applicationContext, scope, true)
+            SoundPrefs.setPlayRemoteCallerTuneEnabled(applicationContext, scope, !cur)
+            refreshSoundUi()
+        }
+
+        soundCard.addView(scopeBtn)
+        soundCard.addView(ringtoneSummary)
+        soundCard.addView(ringtoneRow)
+        soundCard.addView(vibBtn)
+        soundCard.addView(ctSummary)
+        soundCard.addView(ctRow)
+        soundCard.addView(rbSummary)
+        soundCard.addView(rbRow)
+        soundCard.addView(remoteCtToggleBtn)
+        col.addView(soundCard)
         col.addView(privacyCard)
 
         // Card 2: การรับสายเบื้องหลังและบูตเครื่อง (All Profiles)
@@ -4442,55 +4902,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startIncomingRingtone() {
         stopRingtoneAndRingback()
-        var started = false
-        try {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            if (uri != null) {
-                val rt = RingtoneManager.getRingtone(applicationContext, uri)
-                if (rt != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        rt.audioAttributes = AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        rt.isLooping = true
-                    }
-                    rt.play()
-                    activeRingtone = rt
-                    started = true
-                }
-            }
-        } catch (_: Exception) {
-        }
-        if (!started) {
-            try {
-                val tg = ToneGenerator(AudioManager.STREAM_RING, 95)
-                tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 1500)
-                ringbackTone = tg
-            } catch (_: Exception) {
-            }
-        }
-        try {
-            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            }
-            activeVibrator = vib
-            val pattern = longArrayOf(0, 600, 600)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
-            } else {
-                @Suppress("DEPRECATION")
-                vib.vibrate(pattern, 0)
-            }
-        } catch (_: Exception) {
-        }
+        CallSoundController.startIncomingAlert(applicationContext, TalkEngineManager.activeProfileId)
     }
 
     private fun startOutgoingRingback() {
@@ -4502,13 +4914,17 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         isDialingRingback = true
-        mainHandler.post(ringbackRunnable)
+        CallSoundController.startLocalRingback(applicationContext, TalkEngineManager.activeProfileId)
     }
 
     private fun stopRingtoneAndRingback() {
         val wasDialing = isDialingRingback
         isDialingRingback = false
         mainHandler.removeCallbacks(ringbackRunnable)
+        CallSoundController.stopIncomingAlert()
+        CallSoundController.stopLocalRingback()
+        CallSoundController.stopPreview()
+        TalkEngineManager.stopEarlyMediaPlayback()
         try {
             activeRingtone?.stop()
         } catch (_: Exception) {
@@ -4596,8 +5012,24 @@ class MainActivity : AppCompatActivity() {
         activeCallPeerFingerprint = contact.peerFingerprint
         TalkEngineManager.markOutgoingCallContext(contact.peerFingerprint, displayName)
         hangupRequested = false
+        CallSoundController.stopPreview()
         showActiveCallOverlay(displayName, isDialing = true)
-        startOutgoingRingback()
+        TalkEngineManager.onDialRingingCallback = { _, remoteEarlyMedia ->
+            if (!hangupRequested && !TalkEngineManager.inCall) {
+                if (remoteEarlyMedia) {
+                    callStatusBadge.text = AppLang.tr("🔒 PQ · ปลายทางกำลังดัง ♪", "🔒 PQ · Ringing ♪")
+                    if (SoundPrefs.isPlayRemoteCallerTuneEnabled(applicationContext, TalkEngineManager.activeProfileId)) {
+                        CallSoundController.stopLocalRingback()
+                        TalkEngineManager.startEarlyMediaPlayback()
+                    } else if (!isDialingRingback) {
+                        startOutgoingRingback()
+                    }
+                } else {
+                    callStatusBadge.text = AppLang.tr("🔒 PQ · ปลายทางกำลังดัง...", "🔒 PQ · Ringing...")
+                    startOutgoingRingback()
+                }
+            }
+        }
         DebugLogStore.log("CALL", "Dialing $displayName (net=$netTransportLabel relay=$relayConnected)")
 
         worker.execute {
@@ -11047,7 +11479,8 @@ class MainActivity : AppCompatActivity() {
                             null,
                         )
                         if (sw is TalkEngineManager.ProfileInitResult.Unlocked) {
-                            ProfileStore.deleteProfileData(applicationContext, meta.id)
+                            SoundPrefs.cleanupProfileSounds(applicationContext, meta.id)
+ProfileStore.deleteProfileData(applicationContext, meta.id)
                             onProfileActivated(sw.summary)
                         } else {
                             runOnUiThread {
@@ -11063,7 +11496,8 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     worker.execute {
                         TalkEngineManager.stopStandbyIfMatching(applicationContext, meta.id)
-                        ProfileStore.deleteProfileData(applicationContext, meta.id)
+                        SoundPrefs.cleanupProfileSounds(applicationContext, meta.id)
+ProfileStore.deleteProfileData(applicationContext, meta.id)
                         runOnUiThread {
                             updateProfileSwitchPillUi()
                             refreshStandbyIncomingBanner()

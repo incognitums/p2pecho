@@ -25,7 +25,7 @@ pub mod wire;
 pub use call::{
     run_interactive_cli_session, CallConfig, CallControl, CallError, CallEvent, CallSession,
     ChatEnvelope, DirectClientStream, IncomingSessionKind, PreparedDirectSession,
-    PreparedIncomingCall, DEFAULT_REKEY_INTERVAL,
+    PreparedIncomingCall, DEFAULT_REKEY_INTERVAL, MAX_EARLY_MEDIA_PCM_BYTES,
 };
 pub use chat_store::{
     append_record, append_record_with_key, clear_peer_history, clear_peer_history_with_key,

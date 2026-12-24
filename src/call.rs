@@ -16,6 +16,7 @@ use crate::transport::{
 use crate::wire::{read_frame, write_frame, DirectAckPayload, FrameType, WireError};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,6 +38,15 @@ pub const DEFAULT_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for completing an incoming QUIC control stream + PQ-Hybrid handshake.
 pub const DEFAULT_INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum allowed early-media caller tune PCM16 LE buffer size (`40s` @ `16 kHz` mono PCM16).
+pub const MAX_EARLY_MEDIA_PCM_BYTES: usize = 1_280_000;
+
+/// Bytes in a single 20 ms 16 kHz mono PCM16 LE audio frame (`320 * 2`).
+const EARLY_MEDIA_FRAME_BYTES: usize = 640;
+
+/// Maximum queued early-media frames on the caller side (`25 * 20 ms = 500 ms`).
+const MAX_EARLY_MEDIA_QUEUE_FRAMES: usize = 25;
+
 /// Encrypted call control messages carried over `FrameType::CallCtrl` (`0x03`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -45,6 +55,14 @@ pub enum CallControl {
         caller_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codecs: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        early_media: Option<bool>,
+    },
+    Ringing {
+        #[serde(default)]
+        early_media: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
     },
     Accept {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,22 +319,40 @@ pub struct CallSession {
     tasks: Vec<JoinHandle<()>>,
 }
 
+struct EarlyMediaGuard(Option<(oneshot::Sender<()>, JoinHandle<()>)>);
+
+impl Drop for EarlyMediaGuard {
+    fn drop(&mut self) {
+        if let Some((stop_tx, handle)) = self.0.take() {
+            let _ = stop_tx.send(());
+            handle.abort();
+        }
+    }
+}
+
 /// Authenticated incoming call awaiting local `accept` or `reject` decision.
 pub struct PreparedIncomingCall {
     conn: TalkConnection,
     ctrl: QuicBiStream,
-    cipher: SessionCipher,
+    cipher: Arc<Mutex<SessionCipher>>,
     our_identity: IdentityKeypair,
     peer_pk: IdentityPublicKey,
     peer_fingerprint: [u8; 32],
     caller_name: String,
     offered_codecs: Option<Vec<String>>,
+    caller_supports_early_media: bool,
+    early_media_task: EarlyMediaGuard,
 }
 
 impl PreparedIncomingCall {
     /// Returns the caller's display name / contact alias.
     pub fn caller_name(&self) -> &str {
         &self.caller_name
+    }
+
+    /// Returns `true` if the caller advertised early-media / `RINGING` support (`ORDER-AH+`).
+    pub fn caller_supports_early_media(&self) -> bool {
+        self.caller_supports_early_media
     }
 
     /// Waits until the caller closes or aborts the incoming QUIC connection before accept.
@@ -334,18 +370,135 @@ impl PreparedIncomingCall {
         hex::encode(self.peer_fingerprint)
     }
 
+    /// Starts streaming an E2EE caller-tune PCM16 LE (`16 kHz` mono) buffer back to the caller
+    /// if the caller advertised `early_media: Some(true)` in `CallControl::Ring`.
+    ///
+    /// Returns `Ok(false)` without sending any pre-accept frames for legacy `v0.5.3` callers.
+    pub async fn start_early_media_pcm(&mut self, mut pcm16_le: Vec<u8>) -> Result<bool, CallError> {
+        if !self.caller_supports_early_media {
+            return Ok(false);
+        }
+        self.stop_early_media().await;
+
+        if pcm16_le.len() > MAX_EARLY_MEDIA_PCM_BYTES {
+            pcm16_le.truncate(MAX_EARLY_MEDIA_PCM_BYTES);
+        }
+        let aligned_len = (pcm16_le.len() / EARLY_MEDIA_FRAME_BYTES) * EARLY_MEDIA_FRAME_BYTES;
+        if aligned_len < EARLY_MEDIA_FRAME_BYTES {
+            return Err(CallError::Protocol("early media PCM too short".to_string()));
+        }
+        pcm16_le.truncate(aligned_len);
+
+        let default_cfg = CallConfig::default();
+        let (negotiated, ringing_codec) =
+            default_cfg.negotiate_incoming(self.offered_codecs.as_deref());
+        let mut codec: Box<dyn VoiceCodec> = match negotiated.build_codec() {
+            Ok(c) => c,
+            Err(_) => Box::new(PassthroughCodec::default()),
+        };
+
+        let ringing_bytes = CallControl::Ringing {
+            early_media: true,
+            codec: ringing_codec,
+        }
+        .encode()?;
+        let ringing_ct = {
+            let mut cipher = self.cipher.lock().await;
+            cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &ringing_bytes)?
+        };
+        write_frame(&mut self.ctrl, FrameType::CallCtrl, &ringing_ct).await?;
+
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let cipher_clone = Arc::clone(&self.cipher);
+        let conn_clone = self.conn.clone();
+        let total_frames = aligned_len / EARLY_MEDIA_FRAME_BYTES;
+        let max_ticks = MAX_EARLY_MEDIA_PCM_BYTES / EARLY_MEDIA_FRAME_BYTES;
+
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(20));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut frame_idx = 0usize;
+            let mut ticks_sent = 0usize;
+            let mut consec_errors = 0u32;
+            let mut samples = [0i16; 320];
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => {
+                        if ticks_sent >= max_ticks {
+                            break;
+                        }
+                        let start = (frame_idx % total_frames) * EARLY_MEDIA_FRAME_BYTES;
+                        let slice = &pcm16_le[start..start + EARLY_MEDIA_FRAME_BYTES];
+                        for (i, ch) in slice.chunks_exact(2).enumerate() {
+                            samples[i] = i16::from_le_bytes([ch[0], ch[1]]);
+                        }
+                        let encoded = match codec.encode_frame(&samples) {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        };
+                        let dgram = {
+                            let mut cipher = cipher_clone.lock().await;
+                            match cipher.encrypt_voice_datagram(&encoded) {
+                                Ok(d) => d,
+                                Err(_) => break,
+                            }
+                        };
+                        match conn_clone.send_voice_datagram(Bytes::from(dgram)) {
+                            Ok(()) => {
+                                consec_errors = 0;
+                            }
+                            Err(_) => {
+                                consec_errors += 1;
+                                if consec_errors >= 5 {
+                                    break;
+                                }
+                            }
+                        }
+                        frame_idx += 1;
+                        ticks_sent += 1;
+                    }
+                }
+            }
+        });
+
+        self.early_media_task.0 = Some((stop_tx, handle));
+        Ok(true)
+    }
+
+    /// Stops any active early-media caller-tune streaming task cleanly before accept/reject.
+    pub async fn stop_early_media(&mut self) {
+        if let Some((stop_tx, mut handle)) = self.early_media_task.0.take() {
+            let _ = stop_tx.send(());
+            if tokio::time::timeout(Duration::from_millis(250), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
     /// Accepts the incoming call, transmits encrypted `CallControl::Accept`, and activates the session.
-    pub async fn accept(self, config: CallConfig) -> Result<CallSession, CallError> {
+    pub async fn accept(mut self, config: CallConfig) -> Result<CallSession, CallError> {
+        self.stop_early_media().await;
         let Self {
             conn,
             mut ctrl,
-            mut cipher,
+            cipher,
             our_identity,
             peer_pk,
             caller_name,
             offered_codecs,
             ..
         } = self;
+        let cipher_mutex = Arc::try_unwrap(cipher).map_err(|_| {
+            CallError::Protocol("early media cipher still referenced during accept".to_string())
+        })?;
+        let mut cipher = cipher_mutex.into_inner();
         let (negotiated, accept_codec) = config.negotiate_incoming(offered_codecs.as_deref());
         let acc = CallControl::Accept {
             codec: accept_codec,
@@ -367,17 +520,21 @@ impl PreparedIncomingCall {
     }
 
     /// Rejects the incoming call and transmits encrypted `CallControl::Reject`.
-    pub async fn reject(self, reason: &str) -> Result<(), CallError> {
+    pub async fn reject(mut self, reason: &str) -> Result<(), CallError> {
+        self.stop_early_media().await;
         let Self {
             mut ctrl,
-            mut cipher,
+            cipher,
             ..
         } = self;
         let rej = CallControl::Reject {
             reason: reason.to_string(),
         }
         .encode()?;
-        let rej_ct = cipher.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &rej)?;
+        let rej_ct = {
+            let mut c = cipher.lock().await;
+            c.encrypt_stream_payload(FrameType::CallCtrl.as_u8(), &rej)?
+        };
         let _ = write_frame(&mut ctrl, FrameType::CallCtrl, &rej_ct).await;
         let _ = ctrl.send.finish();
         Ok(())
@@ -550,18 +707,20 @@ impl CallSession {
             FrameType::CallCtrl => {
                 let ring_pt = cipher
                     .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &first_frame.payload)?;
-                let (caller_name, offered_codecs) = match CallControl::decode(&ring_pt)? {
-                    CallControl::Ring {
-                        caller_name,
-                        codecs,
-                    } => (caller_name, codecs),
-                    other => {
-                        return Err(CallError::Protocol(format!(
-                            "expected RING, got {:?}",
-                            other
-                        )))
-                    }
-                };
+                let (caller_name, offered_codecs, caller_supports_early_media) =
+                    match CallControl::decode(&ring_pt)? {
+                        CallControl::Ring {
+                            caller_name,
+                            codecs,
+                            early_media,
+                        } => (caller_name, codecs, early_media == Some(true)),
+                        other => {
+                            return Err(CallError::Protocol(format!(
+                                "expected RING, got {:?}",
+                                other
+                            )))
+                        }
+                    };
 
                 let display_peer = if caller_name.trim().is_empty() {
                     contact.name.clone()
@@ -572,12 +731,14 @@ impl CallSession {
                 Ok(IncomingSessionKind::Call(PreparedIncomingCall {
                     conn,
                     ctrl,
-                    cipher,
+                    cipher: Arc::new(Mutex::new(cipher)),
                     our_identity: local_identity.identity_keypair(),
                     peer_pk,
                     peer_fingerprint: peer_fp,
                     caller_name: display_peer,
                     offered_codecs,
+                    caller_supports_early_media,
+                    early_media_task: EarlyMediaGuard(None),
                 }))
             }
             FrameType::DirectText | FrameType::FileStart => {
@@ -661,6 +822,22 @@ impl CallSession {
         contact: &ContactRecord,
         config: CallConfig,
     ) -> Result<Self, CallError> {
+        Self::dial_with_early_media(endpoint, local_identity, contact, config, |_| {}, None).await
+    }
+
+    /// Dials `contact` with `ORDER-AH` `Calling -> Ringing` signaling and optional E2EE
+    /// remote caller-tune early-media reception.
+    pub async fn dial_with_early_media<F>(
+        endpoint: &TalkEndpoint,
+        local_identity: &StoredIdentity,
+        contact: &ContactRecord,
+        config: CallConfig,
+        mut on_ringing: F,
+        early_media_frames: Option<Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>>,
+    ) -> Result<Self, CallError>
+    where
+        F: FnMut(bool) + Send,
+    {
         let remote_addr = contact.endpoint_addr()?;
         let expected_fp = contact.peer_fingerprint_bytes()?;
         let psk = contact.psk_bytes()?;
@@ -689,10 +866,11 @@ impl CallSession {
                 let peer_pk = resp_msg.identity_pk.clone();
                 let mut cipher = hs.finish(&resp_msg)?;
 
-                // Send encrypted CallControl::Ring
+                // Send encrypted CallControl::Ring with early_media capability advertised
                 let ring_bytes = CallControl::Ring {
                     caller_name: local_identity.display_name.clone(),
                     codecs: config.offered_codecs(),
+                    early_media: Some(true),
                 }
                 .encode()?;
                 let ring_ct =
@@ -705,28 +883,99 @@ impl CallSession {
         .await
         .map_err(|_| CallError::Protocol("peer unreachable (connect timeout after 20s)".to_string()))??;
 
-        // Wait for encrypted CallControl::Accept or Reject
-        let answer_frame = tokio::time::timeout(DEFAULT_DIAL_RING_TIMEOUT, read_frame(&mut ctrl))
-            .await
-            .map_err(|_| CallError::Protocol("no answer (ring timeout after 40s)".to_string()))??;
-        if answer_frame.frame_type != FrameType::CallCtrl {
-            return Err(CallError::Transport(TransportError::UnexpectedFrame {
-                expected: FrameType::CallCtrl,
-                got: answer_frame.frame_type,
-            }));
-        }
-        let answer_pt =
-            cipher.decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &answer_frame.payload)?;
-        let negotiated = match CallControl::decode(&answer_pt)? {
-            CallControl::Accept { codec } => config.negotiate_dial_accept(codec.as_deref()),
-            CallControl::Reject { reason } => return Err(CallError::CallRejected(reason)),
-            other => {
-                return Err(CallError::Protocol(format!(
-                    "expected ACCEPT or REJECT, got {:?}",
-                    other
-                )))
+        // Notify caller UI that QUIC + PQ-Hybrid + RING reached the remote peer
+        on_ringing(false);
+
+        // Wait for encrypted CallControl::Ringing / Accept / Reject within a single 40s deadline
+        let ring_deadline = tokio::time::Instant::now() + DEFAULT_DIAL_RING_TIMEOUT;
+        let mut early_media_active = false;
+        let mut early_codec: Option<Box<dyn VoiceCodec>> = None;
+
+        let negotiated = loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(ring_deadline) => {
+                    if let Some(ref q) = early_media_frames {
+                        if let Ok(mut guard) = q.lock() {
+                            guard.clear();
+                        }
+                    }
+                    return Err(CallError::Protocol("no answer (ring timeout after 40s)".to_string()));
+                }
+                frame_res = read_frame(&mut ctrl) => {
+                    let answer_frame = frame_res?;
+                    if answer_frame.frame_type != FrameType::CallCtrl {
+                        return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                            expected: FrameType::CallCtrl,
+                            got: answer_frame.frame_type,
+                        }));
+                    }
+                    let answer_pt = cipher
+                        .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &answer_frame.payload)?;
+                    match CallControl::decode(&answer_pt)? {
+                        CallControl::Ringing { early_media, codec } => {
+                            if early_media {
+                                let negotiated_early = config.negotiate_dial_accept(codec.as_deref());
+                                early_codec = Some(
+                                    negotiated_early
+                                        .build_codec()
+                                        .unwrap_or_else(|_| Box::new(PassthroughCodec::default())),
+                                );
+                                early_media_active = true;
+                                on_ringing(true);
+                            }
+                        }
+                        CallControl::Accept { codec } => {
+                            break config.negotiate_dial_accept(codec.as_deref());
+                        }
+                        CallControl::Reject { reason } => {
+                            if let Some(ref q) = early_media_frames {
+                                if let Ok(mut guard) = q.lock() {
+                                    guard.clear();
+                                }
+                            }
+                            return Err(CallError::CallRejected(reason));
+                        }
+                        other => {
+                            return Err(CallError::Protocol(format!(
+                                "expected RINGING, ACCEPT or REJECT, got {:?}",
+                                other
+                            )));
+                        }
+                    }
+                }
+                dgram_res = conn.recv_voice_datagram(), if early_media_active => {
+                    if let Ok(dgram) = dgram_res {
+                        if dgram.len() >= VOICE_DATAGRAM_HEADER_LEN {
+                            if let Ok(encoded) = cipher.decrypt_voice_datagram(&dgram) {
+                                if let Some(ref mut dec) = early_codec {
+                                    if let Ok(samples) = dec.decode_frame(&encoded) {
+                                        let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
+                                        for s in samples {
+                                            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                                        }
+                                        if let Some(ref q) = early_media_frames {
+                                            if let Ok(mut guard) = q.lock() {
+                                                if guard.len() >= MAX_EARLY_MEDIA_QUEUE_FRAMES {
+                                                    guard.pop_front();
+                                                }
+                                                guard.push_back(pcm_bytes);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         };
+
+        // Ensure no caller-tune frames bleed into the live voice session
+        if let Some(ref q) = early_media_frames {
+            if let Ok(mut guard) = q.lock() {
+                guard.clear();
+            }
+        }
 
         Ok(Self::spawn_active(
             conn,
@@ -793,6 +1042,7 @@ impl CallSession {
             CallControl::Ring {
                 caller_name,
                 codecs,
+                ..
             } => (caller_name, codecs),
             other => {
                 return Err(CallError::Protocol(format!(
@@ -882,6 +1132,7 @@ impl CallSession {
             CallControl::Ring {
                 caller_name,
                 codecs,
+                ..
             } => (caller_name, codecs),
             other => {
                 return Err(CallError::Protocol(format!(

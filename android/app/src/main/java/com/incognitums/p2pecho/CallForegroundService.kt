@@ -51,7 +51,8 @@ class CallForegroundService : Service() {
     companion object {
         private const val STANDBY_CHANNEL_ID = "p2pecho_standby"
         private const val CALL_CHANNEL_ID = "p2pecho_call_channel"
-        const val INCOMING_CALL_CHANNEL_ID = "p2pecho_incoming_call"
+        const val INCOMING_CALL_CHANNEL_ID = "p2pecho_incoming_call_v2"
+        private const val LEGACY_INCOMING_CALL_CHANNEL_ID = "p2pecho_incoming_call"
         const val MESSAGE_CHANNEL_ID = "p2pecho_messages"
         const val MISSED_CALL_CHANNEL_ID = "p2pecho_missed_call"
 
@@ -441,9 +442,11 @@ class CallForegroundService : Service() {
             }
             nm.createNotificationChannel(callChannel)
 
-            // 3) High-Priority Incoming Call Channel (Lock-screen wakeup)
-            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            // 3) High-Priority Incoming Call Channel (Lock-screen wakeup, silent: CallSoundController owns audio/vibration)
+            try {
+                nm.deleteNotificationChannel(LEGACY_INCOMING_CALL_CHANNEL_ID)
+            } catch (_: Exception) {
+            }
             val incomingChannel = NotificationChannel(
                 INCOMING_CALL_CHANNEL_ID,
                 "p2pecho Incoming Calls",
@@ -454,18 +457,9 @@ class CallForegroundService : Service() {
                     "Full-screen incoming call alerts even on the lock screen",
                 )
                 setShowBadge(true)
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 600, 600)
+                enableVibration(false)
+                setSound(null, null)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                if (ringtoneUri != null) {
-                    setSound(
-                        ringtoneUri,
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build(),
-                    )
-                }
             }
             nm.createNotificationChannel(incomingChannel)
 
@@ -500,87 +494,12 @@ class CallForegroundService : Service() {
             nm.createNotificationChannel(missedCallChannel)
         }
 
-        fun startIncomingAlert(context: Context) {
-            val appCtx = context.applicationContext
-            synchronized(ringerLock) {
-                if (sharedRingtone != null || sharedVibrator != null || sharedFallbackTone != null) {
-                    return
-                }
-                var started = false
-                try {
-                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    if (uri != null) {
-                        val rt = RingtoneManager.getRingtone(appCtx, uri)
-                        if (rt != null) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                                rt.audioAttributes = AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                    .build()
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                rt.isLooping = true
-                            }
-                            rt.play()
-                            sharedRingtone = rt
-                            started = true
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-
-                if (!started) {
-                    try {
-                        val tg = ToneGenerator(AudioManager.STREAM_RING, 95)
-                        tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 1500)
-                        sharedFallbackTone = tg
-                    } catch (_: Exception) {
-                    }
-                }
-
-                try {
-                    val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                        vm.defaultVibrator
-                    } else {
-                        @Suppress("DEPRECATION")
-                        appCtx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                    }
-                    sharedVibrator = vib
-                    val pattern = longArrayOf(0, 600, 600)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        vib.vibrate(pattern, 0)
-                    }
-                } catch (_: Exception) {
-                }
-            }
+        fun startIncomingAlert(context: Context, profileId: String? = null) {
+            CallSoundController.startIncomingAlert(context.applicationContext, profileId)
         }
 
         fun stopIncomingAlert() {
-            synchronized(ringerLock) {
-                try {
-                    sharedRingtone?.stop()
-                } catch (_: Exception) {
-                }
-                sharedRingtone = null
-
-                try {
-                    sharedFallbackTone?.stopTone()
-                    sharedFallbackTone?.release()
-                } catch (_: Exception) {
-                }
-                sharedFallbackTone = null
-
-                try {
-                    sharedVibrator?.cancel()
-                } catch (_: Exception) {
-                }
-                sharedVibrator = null
-            }
+            CallSoundController.stopIncomingAlert()
         }
 
         fun dismissIncomingCallAlert(context: Context) {
@@ -646,7 +565,7 @@ class CallForegroundService : Service() {
             val appCtx = context.applicationContext
             if (PeerPrefs.isPeerBlocked(appCtx, fingerprint)) return
             ensureNotificationChannels(appCtx)
-            startIncomingAlert(appCtx)
+            startIncomingAlert(appCtx, TalkEngineManager.activeProfileId)
 
             val fullScreenIntent = buildIncomingCallIntent(appCtx, callerName, fingerprint)
             val canNotify = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -908,7 +827,7 @@ class CallForegroundService : Service() {
             val appCtx = context.applicationContext
             if (PeerPrefs.isPeerBlocked(appCtx, fingerprint, profileId)) return
             ensureNotificationChannels(appCtx)
-            startIncomingAlert(appCtx)
+            startIncomingAlert(appCtx, profileId)
 
             val profileLabel = profileDisplayLabel(appCtx, profileId)
             val openBannerIntent = Intent(appCtx, MainActivity::class.java).apply {

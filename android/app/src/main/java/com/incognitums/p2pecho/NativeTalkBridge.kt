@@ -14,7 +14,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thin JNI wrapper bound 1:1 to the 31 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
+ * Thin JNI wrapper bound 1:1 to the 38 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
  * symbols exported by `libp2pecho.so` (`src/android_jni.rs`).
  */
 object NativeTalkBridge {
@@ -167,6 +167,15 @@ object NativeTalkBridge {
         peerFpOrName: String,
         newAlias: String?,
     ): String
+
+    @JvmStatic
+    external fun nativeStartIncomingCallerTune(
+        handle: Long,
+        pcmPath: String,
+    ): String
+
+    @JvmStatic
+    external fun nativePopEarlyMediaFrame(handle: Long): ByteArray?
 
     sealed class JniResult<out T> {
         data class Ok<T>(val data: T) : JniResult<T>()
@@ -408,6 +417,41 @@ object TalkEngineManager {
     @Volatile
     var onCallLogRecordedCallback: (() -> Unit)? = null
 
+    @Volatile
+    var onDialRingingCallback: ((peerName: String, remoteEarlyMedia: Boolean) -> Unit)? = null
+
+    private val callerTuneExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "p2pecho-caller-tune").apply { isDaemon = true }
+    }
+
+    private fun maybeStartIncomingCallerTune(
+        appCtx: Context,
+        targetHandle: Long,
+        profileId: String,
+    ) {
+        if (targetHandle == 0L) return
+        val pcmPath = SoundPrefs.getEffectiveCallerTunePcmPath(appCtx, profileId) ?: return
+        try {
+            callerTuneExecutor.execute {
+                try {
+                    NativeTalkBridge.nativeStartIncomingCallerTune(targetHandle, pcmPath)
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun startEarlyMediaPlayback() {
+        val h = engineHandle
+        if (h == 0L) return
+        audioEngine?.startEarlyMediaPlayback(h)
+    }
+
+    fun stopEarlyMediaPlayback() {
+        audioEngine?.stopEarlyMediaPlayback()
+    }
+
     fun notifyMissedCallRecorded() {
         onMissedCallRecordedCallback?.let { cb ->
             mainHandler.post { cb.invoke() }
@@ -643,11 +687,22 @@ object TalkEngineManager {
                         for (i in 0 until events.length()) {
                             val ev = events.optJSONObject(i) ?: continue
                             val evType = ev.optString("type", "")
+                            if (evType == "DialRinging") {
+                                val peerName = ev.optString("peerName", "")
+                                val remoteEarly = ev.optBoolean("remoteEarlyMedia", false)
+                                onDialRingingCallback?.let { cb ->
+                                    mainHandler.post { cb.invoke(peerName, remoteEarly) }
+                                }
+                                continue
+                            }
                             if (evType == "IncomingCall" || evType == "CallWaiting") {
                                 val fp = ev.optString("fingerprint", "")
                                 if (PeerPrefs.isPeerBlocked(appCtx, fp)) {
                                     silentlyRejectBlockedCall(fp)
                                     continue
+                                }
+                                if (evType == "IncomingCall" && !inCall) {
+                                    maybeStartIncomingCallerTune(appCtx, handle, activeProfileId)
                                 }
                             }
                             logEngineEventMetadata(ev)
@@ -743,6 +798,7 @@ object TalkEngineManager {
                 localStandbyRejectInProgress = false
                 standbyPendingIncomingCaller = displayName
                 standbyPendingIncomingFingerprint = fp
+                maybeStartIncomingCallerTune(appCtx, sHandle, sProfileId)
                 DebugLogStore.log("STBY", "IncomingCall on standby profile=$sProfileId")
                 CallForegroundService.handleStandbyIncomingCall(appCtx, sProfileId, displayName, fp)
                 onStandbyIncomingCallCallback?.let { cb ->
