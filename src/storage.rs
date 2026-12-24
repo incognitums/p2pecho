@@ -41,6 +41,16 @@ const CONTACTS_ENC_MAGIC: &[u8; 12] = b"P2PECHO_CT1\x01";
 const CONTACTS_ENC_HEADER_LEN: usize = 12 + 12; // 24 bytes
 const CONTACTS_ENC_AAD_SUFFIX: &[u8] = b"contacts.json";
 
+const PAIR_REQ_ENC_MAGIC: &[u8; 12] = b"P2PECHO_PR1\x01";
+const PAIR_REQ_ENC_HEADER_LEN: usize = 12 + 12; // 24 bytes
+const PAIR_REQ_ENC_AAD_SUFFIX: &[u8] = b"pair_requests.json";
+
+/// Maximum pending one-way pair requests retained in `<state_dir>/pair_requests.json`.
+pub const MAX_PENDING_PAIR_REQUESTS: usize = 10;
+
+/// Time-to-live (in seconds) for pending one-way pair requests (24 hours).
+pub const PAIR_REQUEST_TTL_SECS: u64 = 86_400;
+
 /// Errors produced by encrypted identity storage and contact persistence.
 #[derive(Debug)]
 pub enum StorageError {
@@ -1242,4 +1252,267 @@ pub fn import_encrypted_backup(
     }
 
     Ok((validated.identity, validated.summary))
+}
+
+/// Pending incoming one-way pair request stored encrypted in `<state_dir>/pair_requests.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPairRequest {
+    pub peer_fingerprint: String,
+    pub peer_name: String,
+    pub echo1: String,
+    pub note: String,
+    pub sas: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+/// Atomic encrypted store for pending one-way pair requests (`<state_dir>/pair_requests.json`).
+#[derive(Clone, Debug)]
+pub struct PendingPairStore {
+    path: PathBuf,
+    storage_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
+}
+
+impl PendingPairStore {
+    /// Creates a `PendingPairStore` rooted at `<state_dir>/pair_requests.json` (plaintext until key is set).
+    pub fn from_state_dir(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("pair_requests.json"),
+            storage_key: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates a `PendingPairStore` rooted at `<state_dir>/pair_requests.json` with a 256-bit AES-GCM storage key.
+    pub fn from_state_dir_with_key(state_dir: &Path, mut key: [u8; 32]) -> Self {
+        let z = Zeroizing::new(key);
+        key.zeroize();
+        Self {
+            path: state_dir.join("pair_requests.json"),
+            storage_key: Arc::new(RwLock::new(Some(z))),
+        }
+    }
+
+    /// Updates the shared 256-bit AES-GCM storage key across all clones of this store.
+    pub fn set_storage_key(&self, mut key: Option<[u8; 32]>) {
+        let wrapped = key.take().map(|mut k| {
+            let z = Zeroizing::new(k);
+            k.zeroize();
+            z
+        });
+        if let Ok(mut guard) = self.storage_key.write() {
+            *guard = wrapped;
+        }
+    }
+
+    fn current_storage_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, StorageError> {
+        let guard = self.storage_key.read().map_err(|_| {
+            StorageError::StorageEncryptionError("pending pair store key lock poisoned".to_string())
+        })?;
+        Ok(guard.clone())
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// Returns the path to `pair_requests.json`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Lists all non-expired pending pair requests sorted newest-first by `created_at`.
+    /// Expired entries are pruned and persisted back to disk automatically.
+    pub fn list(&self) -> Result<Vec<PendingPairRequest>, StorageError> {
+        let mut records = self.load_raw()?;
+        let now = Self::now_secs();
+        let before = records.len();
+        records.retain(|r| r.expires_at > now);
+        records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        if records.len() != before {
+            self.save_all(&records)?;
+        }
+        Ok(records)
+    }
+
+    /// Inserts or updates a pending pair request deduplicated by `peer_fingerprint`.
+    /// Returns `Ok(false)` without modifying disk state if the queue already holds
+    /// `MAX_PENDING_PAIR_REQUESTS` distinct entries and `req.peer_fingerprint` is new.
+    pub fn upsert(&self, req: PendingPairRequest) -> Result<bool, StorageError> {
+        let mut records = self.list()?;
+        if let Some(existing) = records
+            .iter_mut()
+            .find(|r| r.peer_fingerprint.eq_ignore_ascii_case(&req.peer_fingerprint))
+        {
+            *existing = req;
+        } else {
+            if records.len() >= MAX_PENDING_PAIR_REQUESTS {
+                return Ok(false);
+            }
+            records.push(req);
+        }
+        records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        self.save_all(&records)?;
+        Ok(true)
+    }
+
+    /// Retrieves a non-expired pending pair request matching `fp_hex` (case-insensitive).
+    pub fn get_by_fingerprint(&self, fp_hex: &str) -> Result<Option<PendingPairRequest>, StorageError> {
+        let q = fp_hex.trim();
+        let records = self.list()?;
+        Ok(records
+            .into_iter()
+            .find(|r| r.peer_fingerprint.eq_ignore_ascii_case(q)))
+    }
+
+    /// Removes the pending pair request matching `fp_hex`. Returns `true` if removed.
+    pub fn remove(&self, fp_hex: &str) -> Result<bool, StorageError> {
+        let q = fp_hex.trim();
+        let mut records = self.list()?;
+        let before = records.len();
+        records.retain(|r| !r.peer_fingerprint.eq_ignore_ascii_case(q));
+        if records.len() != before {
+            self.save_all(&records)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Clears all pending pair requests.
+    pub fn clear_all(&self) -> Result<(), StorageError> {
+        self.save_all(&[])
+    }
+
+    fn load_raw(&self) -> Result<Vec<PendingPairRequest>, StorageError> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = Zeroizing::new(fs::read(&self.path)?);
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(Vec::new());
+        }
+        let current_key = self.current_storage_key()?;
+        if raw.starts_with(PAIR_REQ_ENC_MAGIC) {
+            let Some(key_bytes) = current_key else {
+                return Err(StorageError::StorageEncryptionError(
+                    "missing storage key to decrypt pair_requests.json".to_string(),
+                ));
+            };
+            if raw.len() < PAIR_REQ_ENC_HEADER_LEN + 16 {
+                return Err(StorageError::StorageEncryptionError(
+                    "encrypted pair_requests.json is truncated".to_string(),
+                ));
+            }
+            let header = &raw[..PAIR_REQ_ENC_HEADER_LEN];
+            let nonce_bytes = &raw[PAIR_REQ_ENC_MAGIC.len()..PAIR_REQ_ENC_HEADER_LEN];
+            let ciphertext = &raw[PAIR_REQ_ENC_HEADER_LEN..];
+
+            let mut aad = Vec::with_capacity(PAIR_REQ_ENC_HEADER_LEN + PAIR_REQ_ENC_AAD_SUFFIX.len());
+            aad.extend_from_slice(header);
+            aad.extend_from_slice(PAIR_REQ_ENC_AAD_SUFFIX);
+
+            let key = Key::<Aes256Gcm>::try_from(key_bytes.as_slice()).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM key size".to_string())
+            })?;
+            let cipher = Aes256Gcm::new(&key);
+            let nonce = Nonce::try_from(nonce_bytes).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM nonce size".to_string())
+            })?;
+            let pt_vec = cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| {
+                    StorageError::StorageEncryptionError(
+                        "failed to decrypt or authenticate pair_requests.json".to_string(),
+                    )
+                })?;
+            let pt = Zeroizing::new(pt_vec);
+            let records: Vec<PendingPairRequest> = serde_json::from_slice(&pt)?;
+            return Ok(records);
+        }
+
+        let records: Vec<PendingPairRequest> = serde_json::from_slice(&raw)?;
+        if current_key.is_some() {
+            self.save_all(&records)?;
+        }
+        Ok(records)
+    }
+
+    fn save_all(&self, records: &[PendingPairRequest]) -> Result<(), StorageError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_state_dir(parent)?;
+            }
+        }
+        let json = Zeroizing::new(serde_json::to_vec_pretty(records)?);
+        let output_bytes = if let Some(key_bytes) = self.current_storage_key()? {
+            let mut nonce_bytes = [0u8; 12];
+            getrandom::fill(&mut nonce_bytes).map_err(|_| StorageError::RngFailure)?;
+
+            let mut header = Vec::with_capacity(PAIR_REQ_ENC_HEADER_LEN);
+            header.extend_from_slice(PAIR_REQ_ENC_MAGIC);
+            header.extend_from_slice(&nonce_bytes);
+
+            let mut aad = Vec::with_capacity(PAIR_REQ_ENC_HEADER_LEN + PAIR_REQ_ENC_AAD_SUFFIX.len());
+            aad.extend_from_slice(&header);
+            aad.extend_from_slice(PAIR_REQ_ENC_AAD_SUFFIX);
+
+            let key = Key::<Aes256Gcm>::try_from(key_bytes.as_slice()).map_err(|_| {
+                StorageError::StorageEncryptionError("invalid AES-256-GCM key size".to_string())
+            })?;
+            let cipher = Aes256Gcm::new(&key);
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            let ct = cipher
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: json.as_slice(),
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| {
+                    StorageError::StorageEncryptionError(
+                        "failed to encrypt pair_requests.json".to_string(),
+                    )
+                })?;
+            let mut out = Vec::with_capacity(header.len() + ct.len());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&ct);
+            out
+        } else {
+            json.to_vec()
+        };
+
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            self.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pair_requests.json"),
+            std::process::id()
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+        {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&output_bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &self.path)?;
+        Ok(())
+    }
 }

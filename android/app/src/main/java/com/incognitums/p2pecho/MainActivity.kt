@@ -663,6 +663,28 @@ class MainActivity : AppCompatActivity() {
     private var soundSettingsScope: String = SoundPrefs.GLOBAL_SCOPE
     private var soundCardRefreshFn: (() -> Unit)? = null
 
+    private lateinit var pairRequestsSectionLabel: TextView
+    private lateinit var pairRequestsContainer: LinearLayout
+    private var cachedPairRequests: List<PendingPairRequestItem> = emptyList()
+    private var cachedPairRequestStatus: PairRequestStatus = PairRequestStatus.OFF
+    private val pairRequestModeRefreshers = mutableListOf<() -> Unit>()
+    private val pairRequestCountdownRunnable = object : Runnable {
+        override fun run() {
+            if (cachedPairRequestStatus.mode == "window") {
+                val rem = cachedPairRequestStatus.remainingSecs - 1L
+                if (rem <= 0L) {
+                    cachedPairRequestStatus = PairRequestStatus.OFF
+                    for (fn in pairRequestModeRefreshers) fn()
+                    refreshPairRequestStatusAsync()
+                } else {
+                    cachedPairRequestStatus = cachedPairRequestStatus.copy(remainingSecs = rem)
+                    for (fn in pairRequestModeRefreshers) fn()
+                    mainHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+    }
+
     private val pickRingtoneFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -1053,6 +1075,27 @@ class MainActivity : AppCompatActivity() {
             )
         }
         renderContactListFromCache()
+        refreshPairRequestStatusAsync()
+        refreshPairRequestsAsync()
+        TalkEngineManager.onPairRequestReceivedCallback = { _, pName, _, sas ->
+            refreshPairRequestsAsync()
+            refreshPairRequestStatusAsync()
+            toast(
+                AppLang.tr(
+                    "📨 คำขอจับคู่จาก $pName (SAS: $sas)",
+                    "📨 Pair request from $pName (SAS: $sas)",
+                )
+            )
+        }
+        TalkEngineManager.onPairRequestAcceptedCallback = { _, pName ->
+            refreshContactsAsync()
+            toast(
+                AppLang.tr(
+                    "✅ $pName ยอมรับคำขอจับคู่แล้ว",
+                    "✅ $pName accepted your pair request",
+                )
+            )
+        }
         syncCallControlsUi()
 
         val pendingCaller = TalkEngineManager.pendingIncomingCaller
@@ -1120,6 +1163,9 @@ class MainActivity : AppCompatActivity() {
         TalkEngineManager.onCallLogRecordedCallback = null
         TalkEngineManager.onAudioFocusInterruptedCallback = null
         TalkEngineManager.onDialRingingCallback = null
+        TalkEngineManager.onPairRequestReceivedCallback = null
+        TalkEngineManager.onPairRequestAcceptedCallback = null
+        mainHandler.removeCallbacks(pairRequestCountdownRunnable)
         TalkEngineManager.setOnAudioRouteChangedListener(null)
         TalkEngineManager.onStandbyStateChangedCallback = null
         TalkEngineManager.onStandbyIncomingCallCallback = null
@@ -2048,6 +2094,18 @@ class MainActivity : AppCompatActivity() {
         missedCallsBanner.addView(missedBtnRow)
         col.addView(missedCallsBanner)
 
+        pairRequestsSectionLabel = makeSectionTitle(AppLang.tr("คำขอจับคู่", "Pair Requests")).apply {
+            setPadding(dp(4), dp(2), dp(4), dp(8))
+            visibility = View.GONE
+        }
+        col.addView(pairRequestsSectionLabel)
+
+        pairRequestsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        col.addView(pairRequestsContainer)
+
         contactsCountLabel = makeSectionTitle(AppLang.tr("รายชื่อเพื่อน", "Contacts")).apply {
             setPadding(dp(4), dp(2), dp(4), dp(8))
         }
@@ -2131,6 +2189,333 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun refreshPairRequestStatusAsync() {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        worker.execute {
+            val res = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeGetPairRequestStatusJson(handle)
+            )
+            if (res is NativeTalkBridge.JniResult.Ok) {
+                val st = PairRequestStatus.fromJson(res.data)
+                runOnUiThread {
+                    cachedPairRequestStatus = st
+                    mainHandler.removeCallbacks(pairRequestCountdownRunnable)
+                    if (st.mode == "window" && st.remainingSecs > 0L) {
+                        mainHandler.postDelayed(pairRequestCountdownRunnable, 1000L)
+                    }
+                    for (fn in pairRequestModeRefreshers) fn()
+                }
+            }
+        }
+    }
+
+    private fun setPairRequestModeAsync(mode: String, durationSecs: Long = 600L) {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        worker.execute {
+            val res = NativeTalkBridge.parseObjectEnvelope(
+                NativeTalkBridge.nativeSetPairRequestMode(handle, mode, durationSecs)
+            )
+            runOnUiThread {
+                when (res) {
+                    is NativeTalkBridge.JniResult.Ok -> {
+                        val st = PairRequestStatus.fromJson(res.data)
+                        cachedPairRequestStatus = st
+                        mainHandler.removeCallbacks(pairRequestCountdownRunnable)
+                        if (st.mode == "window" && st.remainingSecs > 0L) {
+                            mainHandler.postDelayed(pairRequestCountdownRunnable, 1000L)
+                        }
+                        for (fn in pairRequestModeRefreshers) fn()
+                    }
+                    is NativeTalkBridge.JniResult.Err -> {
+                        toast(AppLang.tr("ตั้งค่าโหมดรับคำขอไม่สำเร็จ: ${res.error}", "Failed to update pair mode: ${res.error}"))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshPairRequestsAsync() {
+        val handle = TalkEngineManager.engineHandle
+        if (handle == 0L) return
+        worker.execute {
+            val res = NativeTalkBridge.parseArrayEnvelope(
+                NativeTalkBridge.nativeListPairRequestsJson(handle)
+            )
+            if (res is NativeTalkBridge.JniResult.Ok) {
+                val arr = res.data
+                val items = mutableListOf<PendingPairRequestItem>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    items.add(PendingPairRequestItem.fromJson(obj))
+                }
+                runOnUiThread {
+                    cachedPairRequests = items
+                    renderPairRequestsFromCache()
+                }
+            }
+        }
+    }
+
+    private fun buildPairRequestModeCard(): LinearLayout {
+        val card = makeCard().apply {
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val title = TextView(this).apply {
+            text = AppLang.tr("📨 รับคำขอจับคู่ 1 ทาง", "📨 1-Way Pair Requests")
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_TEXT)
+        }
+        val statusTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(COL_SUBTEXT)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val offBtn = makeActionButton(AppLang.tr("ปิด", "Off"), COL_SURFACE_ALT, COL_TEXT).apply {
+            textSize = 12f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { setPairRequestModeAsync("off", 0L) }
+        }
+        val winBtn = makeActionButton(AppLang.tr("เปิด 10 นาที", "10 min"), COL_SURFACE_ALT, COL_TEXT).apply {
+            textSize = 12f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { setPairRequestModeAsync("window", 600L) }
+        }
+        val alwaysBtn = makeActionButton(AppLang.tr("เปิดตลอด", "Always"), COL_SURFACE_ALT, COL_TEXT).apply {
+            textSize = 12f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { setPairRequestModeAsync("always", 0L) }
+        }
+        btnRow.addView(offBtn)
+        btnRow.addView(winBtn)
+        btnRow.addView(alwaysBtn)
+        card.addView(title)
+        card.addView(statusTv)
+        card.addView(btnRow)
+
+        val refresher = {
+            val st = cachedPairRequestStatus
+            statusTv.text = when (st.mode) {
+                "window" -> {
+                    val m = st.remainingSecs / 60L
+                    val sec = st.remainingSecs % 60L
+                    val cd = String.format(Locale.US, "%02d:%02d", m, sec)
+                    AppLang.tr("เปิดรับคำขออยู่ (เหลือ $cd)", "Accepting requests ($cd remaining)")
+                }
+                "always" -> AppLang.tr("เปิดรับคำขอตลอดเวลา (ต้องกดยืนยันตัวตนก่อนเพิ่มเพื่อน)", "Always accepting (biometric/PIN required to approve)")
+                else -> AppLang.tr("ปิดอยู่ (ค่าเริ่มต้นที่ปลอดภัย)", "Off (safe default)")
+            }
+            offBtn.background = cardDrawable(if (st.mode == "off") COL_ACCENT else COL_SURFACE_ALT, COL_BORDER, 8)
+            offBtn.setTextColor(if (st.mode == "off") COL_BG else COL_TEXT)
+            winBtn.background = cardDrawable(if (st.mode == "window") COL_EMERALD else COL_SURFACE_ALT, COL_BORDER, 8)
+            winBtn.setTextColor(if (st.mode == "window") COL_BG else COL_TEXT)
+            alwaysBtn.background = cardDrawable(if (st.mode == "always") COL_AMBER else COL_SURFACE_ALT, COL_BORDER, 8)
+            alwaysBtn.setTextColor(if (st.mode == "always") COL_BG else COL_TEXT)
+        }
+        pairRequestModeRefreshers.add(refresher)
+        refresher()
+        return card
+    }
+
+    private fun authenticateForPairAccept(peerName: String, sas: String, onAuthenticated: () -> Unit) {
+        val bm = BiometricManager.from(this)
+        val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            @Suppress("DEPRECATION")
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
+        val canAuth = bm.canAuthenticate(authenticators)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            AlertDialog.Builder(this)
+                .setTitle(AppLang.tr("ต้องตั้งค่าล็อกหน้าจอก่อน", "Device Lock Required"))
+                .setMessage(
+                    AppLang.tr(
+                        "เพื่อความปลอดภัย การยอมรับคำขอจับคู่ 1 ทางต้องยืนยันด้วยลายนิ้วมือ ใบหน้า หรือ PIN ของเครื่อง กรุณาตั้งค่าล็อกหน้าจอก่อนแล้วลองใหม่",
+                        "Approving a 1-way pair request requires fingerprint, face, or device PIN verification. Please set up a screen lock in device settings first.",
+                    )
+                )
+                .setPositiveButton(AppLang.tr("ตกลง", "OK"), null)
+                .show()
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    super.onAuthenticationSucceeded(result)
+                    onAuthenticated()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    super.onAuthenticationError(errorCode, errString)
+                    val ignored = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                    if (!ignored && errString.isNotBlank()) {
+                        toast(AppLang.tr("ยืนยันตัวตนไม่สำเร็จ: $errString", "Verification failed: $errString"))
+                    }
+                }
+            },
+        )
+        val builder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(AppLang.tr("ยอมรับคำขอจับคู่ · $peerName", "Approve Pair Request · $peerName"))
+            .setSubtitle(AppLang.tr("ยืนยันรหัส SAS: $sas", "Verify SAS: $sas"))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setAllowedAuthenticators(authenticators)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setDeviceCredentialAllowed(true)
+        }
+        prompt.authenticate(builder.build())
+    }
+
+    private fun renderPairRequestsFromCache() {
+        if (!::pairRequestsContainer.isInitialized || !::pairRequestsSectionLabel.isInitialized) return
+        pairRequestsContainer.removeAllViews()
+        if (cachedPairRequests.isEmpty()) {
+            pairRequestsSectionLabel.visibility = View.GONE
+            pairRequestsContainer.visibility = View.GONE
+            return
+        }
+        pairRequestsSectionLabel.visibility = View.VISIBLE
+        pairRequestsContainer.visibility = View.VISIBLE
+        pairRequestsSectionLabel.text = AppLang.tr(
+            "คำขอจับคู่ (${cachedPairRequests.size})",
+            "Pair Requests (${cachedPairRequests.size})",
+        )
+        for (req in cachedPairRequests) {
+            val card = makeCard().apply {
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+            }
+            val titleTv = TextView(this).apply {
+                text = req.peerName.ifBlank { AppLang.tr("ผู้ขอจับคู่", "Pair requester") }
+                textSize = 15f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(COL_TEXT)
+            }
+            val fpShort = if (req.peerFingerprint.length >= 16) {
+                "${req.peerFingerprint.take(8)}…${req.peerFingerprint.takeLast(8)}"
+            } else {
+                req.peerFingerprint
+            }
+            val metaTv = TextView(this).apply {
+                text = AppLang.tr("FP: $fpShort", "FP: $fpShort")
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(COL_SUBTEXT)
+            }
+            val sasTv = TextView(this).apply {
+                text = "SAS ${req.sas}"
+                textSize = 18f
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setTextColor(COL_EMERALD)
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            card.addView(titleTv)
+            card.addView(metaTv)
+            card.addView(sasTv)
+            if (req.note.isNotBlank()) {
+                val noteTv = TextView(this).apply {
+                    text = req.note
+                    textSize = 12.5f
+                    setTextColor(COL_TEXT)
+                    setPadding(0, 0, 0, dp(6))
+                }
+                card.addView(noteTv)
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            val rejectBtn = makeActionButton(AppLang.tr("ปฏิเสธ", "Reject"), COL_SURFACE_ALT, COL_DANGER).apply {
+                textSize = 12.5f
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener {
+                    val handle = TalkEngineManager.engineHandle
+                    if (handle == 0L) return@setOnClickListener
+                    worker.execute {
+                        NativeTalkBridge.nativeRejectPairRequest(handle, req.peerFingerprint)
+                        runOnUiThread {
+                            refreshPairRequestsAsync()
+                            refreshPairRequestStatusAsync()
+                            toast(AppLang.tr("ปฏิเสธคำขอจับคู่แล้ว", "Pair request rejected"))
+                        }
+                    }
+                }
+            }
+            val acceptBtn = makeActionButton(AppLang.tr("ยอมรับ", "Accept"), COL_EMERALD, COL_BG).apply {
+                textSize = 12.5f
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    authenticateForPairAccept(req.peerName, req.sas) {
+                        val handle = TalkEngineManager.engineHandle
+                        if (handle == 0L) return@authenticateForPairAccept
+                        worker.execute {
+                            val res = NativeTalkBridge.parseObjectEnvelope(
+                                NativeTalkBridge.nativeAcceptPairRequest(handle, req.peerFingerprint, null)
+                            )
+                            runOnUiThread {
+                                when (res) {
+                                    is NativeTalkBridge.JniResult.Ok -> {
+                                        val notified = res.data.optBoolean("notified", false)
+                                        val msg = if (notified) {
+                                            AppLang.tr("ยอมรับ ${req.peerName} และแจ้งอีกฝ่ายแล้ว", "Approved ${req.peerName} and notified peer")
+                                        } else {
+                                            AppLang.tr("ยอมรับ ${req.peerName} แล้ว (อีกฝ่ายออฟไลน์)", "Approved ${req.peerName} (peer offline)")
+                                        }
+                                        toast(msg)
+                                        refreshPairRequestsAsync()
+                                        refreshPairRequestStatusAsync()
+                                        refreshContactsAsync()
+                                    }
+                                    is NativeTalkBridge.JniResult.Err -> {
+                                        toast(AppLang.tr("ยอมรับคำขอไม่สำเร็จ: ${res.error}", "Failed to accept: ${res.error}"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            row.addView(rejectBtn)
+            row.addView(acceptBtn)
+            card.addView(row)
+            pairRequestsContainer.addView(card)
         }
     }
 
@@ -2756,18 +3141,41 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(10) }
         }
         container.addView(aliasInput)
 
-        val saveFriendBtn = Button(this).apply {
-            text = AppLang.tr("บันทึกเพื่อน", "Save Friend")
+        val noteInput = makeEditText(AppLang.tr("ข้อความทักทายสั้นๆ (ไม่บังคับ, ≤120 ตัวอักษร)", "Short greeting note (optional, ≤120 chars)")).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(14) }
+        }
+        container.addView(noteInput)
+
+        val sendPairReqBtn = Button(this).apply {
+            text = AppLang.tr("📨 บันทึก & ส่งคำขอจับคู่ 1 ทาง", "📨 Save & Send 1-Way Request")
             isAllCaps = false
-            textSize = 15f
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COL_BG)
+            background = cardDrawable(COL_ACCENT, COL_ACCENT, 12)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+        container.addView(sendPairReqBtn)
+
+        val saveFriendBtn = Button(this).apply {
+            text = AppLang.tr("💾 บันทึกเพื่อนอย่างเดียว (QR 2 ทาง)", "💾 Save Contact Only (2-Way QR)")
+            isAllCaps = false
+            textSize = 13.5f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COL_BG)
             background = cardDrawable(COL_EMERALD, COL_EMERALD, 12)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setPadding(dp(16), dp(11), dp(16), dp(11))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2834,6 +3242,63 @@ class MainActivity : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this)
             .setView(scroll)
             .create()
+
+        sendPairReqBtn.setOnClickListener {
+            val code = echo1Input.text.toString().trim()
+            val alias = aliasInput.text.toString().trim().ifEmpty { null }
+            val note = noteInput.text.toString().trim().take(120).ifEmpty { null }
+            if (code.isEmpty()) {
+                toast(AppLang.tr("กรุณาสแกน QR หรือวางโค้ด ECHO1. ก่อน", "Please scan a QR or paste an ECHO1. code first"))
+                return@setOnClickListener
+            }
+            val handle = TalkEngineManager.engineHandle
+            if (handle == 0L) {
+                toast(AppLang.tr("ระบบยังไม่พร้อมใช้งาน", "Engine not ready yet"))
+                return@setOnClickListener
+            }
+            sendPairReqBtn.isEnabled = false
+            saveFriendBtn.isEnabled = false
+            worker.execute {
+                val res = NativeTalkBridge.parseObjectEnvelope(
+                    NativeTalkBridge.nativeSendPairRequest(handle, code, alias, note)
+                )
+                runOnUiThread {
+                    sendPairReqBtn.isEnabled = true
+                    saveFriendBtn.isEnabled = true
+                    when (res) {
+                        is NativeTalkBridge.JniResult.Ok -> {
+                            val status = res.data.optString("status", "")
+                            val sas = res.data.optString("sas", "")
+                            val peerName = res.data.optString("peerName", "")
+                            if (status == "pending" || status == "already_paired") {
+                                dialog.dismiss()
+                                refreshContactsAsync()
+                                val title = if (status == "already_paired") {
+                                    AppLang.tr("จับคู่กันแล้ว · $peerName", "Already Paired · $peerName")
+                                } else {
+                                    AppLang.tr("ส่งคำขอจับคู่แล้ว · $peerName", "Pair Request Sent · $peerName")
+                                }
+                                AlertDialog.Builder(this)
+                                    .setTitle(title)
+                                    .setMessage(
+                                        AppLang.tr(
+                                            "กรุณาเทียบรหัสยืนยันตัวตน (SAS) กับปลายทางก่อนกดรับ:\n\nSAS: $sas",
+                                            "Compare this verification code (SAS) with your peer before they approve:\n\nSAS: $sas",
+                                        )
+                                    )
+                                    .setPositiveButton(AppLang.tr("ตกลง", "OK"), null)
+                                    .show()
+                            } else {
+                                toast(AppLang.tr("ปลายทางกล่องคำขอเต็ม ($status)", "Peer request inbox full ($status)"))
+                            }
+                        }
+                        is NativeTalkBridge.JniResult.Err -> {
+                            toast(AppLang.tr("ส่งคำขอไม่สำเร็จ: ${res.error}", "Failed to send request: ${res.error}"))
+                        }
+                    }
+                }
+            }
+        }
 
         saveFriendBtn.setOnClickListener {
             val code = echo1Input.text.toString().trim()
@@ -3058,6 +3523,7 @@ class MainActivity : AppCompatActivity() {
         btnRow.addView(shareBtn)
         mainQrCard.addView(btnRow)
         col.addView(mainQrCard)
+        col.addView(buildPairRequestModeCard())
 
         // Collapsible "🔑 รายละเอียดคีย์ตัวตน (Key Details)" Card (Identity only)
         val keyDetailsCard = makeCard()
@@ -3638,6 +4104,7 @@ class MainActivity : AppCompatActivity() {
         soundCard.addView(rbRow)
         soundCard.addView(remoteCtToggleBtn)
         col.addView(soundCard)
+        col.addView(buildPairRequestModeCard())
         col.addView(privacyCard)
 
         // Card 2: การรับสายเบื้องหลังและบูตเครื่อง (All Profiles)

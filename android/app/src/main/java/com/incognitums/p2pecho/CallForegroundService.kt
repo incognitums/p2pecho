@@ -55,6 +55,7 @@ class CallForegroundService : Service() {
         private const val LEGACY_INCOMING_CALL_CHANNEL_ID = "p2pecho_incoming_call"
         const val MESSAGE_CHANNEL_ID = "p2pecho_messages"
         const val MISSED_CALL_CHANNEL_ID = "p2pecho_missed_call"
+        const val PAIR_REQUEST_CHANNEL_ID = "p2pecho_pair_requests"
 
         private const val FOREGROUND_NOTIF_ID = 3001
         const val INCOMING_CALL_NOTIF_ID = 3002
@@ -492,6 +493,123 @@ class CallForegroundService : Service() {
                 setShowBadge(true)
             }
             nm.createNotificationChannel(missedCallChannel)
+
+            // 6) One-Way Pair Requests Channel
+            val pairReqChannel = NotificationChannel(
+                PAIR_REQUEST_CHANNEL_ID,
+                AppLang.tr("คำขอจับคู่เพื่อน", "Pair Requests"),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = AppLang.tr(
+                    "แจ้งเตือนเมื่อมีคำขอจับคู่ 1 ทางใหม่ หรือเพื่อนตอบรับคำขอ",
+                    "Notifications for incoming one-way pair requests and acceptances",
+                )
+                setShowBadge(true)
+            }
+            nm.createNotificationChannel(pairReqChannel)
+        }
+
+        fun showPairRequestNotification(
+            context: Context,
+            peerName: String,
+            peerFingerprint: String,
+            sas: String,
+            note: String,
+        ) {
+            val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, peerFingerprint) ||
+                PeerPrefs.isPeerMuted(appCtx, peerFingerprint)
+            ) {
+                return
+            }
+            ensureNotificationChannels(appCtx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+            }
+            val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val notifId = 0x6000 or (peerFingerprint.lowercase(Locale.US).hashCode() and 0x0FFF)
+            val pi = PendingIntent.getActivity(
+                appCtx,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notePart = if (note.isNotBlank()) " · ${note.take(40)}" else ""
+            val body = AppLang.tr(
+                "รหัส SAS: $sas$notePart",
+                "SAS: $sas$notePart",
+            )
+            val notif = NotificationCompat.Builder(appCtx, PAIR_REQUEST_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle(
+                    AppLang.tr("📨 คำขอจับคู่จาก $peerName", "📨 Pair request from $peerName")
+                )
+                .setContentText(body)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            try {
+                NotificationManagerCompat.from(appCtx).notify(notifId, notif)
+            } catch (_: SecurityException) {
+            }
+        }
+
+        fun showPairAcceptedNotification(
+            context: Context,
+            peerName: String,
+            peerFingerprint: String,
+        ) {
+            val appCtx = context.applicationContext
+            if (PeerPrefs.isPeerBlocked(appCtx, peerFingerprint)) return
+            ensureNotificationChannels(appCtx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+            }
+            val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val notifId = 0x6800 or (peerFingerprint.lowercase(Locale.US).hashCode() and 0x07FF)
+            val pi = PendingIntent.getActivity(
+                appCtx,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(appCtx, PAIR_REQUEST_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle(
+                    AppLang.tr("✅ $peerName ยอมรับคำขอจับคู่แล้ว", "✅ $peerName accepted your pair request")
+                )
+                .setContentText(
+                    AppLang.tr("พร้อมโทรและแชทแบบเข้ารหัส PQ-Hybrid", "Ready for PQ-Hybrid calls and chat")
+                )
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            try {
+                NotificationManagerCompat.from(appCtx).notify(notifId, notif)
+            } catch (_: SecurityException) {
+            }
         }
 
         fun startIncomingAlert(context: Context, profileId: String? = null) {

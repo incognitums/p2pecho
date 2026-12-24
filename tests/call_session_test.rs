@@ -472,6 +472,9 @@ async fn test_legacy_v053_ring_without_early_media_compat() {
         let mut prepared = match incoming {
             IncomingSessionKind::Call(c) => c,
             IncomingSessionKind::Direct(_) => panic!("expected incoming call"),
+            IncomingSessionKind::PairRequest(_) | IncomingSessionKind::PairAccepted { .. } => {
+                panic!("expected incoming call, got pair frame")
+            }
         };
         assert!(!prepared.caller_supports_early_media());
 

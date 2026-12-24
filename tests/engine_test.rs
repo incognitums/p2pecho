@@ -902,3 +902,233 @@ fn test_caller_tune_file_validation() {
     drop(engine);
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn test_pair_request_rejected_when_mode_off() {
+    let base = temp_engine_dir("pair_off");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("alice");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob");
+    let _ = alice.init_identity("Alice", None).expect("alice init");
+    let bob_id: Value = serde_json::from_str(&bob.init_identity("Bob", None).expect("bob init")).unwrap();
+    let bob_echo1 = bob_id["echo1"].as_str().unwrap();
+
+    bob.start_listen().expect("bob listen");
+    // Default mode is Off (fail-closed)
+    let status: Value = serde_json::from_str(&bob.get_pair_request_status_json().unwrap()).unwrap();
+    assert_eq!(status["mode"], "off");
+
+    let res = alice.send_pair_request(bob_echo1, Some("Bob"), Some("Hi"));
+    assert!(res.is_err(), "pair request must fail when responder mode is off");
+
+    let bob_pending: Value = serde_json::from_str(&bob.list_pair_requests_json().unwrap()).unwrap();
+    assert_eq!(bob_pending.as_array().unwrap().len(), 0);
+    let alice_contacts: Value = serde_json::from_str(&alice.list_contacts_json().unwrap()).unwrap();
+    assert_eq!(alice_contacts.as_array().unwrap().len(), 0);
+
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_pair_request_wrong_psk_and_unpaired_call_rejected() {
+    let base = temp_engine_dir("pair_wrong_psk");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("alice");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob");
+    let _ = alice.init_identity("Alice", None).expect("alice init");
+    let bob_id: Value = serde_json::from_str(&bob.init_identity("Bob", None).expect("bob init")).unwrap();
+    let bob_echo1 = bob_id["echo1"].as_str().unwrap();
+
+    bob.set_pair_request_mode("always", 0).expect("set always");
+    bob.start_listen().expect("bob listen");
+
+    // (a) Wrong PSK pair request must fail
+    let mut bad_bundle = p2pecho::PairingBundle::decode(bob_echo1).unwrap();
+    bad_bundle.psk[0] ^= 0xFF;
+    let bad_echo1 = bad_bundle.encode().unwrap();
+    assert!(alice.send_pair_request(&bad_echo1, None, Some("hi")).is_err());
+
+    // (b) Unpaired direct text / call must be rejected even when mode is always
+    alice.pair_add(bob_echo1, Some("Bob")).expect("alice adds bob locally only");
+    assert!(alice.dial_contact("Bob").is_err(), "unpaired call must be rejected");
+    let bob_pending: Value = serde_json::from_str(&bob.list_pair_requests_json().unwrap()).unwrap();
+    assert_eq!(bob_pending.as_array().unwrap().len(), 0);
+
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_oneway_pair_request_sas_match_accept_and_bidirectional_call_chat() {
+    let base = temp_engine_dir("pair_oneway_e2e");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("alice");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob");
+    let alice_id: Value = serde_json::from_str(&alice.init_identity("อลิซ", None).expect("alice init")).unwrap();
+    let bob_id: Value = serde_json::from_str(&bob.init_identity("บ็อบ", None).expect("bob init")).unwrap();
+    let alice_fp = alice_id["fingerprint"].as_str().unwrap();
+    let bob_echo1 = bob_id["echo1"].as_str().unwrap();
+
+    alice.start_listen().expect("alice listen");
+    bob.start_listen().expect("bob listen");
+    let st: Value = serde_json::from_str(&bob.set_pair_request_mode("window", 600).unwrap()).unwrap();
+    assert_eq!(st["mode"], "window");
+
+    let send_res: Value = serde_json::from_str(
+        &alice
+            .send_pair_request(bob_echo1, Some("บ็อบ"), Some("สวัสดีจากอลิซ 👋"))
+            .expect("send_pair_request"),
+    )
+    .unwrap();
+    assert_eq!(send_res["status"], "pending");
+    let alice_sas = send_res["sas"].as_str().unwrap().to_string();
+
+    // Verify encrypted magic prefix on Bob's disk
+    let pr_bytes = fs::read(bob_dir.join("pair_requests.json")).expect("read pair_requests.json");
+    assert!(pr_bytes.starts_with(b"P2PECHO_PR1\x01"));
+
+    let bob_ev = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::PairRequestReceived { .. })
+    });
+    let bob_sas = match bob_ev {
+        EngineEvent::PairRequestReceived {
+            peer_fingerprint,
+            sas,
+            note,
+            ..
+        } => {
+            assert_eq!(peer_fingerprint, alice_fp);
+            assert_eq!(note, "สวัสดีจากอลิซ 👋");
+            sas
+        }
+        other => panic!("expected PairRequestReceived, got {:?}", other),
+    };
+    assert_eq!(alice_sas, bob_sas, "6-digit SAS must match on both peers");
+
+    let acc: Value = serde_json::from_str(&bob.accept_pair_request(alice_fp, Some("อลิซ")).unwrap()).unwrap();
+    assert_eq!(acc["peerFingerprint"], alice_fp);
+
+    let alice_ev = poll_until_event(&alice, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::PairRequestAccepted { .. })
+    });
+    assert!(matches!(alice_ev, EngineEvent::PairRequestAccepted { .. }));
+
+    // Bidirectional DirectText
+    alice.send_direct_text("บ็อบ", "ping A->B").expect("A->B dm");
+    let _ = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::DirectMessage { text, .. } if text == "ping A->B")
+    });
+    bob.send_direct_text("อลิซ", "pong B->A").expect("B->A dm");
+    let _ = poll_until_event(&alice, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::DirectMessage { text, .. } if text == "pong B->A")
+    });
+
+    // Voice call connected
+    let dial_handle = std::thread::spawn(move || {
+        alice.dial_contact("บ็อบ").expect("alice dial bob");
+        alice
+    });
+    let _ = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::IncomingCall { .. })
+    });
+    bob.accept_incoming().expect("bob accept");
+    let alice = dial_handle.join().unwrap();
+    let _ = poll_until_event(&alice, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::Connected { .. })
+    });
+    alice.hangup().expect("hangup");
+
+    alice.stop_listen();
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_pair_request_reject_and_spoofed_fingerprint_blocked() {
+    let base = temp_engine_dir("pair_reject_spoof");
+    let alice_dir = base.join("alice");
+    let bob_dir = base.join("bob");
+    let charlie_dir = base.join("charlie");
+
+    let alice = TalkEngine::new(alice_dir.clone()).expect("alice");
+    let bob = TalkEngine::new(bob_dir.clone()).expect("bob");
+    let charlie = TalkEngine::new(charlie_dir.clone()).expect("charlie");
+    let alice_id: Value = serde_json::from_str(&alice.init_identity("Alice", None).unwrap()).unwrap();
+    let bob_id: Value = serde_json::from_str(&bob.init_identity("Bob", None).unwrap()).unwrap();
+    let charlie_id: Value = serde_json::from_str(&charlie.init_identity("Charlie", None).unwrap()).unwrap();
+
+    let alice_fp = alice_id["fingerprint"].as_str().unwrap();
+    let bob_echo1 = bob_id["echo1"].as_str().unwrap();
+    let charlie_echo1 = charlie_id["echo1"].as_str().unwrap().to_string();
+
+    bob.set_pair_request_mode("always", 0).expect("set always");
+    bob.start_listen().expect("bob listen");
+
+    // (a) Spoofed PairRequest carrying Charlie's echo1 over Alice's identity handshake
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let spoof_res: Result<(), String> = rt.block_on(async {
+        let bob_bundle = p2pecho::PairingBundle::decode(bob_echo1).unwrap();
+        let alice_stored = p2pecho::StoredIdentity::load_from_state_dir(&alice_dir, None).unwrap();
+        let ep = p2pecho::TalkEndpoint::bind_with_secret_key(alice_stored.iroh_secret_key())
+            .await
+            .map_err(|e| e.to_string())?;
+        let conn = ep.connect(bob_bundle.iroh_endpoint_addr().unwrap()).await.map_err(|e| e.to_string())?;
+        let mut ctrl = conn.open_control_stream().await.map_err(|e| e.to_string())?;
+        let hs = p2pecho::PqHandshakeInitiator::new(
+            alice_stored.identity_keypair(),
+            bob_bundle.peer_fingerprint,
+            bob_bundle.psk,
+        ).map_err(|e| e.to_string())?;
+        p2pecho::write_frame(&mut ctrl, p2pecho::FrameType::HsInit, &hs.init_message().encode()).await.map_err(|e| e.to_string())?;
+        let resp = p2pecho::read_frame(&mut ctrl).await.map_err(|e| e.to_string())?;
+        let resp_msg = p2pecho::pq_crypto::HsRespMessage::decode(&resp.payload).map_err(|e| e.to_string())?;
+        let mut cipher = hs.finish(&resp_msg).map_err(|e| e.to_string())?;
+        let spoof_payload = serde_json::to_vec(&p2pecho::PairRequestPayload {
+            echo1: charlie_echo1,
+            note: "spoof".to_string(),
+        }).unwrap();
+        let ct = cipher.encrypt_stream_payload(p2pecho::FrameType::PairRequest.as_u8(), &spoof_payload).unwrap();
+        p2pecho::write_frame(&mut ctrl, p2pecho::FrameType::PairRequest, &ct).await.map_err(|e| e.to_string())?;
+        let _ = ctrl.send.finish();
+        let ack_res = p2pecho::read_frame(&mut ctrl).await;
+        ep.close().await;
+        match ack_res {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    assert!(spoof_res.is_err(), "spoofed echo1 must not receive PairAck");
+    let bob_pending_after_spoof: Value = serde_json::from_str(&bob.list_pair_requests_json().unwrap()).unwrap();
+    assert_eq!(bob_pending_after_spoof.as_array().unwrap().len(), 0);
+
+    // (b) Legitimate request -> reject -> removed from inbox and cannot call
+    let send_res: Value = serde_json::from_str(&alice.send_pair_request(bob_echo1, Some("Bob"), Some("hi")).unwrap()).unwrap();
+    assert_eq!(send_res["status"], "pending");
+    let _ = poll_until_event(&bob, Duration::from_secs(15), |ev| {
+        matches!(ev, EngineEvent::PairRequestReceived { .. })
+    });
+    assert!(bob.reject_pair_request(alice_fp).expect("reject returns true"));
+    let bob_pending: Value = serde_json::from_str(&bob.list_pair_requests_json().unwrap()).unwrap();
+    assert_eq!(bob_pending.as_array().unwrap().len(), 0);
+    assert!(alice.dial_contact("Bob").is_err(), "rejected peer must not be able to call");
+
+    bob.stop_listen();
+    drop(alice);
+    drop(bob);
+    drop(charlie);
+    let _ = fs::remove_dir_all(&base);
+}

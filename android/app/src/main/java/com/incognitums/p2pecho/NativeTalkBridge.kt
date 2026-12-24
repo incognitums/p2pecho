@@ -14,7 +14,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thin JNI wrapper bound 1:1 to the 38 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
+ * Thin JNI wrapper bound 1:1 to the 44 `Java_com_incognitums_p2pecho_NativeTalkBridge_*`
  * symbols exported by `libp2pecho.so` (`src/android_jni.rs`).
  */
 object NativeTalkBridge {
@@ -177,6 +177,40 @@ object NativeTalkBridge {
     @JvmStatic
     external fun nativePopEarlyMediaFrame(handle: Long): ByteArray?
 
+    @JvmStatic
+    external fun nativeSetPairRequestMode(
+        handle: Long,
+        mode: String,
+        durationSecs: Long,
+    ): String
+
+    @JvmStatic
+    external fun nativeGetPairRequestStatusJson(handle: Long): String
+
+    @JvmStatic
+    external fun nativeSendPairRequest(
+        handle: Long,
+        peerEcho1: String,
+        alias: String?,
+        note: String?,
+    ): String
+
+    @JvmStatic
+    external fun nativeListPairRequestsJson(handle: Long): String
+
+    @JvmStatic
+    external fun nativeAcceptPairRequest(
+        handle: Long,
+        peerFingerprint: String,
+        alias: String?,
+    ): String
+
+    @JvmStatic
+    external fun nativeRejectPairRequest(
+        handle: Long,
+        peerFingerprint: String,
+    ): Boolean
+
     sealed class JniResult<out T> {
         data class Ok<T>(val data: T) : JniResult<T>()
         data class Err(val error: String) : JniResult<Nothing>()
@@ -208,6 +242,46 @@ object NativeTalkBridge {
         } catch (e: Exception) {
             JniResult.Err("Malformed JNI JSON array response: ${e.message}")
         }
+    }
+}
+
+data class PendingPairRequestItem(
+    val peerFingerprint: String,
+    val peerName: String,
+    val echo1: String,
+    val note: String,
+    val sas: String,
+    val createdAt: Long,
+    val expiresAt: Long,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): PendingPairRequestItem = PendingPairRequestItem(
+            peerFingerprint = obj.optString("peerFingerprint", ""),
+            peerName = obj.optString("peerName", ""),
+            echo1 = obj.optString("echo1", ""),
+            note = obj.optString("note", ""),
+            sas = obj.optString("sas", ""),
+            createdAt = obj.optLong("createdAt", 0L),
+            expiresAt = obj.optLong("expiresAt", 0L),
+        )
+    }
+}
+
+data class PairRequestStatus(
+    val mode: String,
+    val expiresAt: Long?,
+    val remainingSecs: Long,
+    val pendingCount: Int,
+) {
+    companion object {
+        val OFF = PairRequestStatus(mode = "off", expiresAt = null, remainingSecs = 0L, pendingCount = 0)
+
+        fun fromJson(obj: JSONObject): PairRequestStatus = PairRequestStatus(
+            mode = obj.optString("mode", "off"),
+            expiresAt = if (obj.isNull("expiresAt")) null else obj.optLong("expiresAt", 0L),
+            remainingSecs = obj.optLong("remainingSecs", 0L),
+            pendingCount = obj.optInt("pendingCount", 0),
+        )
     }
 }
 
@@ -419,6 +493,12 @@ object TalkEngineManager {
 
     @Volatile
     var onDialRingingCallback: ((peerName: String, remoteEarlyMedia: Boolean) -> Unit)? = null
+
+    @Volatile
+    var onPairRequestReceivedCallback: ((peerFingerprint: String, peerName: String, note: String, sas: String) -> Unit)? = null
+
+    @Volatile
+    var onPairRequestAcceptedCallback: ((peerFingerprint: String, peerName: String) -> Unit)? = null
 
     private val callerTuneExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "p2pecho-caller-tune").apply { isDaemon = true }
@@ -692,6 +772,28 @@ object TalkEngineManager {
                                 val remoteEarly = ev.optBoolean("remoteEarlyMedia", false)
                                 onDialRingingCallback?.let { cb ->
                                     mainHandler.post { cb.invoke(peerName, remoteEarly) }
+                                }
+                                continue
+                            }
+                            if (evType == "PairRequestReceived") {
+                                val fp = ev.optString("peerFingerprint", "")
+                                val pName = ev.optString("peerName", "")
+                                val note = ev.optString("note", "")
+                                val sas = ev.optString("sas", "")
+                                if (!PeerPrefs.isPeerBlocked(appCtx, fp)) {
+                                    CallForegroundService.showPairRequestNotification(appCtx, pName, fp, sas, note)
+                                    onPairRequestReceivedCallback?.let { cb ->
+                                        mainHandler.post { cb.invoke(fp, pName, note, sas) }
+                                    }
+                                }
+                                continue
+                            }
+                            if (evType == "PairRequestAccepted") {
+                                val fp = ev.optString("peerFingerprint", "")
+                                val pName = ev.optString("peerName", "")
+                                CallForegroundService.showPairAcceptedNotification(appCtx, pName, fp)
+                                onPairRequestAcceptedCallback?.let { cb ->
+                                    mainHandler.post { cb.invoke(fp, pName) }
                                 }
                                 continue
                             }

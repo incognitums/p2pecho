@@ -15,6 +15,14 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum plaintext chunk size for streaming file transfers (`64 KiB`).
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Maximum UTF-8 codepoints allowed in a one-way pair request greeting note.
+pub const MAX_PAIR_NOTE_CHARS: usize = 120;
+
+/// Truncates a note string safely by UTF-8 codepoint boundary to `MAX_PAIR_NOTE_CHARS`.
+pub fn clamp_pair_note(note: &str) -> String {
+    note.trim().chars().take(MAX_PAIR_NOTE_CHARS).collect()
+}
+
 /// Control stream frame type identifiers (`docs/spec.md §4.1`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +51,12 @@ pub enum FrameType {
     FileEnd = 0x0B,
     /// `0x0C`: Direct silent PQ-Hybrid delivery/transfer acknowledgement.
     DirectAck = 0x0C,
+    /// `0x0D`: Encrypted one-way pairing request sent after `HsResp`.
+    PairRequest = 0x0D,
+    /// `0x0E`: Encrypted acknowledgement from responder (`status` + `sas`).
+    PairAck = 0x0E,
+    /// `0x0F`: Encrypted acceptance callback from accepter back to requester.
+    PairAccepted = 0x0F,
     /// `0x20`: Keep-alive / RTT probe request.
     Ping = 0x20,
     /// `0x21`: Keep-alive / RTT probe response.
@@ -65,6 +79,9 @@ impl FrameType {
             0x0A => Ok(Self::FileChunk),
             0x0B => Ok(Self::FileEnd),
             0x0C => Ok(Self::DirectAck),
+            0x0D => Ok(Self::PairRequest),
+            0x0E => Ok(Self::PairAck),
+            0x0F => Ok(Self::PairAccepted),
             0x20 => Ok(Self::Ping),
             0x21 => Ok(Self::Pong),
             other => Err(WireError::UnknownFrameType(other)),
@@ -116,6 +133,33 @@ pub struct DirectAckPayload {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Encrypted payload for `FrameType::PairRequest` (`0x0D`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRequestPayload {
+    pub echo1: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Encrypted acknowledgement payload for `FrameType::PairAck` (`0x0E`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairAckPayload {
+    /// One of: "pending", "already_paired", "queue_full".
+    pub status: String,
+    /// Deterministic 6-digit SAS formatted as "XXX-XXX".
+    pub sas: String,
+}
+
+/// Encrypted acceptance callback payload for `FrameType::PairAccepted` (`0x0F`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairAcceptedPayload {
+    pub accepter_name: String,
+    pub accepter_fingerprint: String,
 }
 
 /// A decoded control stream frame.

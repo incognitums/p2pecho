@@ -1,10 +1,13 @@
 //! Out-of-band `ECHO1.` pairing bundle encoding/decoding and compact terminal QR rendering.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hkdf::Hkdf;
 use iroh::{EndpointAddr, EndpointId};
 use qrcode::{Color, EcLevel, QrCode};
+use sha2::Sha256;
 use std::fmt;
 use std::net::SocketAddr;
+use zeroize::Zeroizing;
 
 /// Human-readable URI prefix for `p2pecho` v1 pairing bundles.
 pub const PAIRING_PREFIX: &str = "ECHO1.";
@@ -294,4 +297,31 @@ pub fn render_terminal_qr(data: &str) -> Result<String, PairingError> {
         y += 2;
     }
     Ok(out)
+}
+
+/// Computes a deterministic, order-independent 6-digit Short Authentication String (`"XXX-XXX"`)
+/// from both peers' hybrid identity fingerprints and `pairing_psk` values using HKDF-SHA256.
+pub fn compute_pair_sas(
+    fp_a: &[u8; 32],
+    psk_a: &[u8; 32],
+    fp_b: &[u8; 32],
+    psk_b: &[u8; 32],
+) -> String {
+    let ((low_fp, low_psk), (high_fp, high_psk)) = if fp_a <= fp_b {
+        ((fp_a, psk_a), (fp_b, psk_b))
+    } else {
+        ((fp_b, psk_b), (fp_a, psk_a))
+    };
+    let mut ikm = Zeroizing::new([0u8; 128]);
+    ikm[0..32].copy_from_slice(low_fp);
+    ikm[32..64].copy_from_slice(low_psk);
+    ikm[64..96].copy_from_slice(high_fp);
+    ikm[96..128].copy_from_slice(high_psk);
+
+    let hk = Hkdf::<Sha256>::new(Some(b"p2pecho-pair-sas-v1"), &*ikm);
+    let mut okm = [0u8; 4];
+    hk.expand(b"sas-6-digit", &mut okm)
+        .expect("4-byte HKDF-SHA256 output length is always valid");
+    let code = u32::from_be_bytes(okm) % 1_000_000;
+    format!("{:03}-{:03}", code / 1000, code % 1000)
 }

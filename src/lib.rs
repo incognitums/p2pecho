@@ -41,7 +41,8 @@ pub use jitter::{
     DEFAULT_OPUS_BITRATE_BPS, DEFAULT_SAMPLE_RATE_HZ, DEFAULT_TARGET_DELAY_FRAMES,
 };
 pub use pairing::{
-    render_terminal_qr, PairingBundle, PairingError, PAIRING_PREFIX, PAIRING_VERSION,
+    compute_pair_sas, render_terminal_qr, PairingBundle, PairingError, PAIRING_PREFIX,
+    PAIRING_VERSION,
 };
 pub use pq_crypto::{
     CryptoError, HybridSignature, IdentityKeypair, IdentityPublicKey, PqHandshakeInitiator,
@@ -50,14 +51,16 @@ pub use pq_crypto::{
 };
 pub use storage::{
     default_state_dir, ensure_state_dir, export_encrypted_backup, export_encrypted_backup_to_file,
-    import_encrypted_backup, BackupSummary, ContactRecord, ContactStore, StorageError,
-    StoredIdentity,
+    import_encrypted_backup, BackupSummary, ContactRecord, ContactStore, PendingPairRequest,
+    PendingPairStore, StorageError, StoredIdentity, MAX_PENDING_PAIR_REQUESTS,
+    PAIR_REQUEST_TTL_SECS,
 };
 pub use transport::{
     QuicBiStream, RouteKind, RouteStatus, TalkConnection, TalkEndpoint, TalkIncoming,
     TransportError, DEFAULT_QUIC_ACCEPT_TIMEOUT, P2PECHO_ALPN,
 };
 pub use wire::{
-    read_frame, write_frame, DirectAckPayload, DirectTextPayload, FileEndPayload,
-    FileStartPayload, Frame, FrameType, WireError, FILE_CHUNK_SIZE, MAX_FRAME_BYTES,
+    clamp_pair_note, read_frame, write_frame, DirectAckPayload, DirectTextPayload,
+    FileEndPayload, FileStartPayload, Frame, FrameType, PairAcceptedPayload, PairAckPayload,
+    PairRequestPayload, WireError, FILE_CHUNK_SIZE, MAX_FRAME_BYTES, MAX_PAIR_NOTE_CHARS,
 };

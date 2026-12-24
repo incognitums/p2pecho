@@ -746,3 +746,111 @@ pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativePopEa
     }))
     .unwrap_or(ptr::null_mut())
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSetPairRequestMode(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    mode: JString<'_>,
+    duration_secs: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let mode_str = read_jstring_req(env, &mode, "mode")?;
+        let dur = if duration_secs <= 0 {
+            0u64
+        } else {
+            duration_secs as u64
+        };
+        let raw = engine.set_pair_request_mode(&mode_str, dur)?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeGetPairRequestStatusJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let raw = engine.get_pair_request_status_json()?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeSendPairRequest(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_echo1: JString<'_>,
+    alias: JString<'_>,
+    note: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let echo1 = read_jstring_req(env, &peer_echo1, "peerEcho1")?;
+        let alias_opt = read_jstring_opt(env, &alias)?;
+        let note_opt = read_jstring_opt(env, &note)?;
+        let raw = engine.send_pair_request(&echo1, alias_opt.as_deref(), note_opt.as_deref())?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeListPairRequestsJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_string_call(&mut env, |_env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let raw = engine.list_pair_requests_json()?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeAcceptPairRequest(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fingerprint: JString<'_>,
+    alias: JString<'_>,
+) -> jstring {
+    guard_string_call(&mut env, |env| {
+        let engine = unsafe { engine_ref(handle)? };
+        let fp = read_jstring_req(env, &peer_fingerprint, "peerFingerprint")?;
+        let alias_opt = read_jstring_opt(env, &alias)?;
+        let raw = engine.accept_pair_request(&fp, alias_opt.as_deref())?;
+        Ok(json_ok_raw(&raw))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_incognitums_p2pecho_NativeTalkBridge_nativeRejectPairRequest(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    peer_fingerprint: JString<'_>,
+) -> jboolean {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let engine = match unsafe { engine_ref(handle) } {
+            Ok(e) => e,
+            Err(_) => return 0,
+        };
+        let mut env_mut = env;
+        let fp = match read_jstring_req(&mut env_mut, &peer_fingerprint, "peerFingerprint") {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        match engine.reject_pair_request(&fp) {
+            Ok(true) => JNI_TRUE,
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
+}

@@ -13,7 +13,11 @@ use crate::storage::{ContactRecord, ContactStore, StorageError, StoredIdentity};
 use crate::transport::{
     QuicBiStream, RouteStatus, TalkConnection, TalkEndpoint, TransportError,
 };
-use crate::wire::{read_frame, write_frame, DirectAckPayload, FrameType, WireError};
+use crate::pairing::{compute_pair_sas, PairingBundle};
+use crate::wire::{
+    clamp_pair_note, read_frame, write_frame, DirectAckPayload, FrameType, PairAcceptedPayload,
+    PairAckPayload, PairRequestPayload, WireError,
+};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -602,10 +606,47 @@ impl PreparedDirectSession {
     }
 }
 
-/// Demultiplexed post-handshake incoming connection: either a ringing voice call or a silent direct message/file.
+/// Authenticated incoming one-way pair request awaiting acceptance or rejection.
+pub struct PreparedPairRequest {
+    pub conn: TalkConnection,
+    pub ctrl: QuicBiStream,
+    pub cipher: SessionCipher,
+    pub peer_fingerprint: [u8; 32],
+    pub peer_name: String,
+    pub echo1: String,
+    pub note: String,
+    pub sas: String,
+}
+
+impl PreparedPairRequest {
+    /// Encrypts and sends `FrameType::PairAck` with the given `status` and computed `sas`,
+    /// then finishes the outbound control stream.
+    pub async fn send_ack(mut self, status: &str) -> Result<(), CallError> {
+        let ack = PairAckPayload {
+            status: status.to_string(),
+            sas: self.sas.clone(),
+        };
+        let json = serde_json::to_vec(&ack).map_err(|e| CallError::Protocol(e.to_string()))?;
+        let ct = self
+            .cipher
+            .encrypt_stream_payload(FrameType::PairAck.as_u8(), &json)?;
+        write_frame(&mut self.ctrl, FrameType::PairAck, &ct).await?;
+        let _ = self.ctrl.send.finish();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = &self.conn;
+        Ok(())
+    }
+}
+
+/// Demultiplexed post-handshake incoming connection: call, direct message/file, or one-way pair signaling.
 pub enum IncomingSessionKind {
     Call(PreparedIncomingCall),
     Direct(PreparedDirectSession),
+    PairRequest(PreparedPairRequest),
+    PairAccepted {
+        peer_fingerprint: [u8; 32],
+        peer_name: String,
+    },
 }
 
 /// Outbound PQ-Hybrid authenticated stream for direct text/file delivery.
@@ -662,13 +703,25 @@ impl CallSession {
     }
 
     /// Completes the PQ-Hybrid handshake and first-frame dispatch on an already accepted
-    /// [`TalkConnection`], bounded by [`DEFAULT_INCOMING_HANDSHAKE_TIMEOUT`].
+    /// [`TalkConnection`], rejecting unpaired callers before `HsResp`.
     pub async fn prepare_incoming_from_conn(
         conn: TalkConnection,
         local_identity: &StoredIdentity,
         contacts: &ContactStore,
     ) -> Result<IncomingSessionKind, CallError> {
-        let (ctrl, cipher, peer_pk, peer_fp, contact, first_frame) = tokio::time::timeout(
+        Self::prepare_incoming_from_conn_with_options(conn, local_identity, contacts, false).await
+    }
+
+    /// Completes the PQ-Hybrid handshake and first-frame dispatch on an already accepted
+    /// [`TalkConnection`], optionally allowing unpaired peers to submit `FrameType::PairRequest`
+    /// only when `allow_pair_requests` is `true`.
+    pub async fn prepare_incoming_from_conn_with_options(
+        conn: TalkConnection,
+        local_identity: &StoredIdentity,
+        contacts: &ContactStore,
+        allow_pair_requests: bool,
+    ) -> Result<IncomingSessionKind, CallError> {
+        let (ctrl, cipher, peer_pk, peer_fp, contact_opt, first_frame) = tokio::time::timeout(
             DEFAULT_INCOMING_HANDSHAKE_TIMEOUT,
             async {
                 let mut ctrl = conn.accept_control_stream().await?;
@@ -684,9 +737,10 @@ impl CallSession {
                 let peer_pk = init_msg.identity_pk.clone();
                 let peer_fp = peer_pk.fingerprint();
 
-                let contact = contacts
-                    .get_by_fingerprint(&peer_fp)?
-                    .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
+                let contact_opt = contacts.get_by_fingerprint(&peer_fp)?;
+                if contact_opt.is_none() && !allow_pair_requests {
+                    return Err(CallError::UnknownCaller(hex::encode(peer_fp)));
+                }
 
                 let responder = PqHandshakeResponder::new(
                     local_identity.identity_keypair(),
@@ -697,14 +751,98 @@ impl CallSession {
                 write_frame(&mut ctrl, FrameType::HsResp, &resp_msg.encode()).await?;
 
                 let first_frame = read_frame(&mut ctrl).await?;
-                Ok::<_, CallError>((ctrl, cipher, peer_pk, peer_fp, contact, first_frame))
+                Ok::<_, CallError>((ctrl, cipher, peer_pk, peer_fp, contact_opt, first_frame))
             },
         )
         .await
         .map_err(|_| CallError::Protocol("incoming handshake timeout after 10s".to_string()))??;
         let mut cipher = cipher;
+
+        // Strict fail-closed gate: unpaired peers may ONLY send FrameType::PairRequest.
+        if contact_opt.is_none() && first_frame.frame_type != FrameType::PairRequest {
+            return Err(CallError::UnknownCaller(hex::encode(peer_fp)));
+        }
+
         match first_frame.frame_type {
+            FrameType::PairRequest => {
+                let pt = cipher.decrypt_stream_payload(
+                    FrameType::PairRequest.as_u8(),
+                    &first_frame.payload,
+                )?;
+                let payload: PairRequestPayload = serde_json::from_slice(&pt)
+                    .map_err(|e| CallError::Protocol(format!("invalid PairRequest payload: {}", e)))?;
+                let bundle = PairingBundle::decode(&payload.echo1)
+                    .map_err(|e| CallError::Protocol(format!("invalid PairRequest echo1: {}", e)))?;
+                if bundle.peer_fingerprint != peer_fp {
+                    return Err(CallError::Protocol(
+                        "PairRequest echo1 fingerprint mismatch".to_string(),
+                    ));
+                }
+                if peer_fp == local_identity.fingerprint() {
+                    return Err(CallError::Protocol("cannot pair with self".to_string()));
+                }
+                let sas = compute_pair_sas(
+                    &local_identity.fingerprint(),
+                    &*local_identity.pairing_psk,
+                    &peer_fp,
+                    &bundle.psk,
+                );
+                let note = clamp_pair_note(&payload.note);
+                let peer_name = if let Some(ref c) = contact_opt {
+                    c.alias
+                        .clone()
+                        .filter(|a| !a.trim().is_empty())
+                        .unwrap_or_else(|| c.name.clone())
+                } else {
+                    bundle.name.clone()
+                };
+                Ok(IncomingSessionKind::PairRequest(PreparedPairRequest {
+                    conn,
+                    ctrl,
+                    cipher,
+                    peer_fingerprint: peer_fp,
+                    peer_name,
+                    echo1: payload.echo1,
+                    note,
+                    sas,
+                }))
+            }
+            FrameType::PairAccepted => {
+                let contact = contact_opt
+                    .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
+                let pt = cipher.decrypt_stream_payload(
+                    FrameType::PairAccepted.as_u8(),
+                    &first_frame.payload,
+                )?;
+                let payload: PairAcceptedPayload = serde_json::from_slice(&pt)
+                    .map_err(|e| CallError::Protocol(format!("invalid PairAccepted payload: {}", e)))?;
+                if !payload
+                    .accepter_fingerprint
+                    .eq_ignore_ascii_case(&hex::encode(peer_fp))
+                {
+                    return Err(CallError::Protocol(
+                        "PairAccepted fingerprint mismatch".to_string(),
+                    ));
+                }
+                let peer_name = contact
+                    .alias
+                    .clone()
+                    .filter(|a| !a.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if payload.accepter_name.trim().is_empty() {
+                            contact.name.clone()
+                        } else {
+                            payload.accepter_name
+                        }
+                    });
+                Ok(IncomingSessionKind::PairAccepted {
+                    peer_fingerprint: peer_fp,
+                    peer_name,
+                })
+            }
             FrameType::CallCtrl => {
+                let contact = contact_opt
+                    .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
                 let ring_pt = cipher
                     .decrypt_stream_payload(FrameType::CallCtrl.as_u8(), &first_frame.payload)?;
                 let (caller_name, offered_codecs, caller_supports_early_media) =
@@ -742,6 +880,8 @@ impl CallSession {
                 }))
             }
             FrameType::DirectText | FrameType::FileStart => {
+                let contact = contact_opt
+                    .ok_or_else(|| CallError::UnknownCaller(hex::encode(peer_fp)))?;
                 let first_pt = cipher.decrypt_stream_payload(
                     first_frame.frame_type.as_u8(),
                     &first_frame.payload,
@@ -763,6 +903,108 @@ impl CallSession {
         }
     }
 
+    /// Sends a one-way encrypted `PairRequest` to `peer_bundle` over `conn` and verifies the
+    /// responder's `PairAck` 6-digit SAS matches locally computed `compute_pair_sas`.
+    pub async fn send_pair_request(
+        conn: TalkConnection,
+        local_identity: &StoredIdentity,
+        local_direct_addr: Option<String>,
+        peer_bundle: &PairingBundle,
+        note: &str,
+    ) -> Result<PairAckPayload, CallError> {
+        if peer_bundle.peer_fingerprint == local_identity.fingerprint() {
+            return Err(CallError::Protocol("cannot pair with self".to_string()));
+        }
+        let mut ctrl = conn.open_control_stream().await?;
+        let hs = PqHandshakeInitiator::new(
+            local_identity.identity_keypair(),
+            peer_bundle.peer_fingerprint,
+            peer_bundle.psk,
+        )?;
+        write_frame(&mut ctrl, FrameType::HsInit, &hs.init_message().encode()).await?;
+        let resp_frame = read_frame(&mut ctrl).await?;
+        if resp_frame.frame_type != FrameType::HsResp {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsResp,
+                got: resp_frame.frame_type,
+            }));
+        }
+        let resp_msg = HsRespMessage::decode(&resp_frame.payload)?;
+        let mut cipher = hs.finish(&resp_msg)?;
+
+        let my_echo1 = local_identity
+            .pairing_bundle(local_direct_addr)
+            .encode()
+            .map_err(|e| CallError::Protocol(e.to_string()))?;
+        let payload = PairRequestPayload {
+            echo1: my_echo1,
+            note: clamp_pair_note(note),
+        };
+        let req_json =
+            serde_json::to_vec(&payload).map_err(|e| CallError::Protocol(e.to_string()))?;
+        let req_ct = cipher.encrypt_stream_payload(FrameType::PairRequest.as_u8(), &req_json)?;
+        write_frame(&mut ctrl, FrameType::PairRequest, &req_ct).await?;
+        let _ = ctrl.send.finish();
+
+        let ack_frame = read_frame(&mut ctrl).await?;
+        if ack_frame.frame_type != FrameType::PairAck {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::PairAck,
+                got: ack_frame.frame_type,
+            }));
+        }
+        let ack_pt =
+            cipher.decrypt_stream_payload(FrameType::PairAck.as_u8(), &ack_frame.payload)?;
+        let ack: PairAckPayload = serde_json::from_slice(&ack_pt)
+            .map_err(|e| CallError::Protocol(format!("invalid PairAck payload: {}", e)))?;
+
+        let expected_sas = compute_pair_sas(
+            &local_identity.fingerprint(),
+            &*local_identity.pairing_psk,
+            &peer_bundle.peer_fingerprint,
+            &peer_bundle.psk,
+        );
+        if ack.sas != expected_sas {
+            return Err(CallError::Protocol("pair SAS mismatch".to_string()));
+        }
+        Ok(ack)
+    }
+
+    /// Sends a best-effort encrypted `PairAccepted` callback to the requester after acceptance.
+    pub async fn send_pair_accepted(
+        conn: TalkConnection,
+        local_identity: &StoredIdentity,
+        peer_bundle: &PairingBundle,
+    ) -> Result<(), CallError> {
+        let mut ctrl = conn.open_control_stream().await?;
+        let hs = PqHandshakeInitiator::new(
+            local_identity.identity_keypair(),
+            peer_bundle.peer_fingerprint,
+            peer_bundle.psk,
+        )?;
+        write_frame(&mut ctrl, FrameType::HsInit, &hs.init_message().encode()).await?;
+        let resp_frame = read_frame(&mut ctrl).await?;
+        if resp_frame.frame_type != FrameType::HsResp {
+            return Err(CallError::Transport(TransportError::UnexpectedFrame {
+                expected: FrameType::HsResp,
+                got: resp_frame.frame_type,
+            }));
+        }
+        let resp_msg = HsRespMessage::decode(&resp_frame.payload)?;
+        let mut cipher = hs.finish(&resp_msg)?;
+
+        let payload = PairAcceptedPayload {
+            accepter_name: local_identity.display_name.clone(),
+            accepter_fingerprint: hex::encode(local_identity.fingerprint()),
+        };
+        let json = serde_json::to_vec(&payload).map_err(|e| CallError::Protocol(e.to_string()))?;
+        let ct = cipher.encrypt_stream_payload(FrameType::PairAccepted.as_u8(), &json)?;
+        write_frame(&mut ctrl, FrameType::PairAccepted, &ct).await?;
+        let _ = ctrl.send.finish();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
     /// Accepts one incoming QUIC connection, authenticates the caller via PQ-Hybrid handshake
     /// against `contacts`, decrypts `CallControl::Ring`, and returns a [`PreparedIncomingCall`]
     /// ready to be accepted or rejected asynchronously.
@@ -777,6 +1019,11 @@ impl CallSession {
                 "expected incoming call, got direct frame {:?}",
                 direct.first_frame_type()
             ))),
+            IncomingSessionKind::PairRequest(_) | IncomingSessionKind::PairAccepted { .. } => {
+                Err(CallError::Protocol(
+                    "expected incoming call, got pair signaling frame".to_string(),
+                ))
+            }
         }
     }
 
@@ -1398,7 +1645,10 @@ impl CallSession {
                     | FrameType::FileStart
                     | FrameType::FileChunk
                     | FrameType::FileEnd
-                    | FrameType::DirectAck => {}
+                    | FrameType::DirectAck
+                    | FrameType::PairRequest
+                    | FrameType::PairAck
+                    | FrameType::PairAccepted => {}
                 }
             }
         }));

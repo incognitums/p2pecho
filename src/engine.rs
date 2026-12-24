@@ -8,7 +8,7 @@ use crate::chat_store::{self, sanitize_filename, ChatRecord};
 use crate::pairing::PairingBundle;
 use crate::storage::{
     ensure_state_dir, export_encrypted_backup_to_file, import_encrypted_backup, ContactRecord,
-    ContactStore, StoredIdentity,
+    ContactStore, PendingPairRequest, PendingPairStore, StoredIdentity, PAIR_REQUEST_TTL_SECS,
 };
 use crate::transport::TalkEndpoint;
 use crate::wire::{
@@ -110,6 +110,19 @@ pub enum EngineEvent {
     Diagnostic {
         tag: String,
         message: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    PairRequestReceived {
+        peer_fingerprint: String,
+        peer_name: String,
+        note: String,
+        sas: String,
+        expires_at: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    PairRequestAccepted {
+        peer_fingerprint: String,
+        peer_name: String,
     },
 }
 
@@ -215,12 +228,62 @@ struct RelayConfigFile {
     custom_relay_url: Option<String>,
 }
 
+/// Runtime-only gate controlling whether unpaired peers may send one-way `PairRequest`s.
+/// Always defaults to [`PairRequestMode::Off`] (fail-closed) when a `TalkEngine` is created.
+#[derive(Clone, Debug)]
+enum PairRequestMode {
+    Off,
+    Window { expires_at: u64 },
+    Always,
+}
+
+impl PairRequestMode {
+    fn is_open_mut(&mut self, now: u64) -> bool {
+        match *self {
+            Self::Off => false,
+            Self::Always => true,
+            Self::Window { expires_at } => {
+                if now >= expires_at {
+                    *self = Self::Off;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    fn as_status(&mut self, now: u64) -> (&'static str, Option<u64>, u64) {
+        match *self {
+            Self::Off => ("off", None, 0),
+            Self::Always => ("always", None, 0),
+            Self::Window { expires_at } => {
+                if now >= expires_at {
+                    *self = Self::Off;
+                    ("off", None, 0)
+                } else {
+                    ("window", Some(expires_at), expires_at - now)
+                }
+            }
+        }
+    }
+}
+
+fn is_pair_request_mode_open(mode: &Arc<Mutex<PairRequestMode>>) -> bool {
+    let now = now_unix_secs();
+    mode.lock()
+        .map(|mut g| g.is_open_mut(now))
+        .unwrap_or(false)
+}
+
 /// Thread-safe, synchronous facade wrapping `tokio::runtime::Runtime`, `StoredIdentity`,
 /// `ContactStore`, `TalkEndpoint`, active `CallSession`, and a non-blocking `EngineEvent` queue.
 pub struct TalkEngine {
     rt: Runtime,
     state_dir: PathBuf,
     contacts: ContactStore,
+    pending_pairs: PendingPairStore,
+    pair_request_mode: Arc<Mutex<PairRequestMode>>,
     storage_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
     identity: Mutex<Option<StoredIdentity>>,
     endpoint: Mutex<Option<TalkEndpoint>>,
@@ -247,11 +310,14 @@ impl TalkEngine {
             .map_err(|e| format!("failed to build tokio runtime: {}", e))?;
 
         let contacts = ContactStore::from_state_dir(&state_dir);
+        let pending_pairs = PendingPairStore::from_state_dir(&state_dir);
         let initial_relay = load_relay_config(&state_dir);
         Ok(Self {
             rt,
             state_dir,
             contacts,
+            pending_pairs,
+            pair_request_mode: Arc::new(Mutex::new(PairRequestMode::Off)),
             storage_key: Arc::new(RwLock::new(None)),
             identity: Mutex::new(None),
             endpoint: Mutex::new(None),
@@ -277,6 +343,7 @@ impl TalkEngine {
             *guard = key;
         }
         self.contacts.set_storage_key(raw_copy);
+        self.pending_pairs.set_storage_key(raw_copy);
         if let Some(ref mut raw) = raw_copy {
             raw.zeroize();
         }
@@ -492,6 +559,188 @@ impl TalkEngine {
         Ok(false)
     }
 
+    /// Configures the runtime-only receive window for incoming one-way pair requests.
+    /// Accepted modes: `"off"`, `"window"` (clamped to `60..=3600s`, default `600s` if `0`), `"always"`.
+    pub fn set_pair_request_mode(&self, mode: &str, duration_secs: u64) -> Result<String, String> {
+        let now = now_unix_secs();
+        let new_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => PairRequestMode::Off,
+            "always" => PairRequestMode::Always,
+            "window" => {
+                let dur = if duration_secs == 0 {
+                    600
+                } else {
+                    duration_secs.clamp(60, 3600)
+                };
+                PairRequestMode::Window {
+                    expires_at: now.saturating_add(dur),
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid pair request mode '{}' (expected off, window, or always)",
+                    other
+                ));
+            }
+        };
+        {
+            let mut guard = self
+                .pair_request_mode
+                .lock()
+                .map_err(|_| "pair_request_mode lock poisoned")?;
+            *guard = new_mode;
+        }
+        self.get_pair_request_status_json()
+    }
+
+    /// Returns JSON `{"mode":"off"|"window"|"always","expiresAt":<u64|null>,"remainingSecs":<u64>,"pendingCount":<usize>}`.
+    pub fn get_pair_request_status_json(&self) -> Result<String, String> {
+        let now = now_unix_secs();
+        let (mode_str, expires_at, remaining_secs) = {
+            let mut guard = self
+                .pair_request_mode
+                .lock()
+                .map_err(|_| "pair_request_mode lock poisoned")?;
+            guard.as_status(now)
+        };
+        let pending_count = self
+            .pending_pairs
+            .list()
+            .map_err(|e| e.to_string())?
+            .len();
+        Ok(serde_json::json!({
+            "mode": mode_str,
+            "expiresAt": expires_at,
+            "remainingSecs": remaining_secs,
+            "pendingCount": pending_count,
+        })
+        .to_string())
+    }
+
+    /// Sends a one-way verified pair request to `peer_echo1`. Saves the peer into `contacts.json`
+    /// only when the responder returns `"pending"` or `"already_paired"` with a matching 6-digit SAS.
+    pub fn send_pair_request(
+        &self,
+        peer_echo1: &str,
+        alias: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<String, String> {
+        let id = self.require_identity()?;
+        let ep = self.ensure_endpoint(&id)?;
+        let peer_bundle = PairingBundle::decode(peer_echo1).map_err(|e| e.to_string())?;
+        if peer_bundle.peer_fingerprint == id.fingerprint() {
+            return Err("cannot send pair request to yourself".to_string());
+        }
+        let remote_addr = peer_bundle.iroh_endpoint_addr().map_err(|e| e.to_string())?;
+        let local_direct_addr = {
+            let ep_addr = self.rt.block_on(ep.addr());
+            extract_direct_addr(&ep_addr)
+        };
+        let note_str = note.unwrap_or("");
+
+        let ack = self.rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let conn = ep.connect(remote_addr).await.map_err(|e| e.to_string())?;
+                CallSession::send_pair_request(conn, &id, local_direct_addr, &peer_bundle, note_str)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|_| "pair request timed out after 15s".to_string())?
+        })?;
+
+        let peer_fp_hex = hex::encode(peer_bundle.peer_fingerprint);
+        let peer_name = alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| peer_bundle.name.clone());
+
+        if ack.status == "pending" || ack.status == "already_paired" {
+            let record = ContactRecord::from_pairing_bundle(&peer_bundle, alias);
+            self.contacts
+                .add_or_update(record)
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(serde_json::json!({
+            "status": ack.status,
+            "sas": ack.sas,
+            "peerFingerprint": peer_fp_hex,
+            "peerName": peer_name,
+        })
+        .to_string())
+    }
+
+    /// Lists all non-expired pending incoming pair requests as a JSON array.
+    pub fn list_pair_requests_json(&self) -> Result<String, String> {
+        let items = self.pending_pairs.list().map_err(|e| e.to_string())?;
+        serde_json::to_string(&items).map_err(|e| e.to_string())
+    }
+
+    /// Accepts a pending pair request by fingerprint, persists the contact into `contacts.json`,
+    /// removes it from the pending inbox, and sends a best-effort `PairAccepted` callback.
+    pub fn accept_pair_request(
+        &self,
+        peer_fingerprint: &str,
+        alias: Option<&str>,
+    ) -> Result<String, String> {
+        let id = self.require_identity()?;
+        let req = self
+            .pending_pairs
+            .get_by_fingerprint(peer_fingerprint)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "pending pair request not found or expired".to_string())?;
+        let bundle = PairingBundle::decode(&req.echo1).map_err(|e| e.to_string())?;
+        if !hex::encode(bundle.peer_fingerprint).eq_ignore_ascii_case(&req.peer_fingerprint) {
+            return Err("pending pair request fingerprint mismatch".to_string());
+        }
+
+        let record = ContactRecord::from_pairing_bundle(&bundle, alias);
+        let saved_name = record
+            .alias
+            .clone()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| record.name.clone());
+        self.contacts
+            .add_or_update(record)
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .pending_pairs
+            .remove(&req.peer_fingerprint)
+            .map_err(|e| e.to_string())?;
+
+        let notified = match self.ensure_endpoint(&id) {
+            Ok(ep) => match bundle.iroh_endpoint_addr() {
+                Ok(remote_addr) => self.rt.block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                        let conn = ep.connect(remote_addr).await?;
+                        CallSession::send_pair_accepted(conn, &id, &bundle).await
+                    })
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false)
+                }),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+
+        Ok(serde_json::json!({
+            "peerFingerprint": req.peer_fingerprint,
+            "peerName": saved_name,
+            "notified": notified,
+        })
+        .to_string())
+    }
+
+    /// Rejects and deletes a pending incoming pair request without adding the peer to `contacts.json`.
+    pub fn reject_pair_request(&self, peer_fingerprint: &str) -> Result<bool, String> {
+        self.pending_pairs
+            .remove(peer_fingerprint)
+            .map_err(|e| e.to_string())
+    }
+
     /// Starts background listening for incoming `p2pecho/1` calls and silent direct
     /// messages / file transfers on the local `TalkEndpoint`.
     pub fn start_listen(&self) -> Result<(), String> {
@@ -501,6 +750,8 @@ impl TalkEngine {
 
         let state_dir = self.state_dir.clone();
         let contacts = self.contacts.clone();
+        let pending_pairs = self.pending_pairs.clone();
+        let pair_mode = Arc::clone(&self.pair_request_mode);
         let storage_key = Arc::clone(&self.storage_key);
         let events = Arc::clone(&self.events);
         let pending_incoming = Arc::clone(&self.pending_incoming);
@@ -559,6 +810,8 @@ impl TalkEngine {
 
                 let id_c = id.clone();
                 let contacts_c = contacts.clone();
+                let pending_pairs_c = pending_pairs.clone();
+                let pair_mode_c = Arc::clone(&pair_mode);
                 let storage_key_c = Arc::clone(&storage_key);
                 let state_dir_c = state_dir.clone();
                 let events_c = Arc::clone(&events);
@@ -590,9 +843,14 @@ impl TalkEngine {
                         }
                     };
 
-                    let incoming_kind =
-                        match CallSession::prepare_incoming_from_conn(conn, &id_c, &contacts_c)
-                            .await
+                    let allow_pair_requests = is_pair_request_mode_open(&pair_mode_c);
+                    let incoming_kind = match CallSession::prepare_incoming_from_conn_with_options(
+                        conn,
+                        &id_c,
+                        &contacts_c,
+                        allow_pair_requests,
+                    )
+                    .await
                         {
                             Ok(k) => k,
                             Err(e) => {
@@ -625,6 +883,76 @@ impl TalkEngine {
                                 direct,
                             )
                             .await;
+                            return;
+                        }
+                        IncomingSessionKind::PairRequest(req) => {
+                            let peer_fp_hex = hex::encode(req.peer_fingerprint);
+                            if contacts_c
+                                .get_by_fingerprint(&req.peer_fingerprint)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            {
+                                let _ = req.send_ack("already_paired").await;
+                                return;
+                            }
+                            if !is_pair_request_mode_open(&pair_mode_c) {
+                                return;
+                            }
+                            let now = now_unix_secs();
+                            let expires_at = now.saturating_add(PAIR_REQUEST_TTL_SECS);
+                            let peer_name = req.peer_name.clone();
+                            let note = req.note.clone();
+                            let sas = req.sas.clone();
+                            let record = PendingPairRequest {
+                                peer_fingerprint: peer_fp_hex.clone(),
+                                peer_name: peer_name.clone(),
+                                echo1: req.echo1.clone(),
+                                note: note.clone(),
+                                sas: sas.clone(),
+                                created_at: now,
+                                expires_at,
+                            };
+                            match pending_pairs_c.upsert(record) {
+                                Ok(true) => {
+                                    let _ = req.send_ack("pending").await;
+                                    push_event(
+                                        &events_c,
+                                        EngineEvent::PairRequestReceived {
+                                            peer_fingerprint: peer_fp_hex,
+                                            peer_name,
+                                            note,
+                                            sas,
+                                            expires_at,
+                                        },
+                                    );
+                                }
+                                Ok(false) => {
+                                    let _ = req.send_ack("queue_full").await;
+                                }
+                                Err(e) => {
+                                    push_event(
+                                        &events_c,
+                                        EngineEvent::Diagnostic {
+                                            tag: "PAIR".to_string(),
+                                            message: format!("failed to persist pair request: {}", e),
+                                        },
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        IncomingSessionKind::PairAccepted {
+                            peer_fingerprint,
+                            peer_name,
+                        } => {
+                            push_event(
+                                &events_c,
+                                EngineEvent::PairRequestAccepted {
+                                    peer_fingerprint: hex::encode(peer_fingerprint),
+                                    peer_name,
+                                },
+                            );
                             return;
                         }
                         IncomingSessionKind::Call(call) => call,

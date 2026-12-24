@@ -118,7 +118,7 @@ async fn fuzz_wire_read_frame_and_json_payloads() {
 
     // Exhaustive FrameType byte check
     for b in 0u8..=u8::MAX {
-        let is_known = matches!(b, 0x01..=0x0C | 0x20..=0x21);
+        let is_known = matches!(b, 0x01..=0x0F | 0x20..=0x21);
         assert_eq!(FrameType::from_u8(b).is_ok(), is_known);
         if !is_known {
             let mut packet = Vec::from(1u32.to_be_bytes());

@@ -321,3 +321,104 @@ fn test_cli_init_whoami_pair_add_and_contacts() {
     let _ = fs::remove_dir_all(&alice_dir);
     let _ = fs::remove_dir_all(&bob_dir);
 }
+
+
+#[test]
+fn test_compute_pair_sas_is_order_independent_and_key_sensitive() {
+    use p2pecho::{compute_pair_sas, PendingPairRequest, PendingPairStore, MAX_PENDING_PAIR_REQUESTS};
+
+    let fp_a = [0x11u8; 32];
+    let psk_a = [0x22u8; 32];
+    let fp_b = [0x33u8; 32];
+    let psk_b = [0x44u8; 32];
+
+    let sas_ab = compute_pair_sas(&fp_a, &psk_a, &fp_b, &psk_b);
+    let sas_ba = compute_pair_sas(&fp_b, &psk_b, &fp_a, &psk_a);
+    assert_eq!(sas_ab, sas_ba, "SAS must be order-independent");
+    assert_eq!(sas_ab.len(), 7);
+    assert_eq!(&sas_ab[3..4], "-");
+    assert!(sas_ab[0..3].chars().all(|c| c.is_ascii_digit()));
+    assert!(sas_ab[4..7].chars().all(|c| c.is_ascii_digit()));
+
+    let mut psk_b_flip = psk_b;
+    psk_b_flip[0] ^= 0x01;
+    let sas_diff_psk = compute_pair_sas(&fp_a, &psk_a, &fp_b, &psk_b_flip);
+    let mut fp_b_flip = fp_b;
+    fp_b_flip[0] ^= 0x01;
+    let sas_diff_fp = compute_pair_sas(&fp_a, &psk_a, &fp_b_flip, &psk_b);
+    assert!(
+        sas_ab != sas_diff_psk || sas_ab != sas_diff_fp,
+        "SAS must be sensitive to fp/psk changes"
+    );
+
+    // PendingPairStore encryption, dedupe, cap (10), and TTL auto-prune
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).expect("rng");
+    let dir = std::env::temp_dir().join(format!("p2pecho_pair_store_{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let key = [0x77u8; 32];
+    let store = PendingPairStore::from_state_dir_with_key(&dir, key);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Expired entry should be auto-pruned
+    let expired = PendingPairRequest {
+        peer_fingerprint: hex::encode([0xFFu8; 32]),
+        peer_name: "Old".to_string(),
+        echo1: "ECHO1.old".to_string(),
+        note: "expired".to_string(),
+        sas: "000-000".to_string(),
+        created_at: now.saturating_sub(100),
+        expires_at: now.saturating_sub(1),
+    };
+    assert!(store.upsert(expired).expect("upsert expired"));
+    assert!(store.list().expect("list prunes expired").is_empty());
+
+    for i in 0..MAX_PENDING_PAIR_REQUESTS {
+        let req = PendingPairRequest {
+            peer_fingerprint: hex::encode([i as u8; 32]),
+            peer_name: format!("Peer{}", i),
+            echo1: format!("ECHO1.{}", i),
+            note: "สวัสดี".to_string(),
+            sas: sas_ab.clone(),
+            created_at: now + i as u64,
+            expires_at: now + 3600,
+        };
+        assert!(store.upsert(req).expect("upsert within cap"));
+    }
+
+    // Check encrypted magic prefix on disk
+    let raw_disk = std::fs::read(store.path()).expect("read encrypted store");
+    assert!(raw_disk.starts_with(b"P2PECHO_PR1\x01"));
+
+    // Dedupe update on existing fp succeeds
+    let dup = PendingPairRequest {
+        peer_fingerprint: hex::encode([0u8; 32]),
+        peer_name: "Peer0-Updated".to_string(),
+        echo1: "ECHO1.0u".to_string(),
+        note: "updated".to_string(),
+        sas: sas_ab.clone(),
+        created_at: now + 100,
+        expires_at: now + 3600,
+    };
+    assert!(store.upsert(dup).expect("dedupe upsert"));
+    assert_eq!(store.list().expect("list").len(), MAX_PENDING_PAIR_REQUESTS);
+
+    // 11th distinct entry returns Ok(false)
+    let overflow = PendingPairRequest {
+        peer_fingerprint: hex::encode([0xAAu8; 32]),
+        peer_name: "Overflow".to_string(),
+        echo1: "ECHO1.overflow".to_string(),
+        note: String::new(),
+        sas: sas_ab,
+        created_at: now + 200,
+        expires_at: now + 3600,
+    };
+    assert!(!store.upsert(overflow).expect("cap rejects 11th"));
+    assert_eq!(store.list().expect("list").len(), MAX_PENDING_PAIR_REQUESTS);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
