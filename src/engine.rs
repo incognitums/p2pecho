@@ -1172,7 +1172,7 @@ impl TalkEngine {
         Ok(())
     }
 
-    /// Reads a local `16 kHz` mono PCM16 LE caller-tune file (up to `40s` / `1,280,000` bytes)
+    /// Reads a local `16 kHz` mono PCM16 LE caller-tune file (up to `300s` / `9,600,000` bytes)
     /// and starts streaming it over E2EE early-media to the currently ringing caller.
     ///
     /// Returns `Ok(false)` when no pending incoming call exists or early media was already started.
@@ -2001,6 +2001,7 @@ async fn install_active_session(
     let events_clone = Arc::clone(events);
     let active_clone = Arc::clone(active_session);
     let pump_handle = tokio::spawn(async move {
+        let mut hangup_pushed = false;
         while let Some(ev) = session.recv_event().await {
             match ev {
                 CallEvent::ChatReceived { text, ts, .. } => {
@@ -2018,6 +2019,7 @@ async fn install_active_session(
                             *g = None;
                         }
                     }
+                    hangup_pushed = true;
                     push_event(&events_clone, EngineEvent::Hangup { reason });
                     break;
                 }
@@ -2028,6 +2030,19 @@ async fn install_active_session(
                     // Pulled synchronously via TalkEngine::pop_voice_frame()
                 }
             }
+        }
+        if !hangup_pushed {
+            if let Ok(mut g) = active_clone.lock() {
+                if g.as_ref().map(|s| Arc::ptr_eq(s, &session)).unwrap_or(false) {
+                    *g = None;
+                }
+            }
+            push_event(
+                &events_clone,
+                EngineEvent::Hangup {
+                    reason: "call ended".to_string(),
+                },
+            );
         }
     });
 

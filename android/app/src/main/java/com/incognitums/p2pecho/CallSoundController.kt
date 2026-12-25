@@ -16,18 +16,43 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.sin
 
 /**
  * Thread-safe singleton managing incoming ringtone, vibration, local default ringback,
- * and 8-second settings previews.
+ * 30-second looping ringtone/ringback previews, and full-length streaming caller-tune previews.
  */
 object CallSoundController {
+    enum class PreviewKind {
+        NONE,
+        RINGTONE,
+        CALLER_TUNE,
+        RINGBACK,
+    }
+
     private const val SAMPLE_RATE_HZ = 16_000
-    private const val PREVIEW_TIMEOUT_MS = 8_000L
+    private const val PREVIEW_TIMEOUT_MS = 30_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    var currentPreviewKind: PreviewKind = PreviewKind.NONE
+        private set
+
+    @Volatile
+    var onPreviewStateChanged: ((PreviewKind) -> Unit)? = null
+
+    private fun setPreviewKind(kind: PreviewKind) {
+        if (currentPreviewKind != kind) {
+            currentPreviewKind = kind
+            val cb = onPreviewStateChanged
+            if (cb != null) {
+                mainHandler.post { cb(kind) }
+            }
+        }
+    }
 
     private var activeIncoming = false
     private var incomingRingtone: Ringtone? = null
@@ -40,6 +65,10 @@ object CallSoundController {
     private var previewRingtone: Ringtone? = null
     private var previewMediaPlayer: MediaPlayer? = null
     private var previewAudioTrack: AudioTrack? = null
+    private val previewGeneration = AtomicLong(0L)
+    @Volatile
+    private var previewStreamCancelled = false
+    private var previewStreamThread: Thread? = null
     private val previewStopRunnable = Runnable { stopPreview() }
 
     @Synchronized
@@ -117,68 +146,188 @@ object CallSoundController {
     }
 
     @Synchronized
-    fun previewRingtone(context: Context, cfg: SoundPrefs.RingtoneConfig) {
-        stopPreview()
-        if (cfg.mode == SoundPrefs.RINGTONE_SILENT) return
-        val appCtx = context.applicationContext
-        playRingtoneConfig(appCtx, cfg, AudioAttributes.USAGE_MEDIA, false)
-        mainHandler.postDelayed(previewStopRunnable, PREVIEW_TIMEOUT_MS)
+    fun togglePreviewRingtone(context: Context, cfg: SoundPrefs.RingtoneConfig): Boolean {
+        if (currentPreviewKind == PreviewKind.RINGTONE) {
+            stopPreview()
+            return false
+        }
+        return previewRingtone(context, cfg)
     }
 
     @Synchronized
-    fun previewRingback(context: Context, mode: String) {
+    fun previewRingtone(context: Context, cfg: SoundPrefs.RingtoneConfig): Boolean {
         stopPreview()
-        if (mode == SoundPrefs.RINGBACK_SILENT) return
-        val pcm = synthesizeRingbackPcm(mode) ?: return
-        previewAudioTrack = playStaticLoopPcm(
+        if (cfg.mode == SoundPrefs.RINGTONE_SILENT) return false
+        val appCtx = context.applicationContext
+        val started = playRingtoneConfig(appCtx, cfg, AudioAttributes.USAGE_MEDIA, false)
+        if (started) {
+            setPreviewKind(PreviewKind.RINGTONE)
+            mainHandler.postDelayed(previewStopRunnable, PREVIEW_TIMEOUT_MS)
+        }
+        return started
+    }
+
+    @Synchronized
+    fun togglePreviewRingback(context: Context, mode: String): Boolean {
+        if (currentPreviewKind == PreviewKind.RINGBACK) {
+            stopPreview()
+            return false
+        }
+        return previewRingback(context, mode)
+    }
+
+    @Synchronized
+    fun previewRingback(context: Context, mode: String): Boolean {
+        stopPreview()
+        if (mode == SoundPrefs.RINGBACK_SILENT) return false
+        val pcm = synthesizeRingbackPcm(mode) ?: return false
+        val track = playStaticLoopPcm(
             pcm,
             AudioAttributes.USAGE_MEDIA,
             AudioAttributes.CONTENT_TYPE_MUSIC,
             true,
-        )
+        ) ?: return false
+        previewAudioTrack = track
+        setPreviewKind(PreviewKind.RINGBACK)
         mainHandler.postDelayed(previewStopRunnable, PREVIEW_TIMEOUT_MS)
+        return true
     }
 
     @Synchronized
-    fun previewCallerTunePcm(pcmPath: String) {
+    fun togglePreviewCallerTunePcm(pcmPath: String): Boolean {
+        if (currentPreviewKind == PreviewKind.CALLER_TUNE) {
+            stopPreview()
+            return false
+        }
+        return previewCallerTunePcm(pcmPath)
+    }
+
+    @Synchronized
+    fun previewCallerTunePcm(pcmPath: String): Boolean {
         stopPreview()
         val f = File(pcmPath)
-        if (!f.isFile || f.length() < 640L) return
-        val maxBytes = minOf(f.length().toInt(), SAMPLE_RATE_HZ * 2 * 8)
-        val aligned = (maxBytes / 2) * 2
-        if (aligned <= 0) return
-        val bytes = try {
-            f.inputStream().use { ins ->
-                val out = ByteArray(aligned)
-                var off = 0
-                while (off < aligned) {
-                    val n = ins.read(out, off, aligned - off)
-                    if (n <= 0) break
-                    off += n
-                }
-                if (off < aligned) out.copyOf(off) else out
+        if (!f.isFile || f.length() < 640L) return false
+        val track = try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val format = AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE_HZ)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            val minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(3200)
+            val bufBytes = maxOf(minBuf, 16_384)
+            val t = AudioTrack(
+                attrs,
+                format,
+                bufBytes,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE,
+            )
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                t.release()
+                return false
             }
+            t.play()
+            t
         } catch (_: Exception) {
-            return
+            return false
         }
-        val shorts = ShortArray(bytes.size / 2)
-        for (i in shorts.indices) {
-            val lo = bytes[i * 2].toInt() and 0xFF
-            val hi = bytes[i * 2 + 1].toInt()
-            shorts[i] = ((hi shl 8) or lo).toShort()
+
+        val gen = previewGeneration.incrementAndGet()
+        previewStreamCancelled = false
+        previewAudioTrack = track
+        setPreviewKind(PreviewKind.CALLER_TUNE)
+
+        val streamThread = Thread(
+            {
+                val buf = ByteArray(6400)
+                try {
+                    f.inputStream().use { ins ->
+                        while (!previewStreamCancelled && previewGeneration.get() == gen) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            val aligned = (n / 2) * 2
+                            var off = 0
+                            while (off < aligned && !previewStreamCancelled && previewGeneration.get() == gen) {
+                                val written = try {
+                                    track.write(buf, off, aligned - off)
+                                } catch (_: Exception) {
+                                    -1
+                                }
+                                if (written <= 0) break
+                                off += written
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (!previewStreamCancelled && previewGeneration.get() == gen) {
+                        stopPreviewIfGeneration(gen)
+                    }
+                }
+            },
+            "p2pecho-caller-tune-preview",
+        ).apply {
+            isDaemon = true
+            start()
         }
-        previewAudioTrack = playStaticLoopPcm(
-            shorts,
-            AudioAttributes.USAGE_MEDIA,
-            AudioAttributes.CONTENT_TYPE_MUSIC,
-            false,
-        )
-        mainHandler.postDelayed(previewStopRunnable, PREVIEW_TIMEOUT_MS)
+        previewStreamThread = streamThread
+        return true
+    }
+
+    @Synchronized
+    private fun stopPreviewIfGeneration(gen: Long) {
+        if (previewGeneration.get() == gen && currentPreviewKind == PreviewKind.CALLER_TUNE) {
+            previewStreamThread = null
+            releaseAudioTrack(previewAudioTrack)
+            previewAudioTrack = null
+            setPreviewKind(PreviewKind.NONE)
+        }
     }
 
     @Synchronized
     fun stopPreview() {
         mainHandler.removeCallbacks(previewStopRunnable)
+        previewGeneration.incrementAndGet()
+        previewStreamCancelled = true
+
+        val track = previewAudioTrack
+        previewAudioTrack = null
+        if (track != null) {
+            try {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val st = previewStreamThread
+        previewStreamThread = null
+        if (st != null && st !== Thread.currentThread()) {
+            st.interrupt()
+            try {
+                st.join(250L)
+            } catch (_: InterruptedException) {
+            }
+        }
+
+        if (track != null) {
+            try {
+                track.release()
+            } catch (_: Exception) {
+            }
+        }
+
         try {
             previewRingtone?.stop()
         } catch (_: Exception) {
@@ -195,8 +344,7 @@ object CallSoundController {
         }
         previewMediaPlayer = null
 
-        releaseAudioTrack(previewAudioTrack)
-        previewAudioTrack = null
+        setPreviewKind(PreviewKind.NONE)
     }
 
     private fun playRingtoneConfig(
@@ -204,7 +352,7 @@ object CallSoundController {
         cfg: SoundPrefs.RingtoneConfig,
         usage: Int,
         isIncoming: Boolean,
-    ) {
+    ): Boolean {
         when (cfg.mode) {
             SoundPrefs.RINGTONE_BUILTIN_ECHO,
             SoundPrefs.RINGTONE_BUILTIN_CLASSIC,
@@ -214,27 +362,28 @@ object CallSoundController {
                     pcm,
                     usage,
                     AudioAttributes.CONTENT_TYPE_SONIFICATION,
-                    isIncoming,
-                )
+                    true,
+                ) ?: return false
                 if (isIncoming) incomingAudioTrack = track else previewAudioTrack = track
+                return true
             }
             SoundPrefs.RINGTONE_CUSTOM_FILE -> {
                 val file = File(cfg.value)
                 if (file.isFile) {
-                    val mp = startMediaPlayer(appCtx, Uri.fromFile(file), usage, isIncoming)
+                    val mp = startMediaPlayer(appCtx, Uri.fromFile(file), usage, true)
                     if (mp != null) {
                         if (isIncoming) incomingMediaPlayer = mp else previewMediaPlayer = mp
-                        return
+                        return true
                     }
                 }
-                playSystemRingtoneUri(appCtx, null, usage, isIncoming)
+                return playSystemRingtoneUri(appCtx, null, usage, isIncoming)
             }
             SoundPrefs.RINGTONE_SYSTEM_PICKER -> {
                 val uri = cfg.value.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
-                playSystemRingtoneUri(appCtx, uri, usage, isIncoming)
+                return playSystemRingtoneUri(appCtx, uri, usage, isIncoming)
             }
             else -> {
-                playSystemRingtoneUri(appCtx, null, usage, isIncoming)
+                return playSystemRingtoneUri(appCtx, null, usage, isIncoming)
             }
         }
     }
@@ -244,24 +393,42 @@ object CallSoundController {
         explicitUri: Uri?,
         usage: Int,
         isIncoming: Boolean,
-    ) {
+    ): Boolean {
         try {
             val uri = explicitUri
+                ?: RingtoneManager.getActualDefaultRingtoneUri(appCtx, RingtoneManager.TYPE_RINGTONE)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                ?: return
-            val rt = RingtoneManager.getRingtone(appCtx, uri) ?: return
-            rt.audioAttributes = AudioAttributes.Builder()
-                .setUsage(usage)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                rt.isLooping = isIncoming
+            if (uri != null) {
+                val rt = RingtoneManager.getRingtone(appCtx, uri)
+                if (rt != null) {
+                    rt.audioAttributes = AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        rt.isLooping = true
+                    }
+                    rt.play()
+                    if (isIncoming) incomingRingtone = rt else previewRingtone = rt
+                    return true
+                }
             }
-            rt.play()
-            if (isIncoming) incomingRingtone = rt else previewRingtone = rt
         } catch (_: Exception) {
         }
+        if (!isIncoming) {
+            val fallback = playStaticLoopPcm(
+                synthesizeRingtonePcm(SoundPrefs.RINGTONE_BUILTIN_ECHO),
+                usage,
+                AudioAttributes.CONTENT_TYPE_SONIFICATION,
+                true,
+            )
+            if (fallback != null) {
+                previewAudioTrack = fallback
+                return true
+            }
+        }
+        return false
     }
 
     private fun startMediaPlayer(
@@ -422,13 +589,17 @@ object CallSoundController {
                 AudioTrack.MODE_STATIC,
                 AudioManager.AUDIO_SESSION_ID_GENERATE,
             )
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
+            if (track.state == AudioTrack.STATE_UNINITIALIZED) {
                 track.release()
                 return null
             }
-            track.write(samples, 0, samples.size)
+            val written = track.write(samples, 0, samples.size)
+            if (written <= 0 || track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                return null
+            }
             if (loop) {
-                track.setLoopPoints(0, samples.size, -1)
+                track.setLoopPoints(0, written, -1)
             }
             track.play()
             track

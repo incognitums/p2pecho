@@ -343,6 +343,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var incomingAvatarText: TextView
     private lateinit var incomingCallerText: TextView
     private lateinit var incomingFpText: TextView
+    private lateinit var incomingRejectBtn: Button
+    private lateinit var incomingAcceptBtn: Button
+    private var isAcceptingIncomingCall: Boolean = false
 
     private lateinit var activeCallOverlayPane: LinearLayout
     private lateinit var callWaitingBanner: LinearLayout
@@ -662,6 +665,12 @@ class MainActivity : AppCompatActivity() {
 
     private var soundSettingsScope: String = SoundPrefs.GLOBAL_SCOPE
     private var soundCardRefreshFn: (() -> Unit)? = null
+    private var isConvertingCallerTune: Boolean = false
+    private var convertingCallerTuneScope: String = ""
+    private var convertingCallerTunePct: Int = 0
+    private var convertingCallerTuneSec: Int = 0
+    private var isImportingRingtone: Boolean = false
+    private var importingRingtoneScope: String = ""
 
     private lateinit var pairRequestsSectionLabel: TextView
     private lateinit var pairRequestsContainer: LinearLayout
@@ -690,10 +699,14 @@ class MainActivity : AppCompatActivity() {
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
         val scope = soundSettingsScope
+        isImportingRingtone = true
+        importingRingtoneScope = scope
+        soundCardRefreshFn?.invoke()
         toast(AppLang.tr("กำลังนำเข้าเสียงเรียกเข้า...", "Importing ringtone..."))
         worker.execute {
             val res = AudioFileHelper.importRingtoneFile(applicationContext, uri, scope)
             runOnUiThread {
+                isImportingRingtone = false
                 res.onSuccess { imported ->
                     if (scope != SoundPrefs.GLOBAL_SCOPE) {
                         SoundPrefs.setProfileOverride(applicationContext, scope, true)
@@ -708,6 +721,7 @@ class MainActivity : AppCompatActivity() {
                     soundCardRefreshFn?.invoke()
                     toast(AppLang.tr("ตั้งเสียงเรียกเข้าแล้ว", "Ringtone updated"))
                 }.onFailure { err ->
+                    soundCardRefreshFn?.invoke()
                     toast(
                         AppLang.tr(
                             "นำเข้าเสียงเรียกเข้าไม่สำเร็จ: ${err.message}",
@@ -757,11 +771,40 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
+        if (isConvertingCallerTune) {
+            toast(
+                AppLang.tr(
+                    "กำลังแปลงเพลงรอสายอยู่ กรุณารอสักครู่...",
+                    "Already converting a caller tune, please wait...",
+                )
+            )
+            return@registerForActivityResult
+        }
         val scope = soundSettingsScope
-        toast(AppLang.tr("กำลังแปลงเพลงรอสาย (≤40 วินาที)...", "Converting caller tune (≤40s)..."))
+        isConvertingCallerTune = true
+        convertingCallerTuneScope = scope
+        convertingCallerTunePct = 0
+        convertingCallerTuneSec = 0
+        CallSoundController.stopPreview()
+        soundCardRefreshFn?.invoke()
+        toast(AppLang.tr("กำลังแปลงเพลงรอสาย (≤5 นาที)...", "Converting caller tune (≤5 min)..."))
         worker.execute {
-            val res = AudioFileHelper.transcodeCallerTuneToPcm16(applicationContext, uri, scope)
+            val res = AudioFileHelper.transcodeCallerTuneToPcm16(
+                applicationContext,
+                uri,
+                scope,
+                onProgress = { pct, sec ->
+                    runOnUiThread {
+                        if (isConvertingCallerTune) {
+                            convertingCallerTunePct = pct
+                            convertingCallerTuneSec = sec
+                            soundCardRefreshFn?.invoke()
+                        }
+                    }
+                },
+            )
             runOnUiThread {
+                isConvertingCallerTune = false
                 res.onSuccess { imported ->
                     if (scope != SoundPrefs.GLOBAL_SCOPE) {
                         SoundPrefs.setProfileOverride(applicationContext, scope, true)
@@ -782,6 +825,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                 }.onFailure { err ->
+                    soundCardRefreshFn?.invoke()
                     toast(
                         AppLang.tr(
                             "แปลงเพลงรอสายไม่สำเร็จ: ${err.message}",
@@ -968,7 +1012,7 @@ class MainActivity : AppCompatActivity() {
         PrivacyPrefs.applyScreenSecurity(this)
         detectedMissedBootThisLaunch = CallForegroundService.wasBootAutoStartMissed(applicationContext)
         CallForegroundService.recordUiSessionBootCount(applicationContext)
-        applyLockScreenWakeupFlags()
+        clearLockScreenWakeupFlags()
         createMessageNotificationChannel()
         buildDarkNavyUi()
         if (!FlavorPlatform.IS_PLAY_FLAVOR) {
@@ -1054,6 +1098,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        clearLockScreenWakeupFlags()
         PrivacyPrefs.applyScreenSecurity(this)
         CallForegroundService.recordUiSessionBootCount(applicationContext)
         TalkEngineManager.isActivityForeground = true
@@ -1158,6 +1203,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         callWaitingTone = null
+        CallSoundController.onPreviewStateChanged = null
         TalkEngineManager.onExternalHangupCallback = null
         TalkEngineManager.onMissedCallRecordedCallback = null
         TalkEngineManager.onCallLogRecordedCallback = null
@@ -2337,6 +2383,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun authenticateForPairAccept(peerName: String, sas: String, onAuthenticated: () -> Unit) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km != null && km.isKeyguardLocked) {
+            km.requestDismissKeyguard(
+                this,
+                object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        showPairAcceptBiometricPrompt(peerName, sas, onAuthenticated)
+                    }
+
+                    override fun onDismissError() {
+                        toast(AppLang.tr("กรุณาปลดล็อกหน้าจอก่อนยืนยัน", "Please unlock the screen before approving"))
+                    }
+                },
+            )
+            return
+        }
+        showPairAcceptBiometricPrompt(peerName, sas, onAuthenticated)
+    }
+
+    private fun showPairAcceptBiometricPrompt(peerName: String, sas: String, onAuthenticated: () -> Unit) {
         val bm = BiometricManager.from(this)
         val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             BiometricManager.Authenticators.BIOMETRIC_STRONG or
@@ -3937,20 +4003,50 @@ class MainActivity : AppCompatActivity() {
                 SoundPrefs.RINGTONE_SILENT -> AppLang.tr("เงียบ", "Silent")
                 else -> rtCfg.mode
             }
-            ringtoneSummary.text = AppLang.tr("เสียงเรียกเข้า: $rtLabel", "Ringtone: $rtLabel")
+            if (isImportingRingtone && importingRingtoneScope == scope) {
+                ringtoneSummary.text = AppLang.tr(
+                    "⏳ กำลังนำเข้าเสียงเรียกเข้า...",
+                    "⏳ Importing ringtone...",
+                )
+                ringtoneSummary.setTextColor(COL_ACCENT)
+                pickRtBtn.isEnabled = false
+                previewRtBtn.isEnabled = false
+            } else {
+                ringtoneSummary.text = AppLang.tr("เสียงเรียกเข้า: $rtLabel", "Ringtone: $rtLabel")
+                ringtoneSummary.setTextColor(COL_SUBTEXT)
+                pickRtBtn.isEnabled = true
+                previewRtBtn.isEnabled = true
+            }
             vibBtn.text = if (rtCfg.vibrateEnabled) {
                 AppLang.tr("📳 สั่นเมื่อมีสายเข้า: เปิด", "📳 Vibrate on incoming: ON")
             } else {
                 AppLang.tr("📳 สั่นเมื่อมีสายเข้า: ปิด", "📳 Vibrate on incoming: OFF")
             }
             val ctCfg = SoundPrefs.getCallerTuneConfig(applicationContext, scope)
-            ctSummary.text = if (ctCfg.enabled && ctCfg.pcmPath.isNotBlank()) {
-                AppLang.tr(
-                    "เพลงรอสายของคุณ: ${ctCfg.label} (${ctCfg.durationSec}s)",
-                    "My Caller Tune: ${ctCfg.label} (${ctCfg.durationSec}s)",
+            if (isConvertingCallerTune && convertingCallerTuneScope == scope) {
+                ctSummary.text = AppLang.tr(
+                    "⏳ กำลังแปลงเพลงรอสาย... ${convertingCallerTunePct}% (${convertingCallerTuneSec}s)",
+                    "⏳ Converting caller tune... ${convertingCallerTunePct}% (${convertingCallerTuneSec}s)",
                 )
+                ctSummary.setTextColor(COL_ACCENT)
+                pickCtBtn.text = AppLang.tr("⏳ กำลังแปลง...", "⏳ Converting...")
+                pickCtBtn.isEnabled = false
+                previewCtBtn.isEnabled = false
+                clearCtBtn.isEnabled = false
             } else {
-                AppLang.tr("เพลงรอสายของคุณ: ปิด (ผู้โทรได้ยินเสียงปกติ)", "My Caller Tune: Off (default ringback)")
+                ctSummary.text = if (ctCfg.enabled && ctCfg.pcmPath.isNotBlank()) {
+                    AppLang.tr(
+                        "เพลงรอสายของคุณ: ${ctCfg.label} (${ctCfg.durationSec}s)",
+                        "My Caller Tune: ${ctCfg.label} (${ctCfg.durationSec}s)",
+                    )
+                } else {
+                    AppLang.tr("เพลงรอสายของคุณ: ปิด (ผู้โทรได้ยินเสียงปกติ)", "My Caller Tune: Off (default ringback)")
+                }
+                ctSummary.setTextColor(COL_SUBTEXT)
+                pickCtBtn.text = AppLang.tr("🎶 เลือกเพลงรอสาย", "🎶 Caller Tune")
+                pickCtBtn.isEnabled = true
+                previewCtBtn.isEnabled = true
+                clearCtBtn.isEnabled = true
             }
             val rbMode = SoundPrefs.getRingbackMode(applicationContext, scope)
             val rbLabel = when (rbMode) {
@@ -3966,7 +4062,24 @@ class MainActivity : AppCompatActivity() {
             } else {
                 AppLang.tr("🎧 เล่นเพลงรอสายจากปลายทาง: ปิด", "🎧 Play remote caller tune: OFF")
             }
+            val pk = CallSoundController.currentPreviewKind
+            previewRtBtn.text = if (pk == CallSoundController.PreviewKind.RINGTONE) {
+                AppLang.tr("⏹ หยุด", "⏹ Stop")
+            } else {
+                AppLang.tr("▶ ทดลองฟัง", "▶ Preview")
+            }
+            previewCtBtn.text = if (pk == CallSoundController.PreviewKind.CALLER_TUNE) {
+                AppLang.tr("⏹ หยุด", "⏹ Stop")
+            } else {
+                AppLang.tr("▶ ฟัง", "▶ Play")
+            }
+            previewRbBtn.text = if (pk == CallSoundController.PreviewKind.RINGBACK) {
+                AppLang.tr("⏹ หยุด", "⏹ Stop")
+            } else {
+                AppLang.tr("▶ ทดลองฟัง", "▶ Preview")
+            }
         }
+        CallSoundController.onPreviewStateChanged = { _ -> refreshSoundUi() }
         soundCardRefreshFn = refreshSoundUi
         refreshSoundUi()
 
@@ -4033,10 +4146,15 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
         previewRtBtn.setOnClickListener {
-            CallSoundController.previewRingtone(
-                applicationContext,
-                SoundPrefs.getRingtoneConfig(applicationContext, soundSettingsScope),
-            )
+            val cfg = SoundPrefs.getRingtoneConfig(applicationContext, soundSettingsScope)
+            if (cfg.mode == SoundPrefs.RINGTONE_SILENT &&
+                CallSoundController.currentPreviewKind != CallSoundController.PreviewKind.RINGTONE
+            ) {
+                toast(AppLang.tr("เสียงเรียกเข้าถูกตั้งเป็นเงียบ", "Ringtone is set to Silent"))
+                return@setOnClickListener
+            }
+            CallSoundController.togglePreviewRingtone(applicationContext, cfg)
+            refreshSoundUi()
         }
         vibBtn.setOnClickListener {
             val scope = soundSettingsScope
@@ -4049,9 +4167,24 @@ class MainActivity : AppCompatActivity() {
             pickCallerTuneFileLauncher.launch(arrayOf("audio/*"))
         }
         previewCtBtn.setOnClickListener {
+            if (isConvertingCallerTune) {
+                toast(
+                    AppLang.tr(
+                        "กำลังแปลงเพลงรอสายอยู่ กรุณารอสักครู่...",
+                        "Converting caller tune, please wait...",
+                    )
+                )
+                return@setOnClickListener
+            }
+            if (CallSoundController.currentPreviewKind == CallSoundController.PreviewKind.CALLER_TUNE) {
+                CallSoundController.stopPreview()
+                refreshSoundUi()
+                return@setOnClickListener
+            }
             val cfg = SoundPrefs.getCallerTuneConfig(applicationContext, soundSettingsScope)
             if (cfg.enabled && cfg.pcmPath.isNotBlank()) {
-                CallSoundController.previewCallerTunePcm(cfg.pcmPath)
+                CallSoundController.togglePreviewCallerTunePcm(cfg.pcmPath)
+                refreshSoundUi()
             } else {
                 toast(AppLang.tr("ยังไม่ได้ตั้งเพลงรอสาย", "No caller tune set"))
             }
@@ -4081,10 +4214,15 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
         previewRbBtn.setOnClickListener {
-            CallSoundController.previewRingback(
-                applicationContext,
-                SoundPrefs.getRingbackMode(applicationContext, soundSettingsScope),
-            )
+            val mode = SoundPrefs.getRingbackMode(applicationContext, soundSettingsScope)
+            if (mode == SoundPrefs.RINGBACK_SILENT &&
+                CallSoundController.currentPreviewKind != CallSoundController.PreviewKind.RINGBACK
+            ) {
+                toast(AppLang.tr("เสียงรอสายถูกตั้งเป็นเงียบ", "Default ringback is set to Silent"))
+                return@setOnClickListener
+            }
+            CallSoundController.togglePreviewRingback(applicationContext, mode)
+            refreshSoundUi()
         }
         remoteCtToggleBtn.setOnClickListener {
             val scope = soundSettingsScope
@@ -4843,6 +4981,8 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { acceptIncomingCall() }
         }
+        incomingRejectBtn = rejectBtn
+        incomingAcceptBtn = acceptBtn
         incomingBtnRow.addView(rejectBtn)
         incomingBtnRow.addView(acceptBtn)
         incomingOverlayPane.addView(incomingBtnRow)
@@ -5290,7 +5430,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showIncomingOverlay(callerName: String, fingerprint: String) {
-        applyLockScreenWakeupFlags()
+        TalkEngineManager.isDialing = false
+        isAcceptingIncomingCall = false
+        if (::incomingAcceptBtn.isInitialized) incomingAcceptBtn.isEnabled = true
+        if (::incomingRejectBtn.isInitialized) incomingRejectBtn.isEnabled = true
         val displayName = resolveCallerDisplayName(callerName, fingerprint)
         pendingIncomingCaller = displayName
         pendingIncomingFingerprint = fingerprint
@@ -5332,6 +5475,8 @@ class MainActivity : AppCompatActivity() {
             callTimerText.text = AppLang.tr("กำลังโทรออก...", "Dialing...")
             callStatusBadge.text = AppLang.tr("🔒 PQ · กำลังเชื่อมต่อ...", "🔒 PQ · Connecting...")
             unreadChatCount = 0
+        } else {
+            TalkEngineManager.isDialing = false
         }
         syncCallControlsUi()
         syncDirectChatCallStateUi()
@@ -5343,6 +5488,10 @@ class MainActivity : AppCompatActivity() {
         incomingOverlayPane.visibility = View.GONE
         activeCallOverlayPane.visibility = View.GONE
         callOverlay.visibility = View.GONE
+        TalkEngineManager.isDialing = false
+        isAcceptingIncomingCall = false
+        if (::incomingAcceptBtn.isInitialized) incomingAcceptBtn.isEnabled = true
+        if (::incomingRejectBtn.isInitialized) incomingRejectBtn.isEnabled = true
         pendingIncomingCaller = null
         pendingIncomingFingerprint = null
         activeCallPeerFingerprint = null
@@ -5479,6 +5628,7 @@ class MainActivity : AppCompatActivity() {
         activeCallPeerFingerprint = contact.peerFingerprint
         TalkEngineManager.markOutgoingCallContext(contact.peerFingerprint, displayName)
         hangupRequested = false
+        TalkEngineManager.isDialing = true
         CallSoundController.stopPreview()
         showActiveCallOverlay(displayName, isDialing = true)
         TalkEngineManager.onDialRingingCallback = { _, remoteEarlyMedia ->
@@ -5504,6 +5654,7 @@ class MainActivity : AppCompatActivity() {
                 NativeTalkBridge.nativeDialContact(handle, contact.name)
             )
             runOnUiThread {
+                TalkEngineManager.isDialing = false
                 stopRingtoneAndRingback()
                 if (hangupRequested) {
                     controlExecutor.execute { NativeTalkBridge.nativeHangup(handle) }
@@ -5531,6 +5682,9 @@ class MainActivity : AppCompatActivity() {
         isCallWaitingSwitch: Boolean = false,
         source: String = "button",
     ) {
+        if (isAcceptingIncomingCall || (!isCallWaitingSwitch && TalkEngineManager.inCall)) {
+            return
+        }
         DebugLogStore.log("CALL", "acceptIncomingCall source=$source cw=$isCallWaitingSwitch")
         stopAndReleaseAudioPlayer()
         cancelVoiceNoteRecording(silent = true)
@@ -5557,12 +5711,18 @@ class MainActivity : AppCompatActivity() {
             ?: AppLang.tr("คู่สาย", "Peer")
         val acceptedFp = (pendingIncomingFingerprint ?: TalkEngineManager.pendingIncomingFingerprint).orEmpty()
         hangupRequested = false
+        isAcceptingIncomingCall = true
+        if (::incomingAcceptBtn.isInitialized) incomingAcceptBtn.isEnabled = false
+        if (::incomingRejectBtn.isInitialized) incomingRejectBtn.isEnabled = false
 
         worker.execute {
             val res = NativeTalkBridge.parseObjectEnvelope(
                 NativeTalkBridge.nativeAcceptIncoming(handle)
             )
             runOnUiThread {
+                isAcceptingIncomingCall = false
+                if (::incomingAcceptBtn.isInitialized) incomingAcceptBtn.isEnabled = true
+                if (::incomingRejectBtn.isInitialized) incomingRejectBtn.isEnabled = true
                 when (res) {
                     is NativeTalkBridge.JniResult.Ok -> {
                         DebugLogStore.log("CALL", "nativeAcceptIncoming ok (source=$source caller=$caller)")
@@ -5653,13 +5813,13 @@ class MainActivity : AppCompatActivity() {
     // -------------------------------------------------------------------------
     // Lock-Screen Wakeup & Battery Optimization Helpers
     // -------------------------------------------------------------------------
-    private fun applyLockScreenWakeupFlags() {
+    private fun clearLockScreenWakeupFlags() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
+            setShowWhenLocked(false)
+            setTurnScreenOn(false)
         } else {
             @Suppress("DEPRECATION")
-            window.addFlags(
+            window.clearFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                     WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
@@ -5675,7 +5835,6 @@ class MainActivity : AppCompatActivity() {
             intent.removeExtra(EXTRA_TARGET_PROFILE_ID)
             intent.removeExtra(EXTRA_INCOMING_CALLER)
             intent.removeExtra(EXTRA_INCOMING_FP)
-            applyLockScreenWakeupFlags()
             pendingSwitchAcceptStandby = true
             return
         }
@@ -5685,7 +5844,6 @@ class MainActivity : AppCompatActivity() {
             intent.removeExtra(EXTRA_TARGET_PROFILE_ID)
             intent.removeExtra(EXTRA_INCOMING_CALLER)
             intent.removeExtra(EXTRA_INCOMING_FP)
-            applyLockScreenWakeupFlags()
             refreshStandbyIncomingBanner()
             return
         }
@@ -5706,7 +5864,6 @@ class MainActivity : AppCompatActivity() {
             intent.removeExtra(EXTRA_AUTO_ACCEPT)
             DebugLogStore.log("UI", "incomingIntent action=$action autoAccept=$autoAccept caller=$caller")
 
-            applyLockScreenWakeupFlags()
             if (::callOverlay.isInitialized && !TalkEngineManager.inCall) {
                 showIncomingOverlay(caller, fp)
                 if (autoAccept) {
@@ -6710,6 +6867,14 @@ class MainActivity : AppCompatActivity() {
             "Error" -> {
                 val msg = ev.optString("message", AppLang.tr("เกิดข้อผิดพลาด", "Unknown error"))
                 toast(AppLang.tr("แจ้งเตือนระบบ: $msg", "System alert: $msg"))
+                if (::callOverlay.isInitialized &&
+                    callOverlay.visibility == View.VISIBLE &&
+                    !TalkEngineManager.inCall &&
+                    !TalkEngineManager.isDialing &&
+                    pendingIncomingCaller.isNullOrBlank()
+                ) {
+                    hideCallOverlay(null)
+                }
             }
         }
     }

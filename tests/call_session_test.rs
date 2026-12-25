@@ -548,3 +548,72 @@ async fn test_legacy_v053_ring_without_early_media_compat() {
     bob_ep.close().await;
     let _ = std::fs::remove_dir_all(&bob_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_abrupt_connection_drop_emits_hangup() {
+    let alice_id = StoredIdentity::generate("Alice").expect("generate Alice identity");
+    let bob_id = StoredIdentity::generate("Bob").expect("generate Bob identity");
+
+    let bob_ep = TalkEndpoint::bind_with_secret_key(bob_id.iroh_secret_key())
+        .await
+        .expect("bind Bob endpoint");
+    let alice_ep = TalkEndpoint::bind_with_secret_key(alice_id.iroh_secret_key())
+        .await
+        .expect("bind Alice endpoint");
+
+    let bob_addr = bob_ep.addr().await;
+    let bob_hint = bob_addr.ip_addrs().next().map(|s| s.to_string());
+    let bob_bundle = bob_id.pairing_bundle(bob_hint);
+    let bob_contact = ContactRecord::from_pairing_bundle(&bob_bundle, None);
+
+    let alice_bundle = alice_id.pairing_bundle(None);
+    let alice_contact = ContactRecord::from_pairing_bundle(&alice_bundle, None);
+
+    let bob_dir = std::env::temp_dir().join(format!(
+        "p2pecho_abrupt_drop_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bob_contacts = p2pecho::ContactStore::from_state_dir(&bob_dir);
+    bob_contacts.add_or_update(alice_contact).expect("save Alice contact");
+
+    let bob_id_c = bob_id.clone();
+    let bob_ep_c = bob_ep.clone();
+    let bob_task = tokio::spawn(async move {
+        let incoming = CallSession::prepare_incoming_connection(&bob_ep_c, &bob_id_c, &bob_contacts)
+            .await
+            .expect("bob prepare incoming");
+        let prepared = match incoming {
+            p2pecho::IncomingSessionKind::Call(c) => c,
+            _ => panic!("expected incoming call"),
+        };
+        prepared.accept(CallConfig::default()).await.expect("bob accept call")
+    });
+
+    let mut alice_session = CallSession::dial(&alice_ep, &alice_id, &bob_contact, CallConfig::default())
+        .await
+        .expect("alice dial");
+    let bob_session = bob_task.await.expect("bob task join");
+
+    // Abruptly simulate app swipe/kill without calling bob_session.hangup()
+    drop(bob_session);
+    bob_ep.close().await;
+
+    let got_hangup = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = alice_session.next_event().await {
+            if matches!(ev, CallEvent::Hangup { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("timed out waiting for Hangup after abrupt peer drop");
+
+    assert!(got_hangup, "expected CallEvent::Hangup after abrupt peer drop");
+    alice_ep.close().await;
+    let _ = std::fs::remove_dir_all(&bob_dir);
+}

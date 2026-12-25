@@ -22,8 +22,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
@@ -42,14 +43,33 @@ pub const DEFAULT_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for completing an incoming QUIC control stream + PQ-Hybrid handshake.
 pub const DEFAULT_INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum allowed early-media caller tune PCM16 LE buffer size (`40s` @ `16 kHz` mono PCM16).
-pub const MAX_EARLY_MEDIA_PCM_BYTES: usize = 1_280_000;
+/// Maximum allowed early-media caller tune PCM16 LE buffer size (`300s` / 5 min @ `16 kHz` mono PCM16).
+pub const MAX_EARLY_MEDIA_PCM_BYTES: usize = 9_600_000;
 
 /// Bytes in a single 20 ms 16 kHz mono PCM16 LE audio frame (`320 * 2`).
 const EARLY_MEDIA_FRAME_BYTES: usize = 640;
 
 /// Maximum queued early-media frames on the caller side (`25 * 20 ms = 500 ms`).
 const MAX_EARLY_MEDIA_QUEUE_FRAMES: usize = 25;
+
+/// Interval between encrypted-call liveness `Ping` heartbeats.
+const CALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Silence timeout (no control frames or voice datagrams received) before declaring a peer dead.
+const CALL_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn emit_hangup_once(
+    emitted: &AtomicBool,
+    tx: &mpsc::UnboundedSender<CallEvent>,
+    reason: String,
+) {
+    if emitted
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = tx.send(CallEvent::Hangup { reason });
+    }
+}
 
 /// Encrypted call control messages carried over `FrameType::CallCtrl` (`0x03`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1460,23 +1480,34 @@ impl CallSession {
         });
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let mut tasks = Vec::with_capacity(3);
+        let mut tasks = Vec::with_capacity(4);
+        let session_start = Instant::now();
+        let last_rx_ms = Arc::new(AtomicU64::new(0));
+        let hangup_emitted = Arc::new(AtomicBool::new(false));
 
         // Task 1: Reliable Control Bi-Stream Reader (`CALL_CTRL`, `CHAT_MSG`, `REKEY_*`, `VOICE_STREAM`, `PING`/`PONG`)
         let inner_ctrl = Arc::clone(&inner);
         let tx_ctrl = events_tx.clone();
+        let last_rx_ctrl = Arc::clone(&last_rx_ms);
+        let hangup_ctrl = Arc::clone(&hangup_emitted);
         tasks.push(tokio::spawn(async move {
             loop {
                 let frame = match read_frame(&mut recv).await {
-                    Ok(f) => f,
+                    Ok(f) => {
+                        last_rx_ctrl
+                            .store(session_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        f
+                    }
                     Err(WireError::CleanEof) => {
-                        let _ = tx_ctrl.send(CallEvent::Hangup {
-                            reason: "peer closed stream".to_string(),
-                        });
+                        emit_hangup_once(&hangup_ctrl, &tx_ctrl, "peer closed stream".to_string());
                         break;
                     }
                     Err(e) => {
-                        let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                        emit_hangup_once(
+                            &hangup_ctrl,
+                            &tx_ctrl,
+                            format!("connection lost: {}", e),
+                        );
                         break;
                     }
                 };
@@ -1489,21 +1520,20 @@ impl CallSession {
                         };
                         match pt.map_err(CallError::Crypto).and_then(|b| CallControl::decode(&b)) {
                             Ok(CallControl::Hangup) => {
-                                let _ = tx_ctrl.send(CallEvent::Hangup {
-                                    reason: "peer hung up".to_string(),
-                                });
+                                emit_hangup_once(&hangup_ctrl, &tx_ctrl, "peer hung up".to_string());
                                 break;
                             }
                             Ok(CallControl::Mute { muted }) => {
                                 let _ = tx_ctrl.send(CallEvent::PeerMuted { muted });
                             }
                             Ok(CallControl::Reject { reason }) => {
-                                let _ = tx_ctrl.send(CallEvent::Hangup { reason });
+                                emit_hangup_once(&hangup_ctrl, &tx_ctrl, reason);
                                 break;
                             }
                             Ok(_) => {}
                             Err(e) => {
                                 let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                emit_hangup_once(&hangup_ctrl, &tx_ctrl, "call stream closed".to_string());
                                 break;
                             }
                         }
@@ -1534,6 +1564,7 @@ impl CallSession {
                             }
                             Err(e) => {
                                 let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                emit_hangup_once(&hangup_ctrl, &tx_ctrl, "call stream closed".to_string());
                                 break;
                             }
                         }
@@ -1562,6 +1593,7 @@ impl CallSession {
                             }
                             Err(e) => {
                                 let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                emit_hangup_once(&hangup_ctrl, &tx_ctrl, "call stream closed".to_string());
                                 break;
                             }
                         }
@@ -1588,6 +1620,7 @@ impl CallSession {
                                             let err_str = e.to_string();
                                             let _ = waiter.send(Err(CallError::Crypto(e)));
                                             let _ = tx_ctrl.send(CallEvent::Error(err_str));
+                                            emit_hangup_once(&hangup_ctrl, &tx_ctrl, "call stream closed".to_string());
                                             break;
                                         }
                                     }
@@ -1596,6 +1629,7 @@ impl CallSession {
                                     let err_str = e.to_string();
                                     let _ = waiter.send(Err(CallError::Crypto(e)));
                                     let _ = tx_ctrl.send(CallEvent::Error(err_str));
+                                    emit_hangup_once(&hangup_ctrl, &tx_ctrl, "call stream closed".to_string());
                                     break;
                                 }
                             }
@@ -1630,6 +1664,7 @@ impl CallSession {
                             }
                             Err(e) => {
                                 let _ = tx_ctrl.send(CallEvent::Error(e.to_string()));
+                                emit_hangup_once(&hangup_ctrl, &tx_ctrl, "call stream closed".to_string());
                                 break;
                             }
                         }
@@ -1656,11 +1691,21 @@ impl CallSession {
         // Task 2: QUIC Unreliable Datagram Reader (`SessionCipher::decrypt_voice_datagram` -> `JitterBuffer`)
         let inner_dgram = Arc::clone(&inner);
         let tx_dgram = events_tx.clone();
+        let last_rx_dgram = Arc::clone(&last_rx_ms);
+        let hangup_dgram = Arc::clone(&hangup_emitted);
         tasks.push(tokio::spawn(async move {
             loop {
                 let dgram = match inner_dgram.conn.recv_voice_datagram().await {
                     Ok(d) => d,
-                    Err(_) => break,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        emit_hangup_once(
+                            &hangup_dgram,
+                            &tx_dgram,
+                            "connection closed".to_string(),
+                        );
+                        break;
+                    }
                 };
                 if dgram.len() < VOICE_DATAGRAM_HEADER_LEN {
                     continue;
@@ -1674,6 +1719,8 @@ impl CallSession {
                     cipher.decrypt_voice_datagram(&dgram)
                 };
                 if let Ok(voice_bytes) = pt {
+                    last_rx_dgram
+                        .store(session_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                     let mut jb = inner_dgram.jitter.lock().await;
                     jb.push(seq, voice_bytes);
                     let _ = tx_dgram.send(CallEvent::VoiceFrameReceived { seq });
@@ -1697,6 +1744,43 @@ impl CallSession {
                 }));
             }
         }
+
+        // Task 4: Active Call Ping Heartbeat & Liveness Monitor
+        let inner_hb = Arc::clone(&inner);
+        let tx_hb = events_tx.clone();
+        let last_rx_hb = Arc::clone(&last_rx_ms);
+        let hangup_hb = Arc::clone(&hangup_emitted);
+        tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(CALL_HEARTBEAT_INTERVAL);
+            ticker.tick().await;
+            let mut ping_seq: u64 = 0;
+            loop {
+                ticker.tick().await;
+                ping_seq = ping_seq.wrapping_add(1);
+                let send_res = {
+                    let mut send = inner_hb.ctrl_send.lock().await;
+                    write_frame(&mut *send, FrameType::Ping, &ping_seq.to_be_bytes()).await
+                };
+                if send_res.is_err() {
+                    emit_hangup_once(&hangup_hb, &tx_hb, "connection lost".to_string());
+                    inner_hb
+                        .conn
+                        .connection()
+                        .close(0u32.into(), b"connection lost");
+                    break;
+                }
+                let now_ms = session_start.elapsed().as_millis() as u64;
+                let last_ms = last_rx_hb.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= CALL_LIVENESS_TIMEOUT.as_millis() as u64 {
+                    emit_hangup_once(&hangup_hb, &tx_hb, "peer disconnected".to_string());
+                    inner_hb
+                        .conn
+                        .connection()
+                        .close(0u32.into(), b"heartbeat timeout");
+                    break;
+                }
+            }
+        }));
 
         Self {
             inner,
@@ -1863,8 +1947,12 @@ impl CallSession {
             .inner
             .send_encrypted_frame(FrameType::CallCtrl, &payload)
             .await;
-        let mut send = self.inner.ctrl_send.lock().await;
-        let _ = send.finish();
+        {
+            let mut send = self.inner.ctrl_send.lock().await;
+            let _ = send.finish();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.inner.conn.connection().close(0u32.into(), b"hangup");
         Ok(())
     }
 

@@ -8,7 +8,6 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -19,12 +18,12 @@ import kotlin.math.roundToInt
 
 /**
  * Pure Android `MediaExtractor` + `MediaCodec` helper for importing custom ringtones
- * and transcoding remote caller tunes to `16 kHz` mono PCM16 LE (`<= 40s`).
+ * and transcoding remote caller tunes to `16 kHz` mono PCM16 LE (`<= 300s`).
  */
 object AudioFileHelper {
-    const val MAX_RINGTONE_BYTES = 15L * 1024 * 1024
-    const val MAX_CALLER_TUNE_INPUT_BYTES = 25L * 1024 * 1024
-    const val MAX_CALLER_TUNE_SECONDS = 40
+    const val MAX_RINGTONE_BYTES = 50L * 1024 * 1024
+    const val MAX_CALLER_TUNE_INPUT_BYTES = 128L * 1024 * 1024
+    const val MAX_CALLER_TUNE_SECONDS = 300
     const val TARGET_SAMPLE_RATE_HZ = 16_000
     const val FRAME_BYTES = 640 // 320 samples * 2 bytes (20 ms @ 16 kHz)
     const val MAX_CALLER_TUNE_PCM_BYTES = MAX_CALLER_TUNE_SECONDS * TARGET_SAMPLE_RATE_HZ * 2
@@ -103,7 +102,7 @@ object AudioFileHelper {
         if (size > MAX_RINGTONE_BYTES) {
             return Result.failure(
                 IllegalArgumentException(
-                    AppLang.tr("ไฟล์เสียงใหญ่เกิน 15 MB", "Audio file exceeds 15 MB limit")
+                    AppLang.tr("ไฟล์เสียงใหญ่เกิน 50 MB", "Audio file exceeds 50 MB limit")
                 )
             )
         }
@@ -133,7 +132,7 @@ object AudioFileHelper {
                         copied += n
                         if (copied > MAX_RINGTONE_BYTES) {
                             throw IllegalArgumentException(
-                                AppLang.tr("ไฟล์เสียงใหญ่เกิน 15 MB", "Audio file exceeds 15 MB limit")
+                                AppLang.tr("ไฟล์เสียงใหญ่เกิน 50 MB", "Audio file exceeds 50 MB limit")
                             )
                         }
                         out.write(buf, 0, n)
@@ -165,6 +164,7 @@ object AudioFileHelper {
         uri: Uri,
         scopeKey: String,
         maxDurationSec: Int = MAX_CALLER_TUNE_SECONDS,
+        onProgress: ((percent: Int, convertedSec: Int) -> Unit)? = null,
     ): Result<ImportResult> {
         val appCtx = context.applicationContext
         val sk = SoundPrefs.sanitizeScopeKey(scopeKey)
@@ -172,7 +172,7 @@ object AudioFileHelper {
         if (size > MAX_CALLER_TUNE_INPUT_BYTES) {
             return Result.failure(
                 IllegalArgumentException(
-                    AppLang.tr("ไฟล์เพลงรอสายใหญ่เกิน 25 MB", "Caller tune file exceeds 25 MB limit")
+                    AppLang.tr("ไฟล์เพลงรอสายใหญ่เกิน 128 MB", "Caller tune file exceeds 128 MB limit")
                 )
             )
         }
@@ -230,12 +230,32 @@ object AudioFileHelper {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val monoFloatOut = ArrayList<Float>(min(maxSamplesOut, TARGET_SAMPLE_RATE_HZ * 10))
+            val durUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                try {
+                    trackFormat.getLong(MediaFormat.KEY_DURATION)
+                } catch (_: Exception) {
+                    -1L
+                }
+            } else {
+                -1L
+            }
+            val expectedSamples = if (durUs > 0L) {
+                val cappedUs = min(durUs, cappedSec.toLong() * 1_000_000L)
+                ((cappedUs * TARGET_SAMPLE_RATE_HZ.toLong()) / 1_000_000L)
+                    .toInt()
+                    .coerceIn(320, maxSamplesOut)
+            } else {
+                maxSamplesOut
+            }
+            var monoBuf = FloatArray(min(expectedSamples, TARGET_SAMPLE_RATE_HZ * 15).coerceAtLeast(16_000))
+            var monoCount = 0
+            var lastProgressMs = 0L
+            var lastProgressPct = -1
             var srcPos = 0.0
             var lastSrcSample = 0f
             var hasLastSrc = false
 
-            while (!outputDone && monoFloatOut.size < maxSamplesOut) {
+            while (!outputDone && monoCount < maxSamplesOut) {
                 if (!inputDone) {
                     val inIdx = dec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
@@ -283,17 +303,30 @@ object AudioFileHelper {
                             val chunkMono = decodeChunkToMonoFloat(outBuf, channels, pcmEncoding)
                             val step = sampleRate.toDouble() / TARGET_SAMPLE_RATE_HZ.toDouble()
                             if (chunkMono.isNotEmpty() && step > 0.0) {
-                                while (srcPos < chunkMono.size && monoFloatOut.size < maxSamplesOut) {
+                                while (srcPos < chunkMono.size && monoCount < maxSamplesOut) {
                                     val i0 = srcPos.toInt()
                                     val frac = (srcPos - i0).toFloat()
                                     val s0 = if (i0 < 0 && hasLastSrc) lastSrcSample else chunkMono[i0.coerceIn(0, chunkMono.lastIndex)]
                                     val s1 = chunkMono[(i0 + 1).coerceIn(0, chunkMono.lastIndex)]
-                                    monoFloatOut.add(s0 + (s1 - s0) * frac)
+                                    if (monoCount == monoBuf.size) {
+                                        val nextSize = min(maxSamplesOut, monoBuf.size * 2)
+                                        monoBuf = monoBuf.copyOf(nextSize)
+                                    }
+                                    monoBuf[monoCount++] = s0 + (s1 - s0) * frac
                                     srcPos += step
                                 }
                                 lastSrcSample = chunkMono.last()
                                 hasLastSrc = true
                                 srcPos -= chunkMono.size
+                                if (onProgress != null && expectedSamples > 0) {
+                                    val nowMs = System.currentTimeMillis()
+                                    val pct = ((monoCount.toLong() * 90L) / expectedSamples.toLong()).toInt().coerceIn(0, 90)
+                                    if (nowMs - lastProgressMs >= 250L || (pct - lastProgressPct >= 5)) {
+                                        lastProgressMs = nowMs
+                                        lastProgressPct = pct
+                                        onProgress(pct, monoCount / TARGET_SAMPLE_RATE_HZ)
+                                    }
+                                }
                             }
                         }
                         dec.releaseOutputBuffer(outIdx, false)
@@ -304,7 +337,7 @@ object AudioFileHelper {
                 }
             }
 
-            val alignedSamples = (monoFloatOut.size / 320) * 320
+            val alignedSamples = (monoCount / 320) * 320
             if (alignedSamples < 320) {
                 return Result.failure(
                     IllegalArgumentException(
@@ -315,7 +348,7 @@ object AudioFileHelper {
 
             var peak = 0f
             for (i in 0 until alignedSamples) {
-                val a = abs(monoFloatOut[i])
+                val a = abs(monoBuf[i])
                 if (a > peak) peak = a
             }
             val gain = if (peak > 1e-4f) (0.707f / peak).coerceAtMost(8.0f) else 1.0f
@@ -323,26 +356,30 @@ object AudioFileHelper {
             val fadeInSamples = min(alignedSamples / 2, (TARGET_SAMPLE_RATE_HZ * 0.3).roundToInt())
             val fadeOutSamples = min(alignedSamples / 2, (TARGET_SAMPLE_RATE_HZ * 0.5).roundToInt())
 
-            val pcmOut = ByteArrayOutputStream(alignedSamples * 2)
-            val sampleBuf = ByteArray(2)
-            for (i in 0 until alignedSamples) {
-                var v = monoFloatOut[i] * gain
-                if (i < fadeInSamples && fadeInSamples > 0) {
-                    v *= (i.toFloat() / fadeInSamples.toFloat())
-                }
-                val rem = alignedSamples - 1 - i
-                if (rem < fadeOutSamples && fadeOutSamples > 0) {
-                    v *= (rem.toFloat() / fadeOutSamples.toFloat())
-                }
-                val s = (v * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
-                sampleBuf[0] = (s.toInt() and 0xFF).toByte()
-                sampleBuf[1] = ((s.toInt() shr 8) and 0xFF).toByte()
-                pcmOut.write(sampleBuf)
-            }
-
-            val bytes = pcmOut.toByteArray()
+            onProgress?.invoke(95, alignedSamples / TARGET_SAMPLE_RATE_HZ)
+            val writeBuf = ByteArray(32_768)
+            var writePos = 0
             FileOutputStream(tmp).use { out ->
-                out.write(bytes)
+                for (i in 0 until alignedSamples) {
+                    var v = monoBuf[i] * gain
+                    if (i < fadeInSamples && fadeInSamples > 0) {
+                        v *= (i.toFloat() / fadeInSamples.toFloat())
+                    }
+                    val rem = alignedSamples - 1 - i
+                    if (rem < fadeOutSamples && fadeOutSamples > 0) {
+                        v *= (rem.toFloat() / fadeOutSamples.toFloat())
+                    }
+                    val s = (v * 32767f).roundToInt().coerceIn(-32768, 32767)
+                    writeBuf[writePos++] = (s and 0xFF).toByte()
+                    writeBuf[writePos++] = ((s shr 8) and 0xFF).toByte()
+                    if (writePos == writeBuf.size) {
+                        out.write(writeBuf, 0, writePos)
+                        writePos = 0
+                    }
+                }
+                if (writePos > 0) {
+                    out.write(writeBuf, 0, writePos)
+                }
                 out.fd.sync()
             }
             if (!tmp.renameTo(dest)) {
@@ -351,6 +388,7 @@ object AudioFileHelper {
             }
 
             val durationSec = (alignedSamples / TARGET_SAMPLE_RATE_HZ).coerceAtLeast(1)
+            onProgress?.invoke(100, durationSec)
             Result.success(
                 ImportResult(
                     path = dest.absolutePath,

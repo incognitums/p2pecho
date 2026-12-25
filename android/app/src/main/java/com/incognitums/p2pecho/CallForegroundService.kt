@@ -1,6 +1,7 @@
 package com.incognitums.p2pecho
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -659,16 +660,32 @@ class CallForegroundService : Service() {
             }
         }
 
+        fun isDeviceLockedOrScreenOff(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (km?.isKeyguardLocked == true) return true
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) return true
+            return false
+        }
+
         private fun buildIncomingCallIntent(
             context: Context,
             callerName: String,
             fingerprint: String,
         ): Intent {
-            return Intent(context.applicationContext, MainActivity::class.java).apply {
+            val appCtx = context.applicationContext
+            val targetCls = if (isDeviceLockedOrScreenOff(appCtx)) {
+                IncomingCallActivity::class.java
+            } else {
+                MainActivity::class.java
+            }
+            return Intent(appCtx, targetCls).apply {
                 action = MainActivity.ACTION_SHOW_INCOMING
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NO_USER_ACTION
                 putExtra(MainActivity.EXTRA_INCOMING_CALL, true)
                 putExtra(MainActivity.EXTRA_INCOMING_CALLER, callerName)
                 putExtra(MainActivity.EXTRA_INCOMING_FP, fingerprint)
@@ -1229,6 +1246,7 @@ class CallForegroundService : Service() {
             ACTION_HANGUP -> {
                 dismissIncomingCallAlert(applicationContext)
                 TalkEngineManager.hangupActiveCall(applicationContext)
+                TalkEngineManager.notifyLockScreenCallEnded()
                 return if (TalkEngineManager.hasAnyActiveListener()) {
                     enterStandbyMode()
                 } else {
@@ -1251,6 +1269,7 @@ class CallForegroundService : Service() {
                     }
                 }
                 TalkEngineManager.onExternalHangupCallback?.invoke()
+                TalkEngineManager.notifyLockScreenCallEnded()
                 return if (TalkEngineManager.inCall) {
                     START_STICKY
                 } else if (TalkEngineManager.hasAnyActiveListener()) {
@@ -1325,6 +1344,36 @@ class CallForegroundService : Service() {
                 // OS restarted service via START_STICKY with null intent
                 ensureEngineListeningOnRestart()
                 return enterStandbyMode()
+            }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        when {
+            TalkEngineManager.inCall || TalkEngineManager.isDialing -> {
+                TalkEngineManager.hangupActiveCall(applicationContext)
+                dismissIncomingCallAlert(applicationContext)
+                if (TalkEngineManager.hasAnyActiveListener()) {
+                    enterStandbyMode()
+                }
+            }
+            !TalkEngineManager.pendingIncomingCaller.isNullOrBlank() -> {
+                TalkEngineManager.markLocalRejectInitiated()
+                dismissIncomingCallAlert(applicationContext)
+                TalkEngineManager.pendingIncomingCaller = null
+                TalkEngineManager.pendingIncomingFingerprint = null
+                TalkEngineManager.notifyLockScreenCallEnded()
+                val handle = TalkEngineManager.engineHandle
+                if (handle != 0L) {
+                    try {
+                        NativeTalkBridge.nativeRejectIncoming(handle, "declined")
+                    } catch (_: Exception) {
+                    }
+                }
+                if (TalkEngineManager.hasAnyActiveListener()) {
+                    enterStandbyMode()
+                }
             }
         }
     }

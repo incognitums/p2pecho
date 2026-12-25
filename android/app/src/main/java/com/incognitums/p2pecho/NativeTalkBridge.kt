@@ -441,6 +441,9 @@ object TalkEngineManager {
     var isMuted: Boolean = false
 
     @Volatile
+    var isDialing: Boolean = false
+
+    @Volatile
     var isAudioFocusInterrupted: Boolean = false
 
     @Volatile
@@ -637,6 +640,9 @@ object TalkEngineManager {
     @Volatile
     var onUiEventListener: ((JSONObject) -> Unit)? = null
 
+    @Volatile
+    var activeLockScreenCallListener: ((JSONObject) -> Unit)? = null
+
     private val pendingUiEvents = ArrayDeque<JSONObject>()
     private val unreadCountsByPeer = ConcurrentHashMap<String, Int>()
 
@@ -736,6 +742,22 @@ object TalkEngineManager {
         }
     }
 
+    fun attachLockScreenCallListener(listener: (JSONObject) -> Unit) {
+        activeLockScreenCallListener = listener
+    }
+
+    fun detachLockScreenCallListener(listener: (JSONObject) -> Unit) {
+        if (activeLockScreenCallListener === listener) {
+            activeLockScreenCallListener = null
+        }
+    }
+
+    fun notifyLockScreenCallEnded() {
+        val listener = activeLockScreenCallListener ?: return
+        val ev = JSONObject().put("type", "Hangup")
+        mainHandler.post { listener.invoke(ev) }
+    }
+
     private fun enqueueUiEvent(ev: JSONObject) {
         synchronized(uiQueueLock) {
             if (pendingUiEvents.size >= MAX_QUEUED_UI_EVENTS) {
@@ -820,6 +842,12 @@ object TalkEngineManager {
                                 }
                             } else {
                                 handleBackgroundOrLockedEvent(appCtx, ev)
+                                if (evType == "Connected" || evType == "Rekeyed" || evType == "Hangup" || evType == "Error") {
+                                    val lsListener = activeLockScreenCallListener
+                                    if (lsListener != null) {
+                                        mainHandler.post { lsListener.invoke(ev) }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1126,6 +1154,7 @@ object TalkEngineManager {
                 )
             }
             "Hangup" -> {
+                isDialing = false
                 val hadPendingIncoming =
                     !pendingIncomingCaller.isNullOrBlank() || !pendingIncomingFingerprint.isNullOrBlank()
                 val missedRawCaller = pendingIncomingCaller.orEmpty()
@@ -1150,6 +1179,7 @@ object TalkEngineManager {
                 }
             }
             "Connected" -> {
+                isDialing = false
                 localRejectInProgress = false
                 val evFp = ev.optString("fingerprint", "")
                     .ifBlank { pendingIncomingFingerprint ?: pendingCallWaitingFingerprint ?: activePeerFingerprint.orEmpty() }
@@ -1590,6 +1620,7 @@ object TalkEngineManager {
         if (inCall && activeCallStartedElapsedMs > 0L && !activePeerName.isNullOrBlank() && activePeerName != peerName) {
             finalizeActiveCallLog(appCtx)
         }
+        isDialing = false
         inCall = true
         activePeerName = peerName
         isMuted = false
@@ -1611,6 +1642,7 @@ object TalkEngineManager {
     fun stopCallMedia(context: Context) {
         val appCtx = context.applicationContext
         finalizeActiveCallLog(appCtx)
+        isDialing = false
         inCall = false
         activePeerName = null
         isMuted = false
@@ -1662,6 +1694,7 @@ object TalkEngineManager {
     }
 
     fun hangupActiveCall(context: Context) {
+        isDialing = false
         val handle = engineHandle
         if (handle != 0L) {
             try {
@@ -1671,6 +1704,7 @@ object TalkEngineManager {
         }
         stopCallMedia(context)
         onExternalHangupCallback?.invoke()
+        notifyLockScreenCallEnded()
     }
 
     private fun swapUnreadMapsLocked() {
