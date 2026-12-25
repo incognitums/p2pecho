@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
-  <img src="https://img.shields.io/badge/Version-v0.5.3-10B981.svg" alt="Version: v0.5.3" />
+  <img src="https://img.shields.io/badge/Version-v0.5.4-10B981.svg" alt="Version: v0.5.4" />
   <img src="https://img.shields.io/badge/Rust-Core-black.svg" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Android-arm64--v8a-green.svg" alt="Android arm64-v8a" />
   <img src="https://img.shields.io/badge/Crypto-X25519%20%2B%20ML--KEM--768-10B981.svg" alt="PQ-Hybrid E2EE" />
@@ -18,7 +18,7 @@
 
 ---
 
-## Features / ความสามารถหลัก (`v0.5.3`)
+## Features / ความสามารถหลัก (`v0.5.4`)
 
 - **Post-Quantum Hybrid E2EE from Day 1:**
   - Key exchange: **`X25519 + ML-KEM-768 (FIPS 203) + 256-bit PSK`**
@@ -57,17 +57,17 @@
 
 ## Security & Release Notice
 
-`p2pecho` is currently at **`v0.5.3`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`, `scrypt`) and pass the automated E2E/negative test suite (`cargo test`, `61/61`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
+`p2pecho` is currently at **`v0.5.4`**. While the cryptographic primitives use standard RustCrypto/PQ crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`, `scrypt`) and pass the automated E2E/negative test suite (`cargo test`, `71/71`), the protocol and implementation **have not yet undergone a formal third-party cryptographic audit**.
 
 ---
 
-## Android Quick Start (`v0.5.3`)
+## Android Quick Start (`v0.5.4`)
 
-1. **Upgrading from `v0.5.2` / `v0.5.1` / `v0.5.0` / `v0.4.0` / `v0.3.0` / `v0.2.0`:** From `v0.5.0+`, you can update directly in-app via **Settings → App & Updates** (3-layer verified download + installer). Users on any signed `v0.2.0+` release APK can also **upgrade to `v0.5.3` in-place** while preserving existing data. Because `v0.1.0-beta` used a debug signing key, uninstall `v0.1.0-beta` once before installing the signed release APK.
+1. **Upgrading from `v0.5.3` / `v0.5.2` / `v0.5.1` / `v0.5.0` / `v0.4.0` / `v0.3.0` / `v0.2.0`:** From `v0.5.0+`, you can update directly in-app via **Settings → App & Updates** (3-layer verified download + installer). Users on any signed `v0.2.0+` release APK can also **upgrade to `v0.5.4` in-place** while preserving existing data. Because `v0.1.0-beta` used a debug signing key, uninstall `v0.1.0-beta` once before installing the signed release APK.
 2. **Verify your download** (recommended):
    ```bash
    sha256sum -c SHA256SUMS.txt
-   apksigner verify --print-certs p2pecho-android-0.5.3-arm64-v8a-release.apk
+   apksigner verify --print-certs p2pecho-android-0.5.4-arm64-v8a-release.apk
    ```
    Confirm that `Signer #1 certificate SHA-256 digest` matches the official `p2pecho` release signing key:
    - **SHA-256 (`apksigner`):** `4e403797f416466de8f893170f9fc0cf030ca8e093b888b8880ab3a93b65a0ae`

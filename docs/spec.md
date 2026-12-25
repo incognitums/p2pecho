@@ -1,6 +1,6 @@
 # p2pecho — Specification (v1.0-beta)
 
-**Status:** `v0.5.3` Released (`Phase 2` Complete on `main` — Phone-Centric Brand Icon Refresh, Dual-Flavor FOSS/Play Distribution, Android 16 `targetSdk 36`, 16 KB ELF Alignment & Non-Blocking Accept Loop)  
+**Status:** `v0.5.4` Released (`Phase 2` Complete on `main` — Ringtone Manager & E2EE Caller Tune, 1-Way Verified Pair Request, Lock-Screen Call UI & Active-Call Heartbeat Stability)  
 **Repository:** `https://github.com/incognitums/p2pecho`  
 **Transport Baseline:** `iroh` `1.7.0` QUIC (`presets::N0`, ALPN `b"p2pecho/1"`)  
 **License:** `GPL-3.0-or-later` (`LICENSE` = GNU General Public License v3.0)  
@@ -177,7 +177,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] Dual-mode Foreground Service background standby + lock-screen wakeup + `NetworkCallback` recovery + live relay health badge.
 - [x] Public GPL-3.0-or-later repository & `v0.1.0-beta` GitHub Release.
 
-### Phase 2 — Hardening, Codec Optimization & Distribution Pack — **DONE (`v0.5.3`)**
+### Phase 2 — Hardening, Codec Optimization & Distribution Pack — **DONE (`v0.5.4`)**
 - [x] **Release Keystore Signing & GitHub Actions CI (`ORDER-Q`):** Env/properties release signing (unsigned fallback, zero debug-key fallback), R8 ProGuard rules, `scripts/gen-release-keystore.ps1`, `docs/RELEASE_SIGNING.md`, and `.github/workflows/ci-release.yml` (`SHA256SUMS.txt` + tagged releases).
 - [x] **Opus 20 ms Voice Codec (`ORDER-R`):** Pure-Rust `rusty-opus 1.2.1` (`24 kbps`, in-band FEC + native PLC) integrated into `CallSession`/`TalkEngine` with backward-compatible `RING`/`ACCEPT` negotiation for `v0.1.0-beta` peers.
 - [x] **Boot / Package-Update Auto-Start (`ORDER-P`):** `BootReceiver` (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`), cold-start identity/preference guards in `CallForegroundService`, and Advanced UI toggle.
@@ -189,6 +189,7 @@ AAD = magic/ver || epoch || seq  (12 bytes, authenticated, never forged)
 - [x] **`v0.5.1` Release — Maintenance & Verified In-App Updater Release (`versionCode = 6`):** Version metadata bump and end-to-end upgrade target for verifying live `v0.5.0` → `v0.5.1` in-app GitHub Release download, `SHA256SUMS.txt` checksum validation, and signing certificate pinning.
 - [x] **`v0.5.2` Release — Security Hardening, Google Play Readiness & Accept-Loop Resilience (`versionCode = 7`, `ORDER-AF` / `ORDER-AG`):** Adversarial fuzz suite & Security Audit CI, dual-flavor `foss`/`play` packaging (`targetSdk 36`, `16 KB` ELF alignment, Edge-to-Edge UI), non-blocking `TalkIncoming` accept loop (`15s` timeout, `32`-handshake cap, `30s` diagnostic rate-limit), and `NativeTalkBridge.kt` idle error queue hygiene (`61/61` Rust tests).
 - [x] **`v0.5.3` Release — Phone-Centric Brand Icon Refresh (`versionCode = 8`):** Updated app launcher adaptive icon (`#131823` background + safe-zone `ic_launcher_foreground.png`), rounded `ic_brand_logo.png` / `docs/logo.png`, and full-bleed opaque `512x512` Fastlane/Play Store `icon.png`.
+- [x] **`v0.5.4` Release — Ringtone & E2EE Caller Tune, 1-Way Verified Pairing, Lock-Screen Call UI & Stability (`versionCode = 9`, `ORDER-AH` / `ORDER-AI`):** Added unified Ringtone Manager, true `Calling->Ringing` signaling & E2EE remote caller tune up to 5 min (`300s` streaming preview with live progress), 1-Way Verified Pair Request (`FrameType` `0x0D–0x0F`, 6-digit SAS, encrypted `P2PECHO_PR1\x01` inbox, mandatory Biometric/PIN gate), dedicated lock-screen `IncomingCallActivity` (`MainActivity` no longer occludes Keyguard), and `3s`/`10s` active-call `Ping` heartbeat + explicit QUIC close + `onTaskRemoved()` swipe-away hangup (`71/71` Rust tests).
 - [ ] **Desktop / CLI UI & Blind Room Hub (`talkd`):** Cross-platform desktop client and encrypted multi-party rooms.
 - [ ] **Independent Cryptographic Audit:** External review of handshake transcript, nonce construction, and key zeroization.
 

@@ -1,0 +1,4 @@
+- Ringtone Manager, Calling->Ringing signaling, and E2EE remote caller tune (up to 5 min) with live conversion progress and full-length streaming preview
+- 1-Way Verified Pair Request inbox with 6-digit SAS code, Off/10-min/Always receive window, and mandatory Biometric/PIN approval
+- Dedicated lock-screen IncomingCallActivity so MainActivity never blocks the Keyguard or BiometricPrompt
+- Active-call Ping heartbeat (3s/10s timeout) and swipe-away hangup cleanup to prevent stuck call screens
